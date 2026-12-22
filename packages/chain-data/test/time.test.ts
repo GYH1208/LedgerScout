@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createQueryService, parseConfig, type TimeWindow } from '../src/index.js';
+import { createQueryService, parseConfig, resolveTimeWindow, validResolvedWindow, type TimeWindow } from '../src/index.js';
 const address = '0x' + '1'.repeat(40);
 const timeWindow: TimeWindow = { startTimestamp: 100, endTimestamp: 199, referenceTimestamp: 250, timezone: 'Asia/Shanghai', clipped: false };
 export async function timeHarness(change?: (url: URL, body: any, result: any) => any) {
@@ -51,6 +51,41 @@ test('invalid boundary proof fails before reading history', async () => {
     assert.equal(q.status, 'error'); assert.equal(q.error?.code, 'PROVIDER_RESPONSE_INVALID');
     assert.ok(!h.calls.some(c => c.url.searchParams.get('action') === 'txlist'));
   } finally { await h.close(); }
+});
+test('a lagging timestamp index can be corrected at the snapshot without widening the time window', async () => {
+  const h = await timeHarness((_url, body, result) => {
+    if (body.method === 'eth_getBlockByNumber' && body.params[0] === '0x3') result.result.timestamp = '0xbb';
+    if (body.method === 'eth_getBlockByNumber' && body.params[0] === '0x4') result.result.timestamp = '0xc3';
+    return result;
+  });
+  try {
+    const q = await h.service.query('list_asset_transfers', { address }, h.context);
+    assert.equal(q.status, 'ok');
+    assert.equal(q.range.endBlock, 4);
+    assert.ok(validResolvedWindow(q.range.timeWindow!));
+    assert.deepEqual(h.calls.filter(c => c.body.method === 'alchemy_getAssetTransfers').map(c => c.body.params[0].toBlock), ['0x4','0x4']);
+    const tx = await h.service.query('list_normal_transactions', { address }, { ...h.context, toolCallId: 'tx' });
+    assert.equal(tx.range.timeWindow?.sourceQueryId, q.queryId);
+    assert.equal(h.calls.filter(c => c.url.searchParams.get('action') === 'getblocknobytime').length, 2);
+    assert.ok(h.calls.filter(c => c.body.method === 'eth_getBlockByNumber').length <= 4);
+  } finally { await h.close(); }
+});
+test('an advanced end below the snapshot requires a strictly later successor, even on an exact timestamp', async () => {
+  const headers: number[] = [];
+  const api = {
+    blockByTime: async (t: number) => t === 99 ? 1 : 3,
+    blockTime: async (n: number) => {
+      headers.push(n);
+      return { number: n, timestamp: [0, 90, 100, 187, 199, 211][n]! };
+    },
+  };
+  const resolved = await resolveTimeWindow(api, timeWindow, 6, 'q_advanced');
+  assert.equal(resolved.endBlock, 4);
+  assert.ok(validResolvedWindow(resolved));
+  assert.ok(headers.length <= 4);
+  assert.ok(headers.includes(5));
+  await assert.rejects(resolveTimeWindow({ ...api, blockTime: async n => ({ number: n,
+    timestamp: [0, 90, 100, 170, 182, 194][n]! }) }, timeWindow, 6, 'q_stale'), /boundary/);
 });
 test('provider mapping failure is recorded without broadening the date range', async () => {
   const h = await timeHarness((url, _body, result) => url.searchParams.get('action') === 'getblocknobytime' ?

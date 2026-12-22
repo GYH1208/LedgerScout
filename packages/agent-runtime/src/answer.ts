@@ -1,5 +1,5 @@
 import { formatWei, formatTokenAmount, isBalanceKind, type QueryResult } from '@ledgerscout/chain-data';
-import { renderFlowSummary, renderCounterparties } from './flow-answer.js';
+import { flowSampleKey, renderFlowSummary, renderCounterparties } from './flow-answer.js';
 type Claim = { queryId: string; field: string; recordId?: string };
 export type AnswerDraft = { kind: 'answer' | 'clarification' | 'unsupported'; queryIds?: string[]; claims?: Claim[]; message?: string; interpretation?: string };
 const fields = new Set(['eth', 'wei', 'token_balance', 'count', 'incoming.count', 'outgoing.count', 'categories', 'transaction', 'flow_summary', 'counterparties']);
@@ -63,23 +63,42 @@ function section(q: QueryResult, claims: Claim[]) {
   const window = w ? `\n目标时间：${time(w.startTimestamp)} 至 ${time(w.endTimestamp)}（北京时间 Asia/Shanghai，含首尾秒）${w.clipped ? '；末端已截到查询时刻' : ''}` : '';
   const header = `Ethereum Mainnet | 地址 ${q.address}${q.kind === 'get_erc20_balance' ? `\n代币合约：${q.contractAddress}` : ''}\n${range} | 获取时间 ${q.fetchedAt}${window}\n证据：${q.queryId}`;
   if (q.status === 'error') return `${header}\n查询失败：${q.error?.code ?? 'ERROR'} ${q.error?.message ?? ''}`;
-  const facts = claims.map(c => claimText(c, q));
+  const facts = [...new Set(claims.map(c => claimText(c, q)))];
   const completeness = isBalanceKind(q.kind) ? q.completeness.complete ? '该区块余额查询完成。' : '余额已取得，精度信息未完成；仅使用原始单位。' :
     q.completeness.complete ? '该查询声明范围已遍历完成。' : '仅获取部分历史，未覆盖完整查询范围。';
   const directions = q.kind === 'list_asset_transfers' ? ['incoming', 'outgoing'].map(d => `${d === 'incoming' ? '流入' : '流出'}：${q.data[d].complete ? '范围完成' : '部分历史'}，停止原因 ${q.data[d].stopReason}`).join('；') : `停止原因：${q.completeness.stopReason}`;
   return `${header}\n${facts.join('\n')}\n${completeness}\n${directions}${q.error ? `\n异常：${q.error.code} ${q.error.message}` : ''}`;
 }
+function renderSections(queries: QueryResult[], claimsFor: (q: QueryResult) => Claim[]) {
+  const seen = new Map<string, string>();
+  return queries.map(q => {
+    const claims = claimsFor(q);
+    const fields = new Set(claims.map(c => c.field));
+    if (q.kind === 'list_asset_transfers' && q.status !== 'error' && !q.error &&
+        fields.size === 2 && fields.has('flow_summary') && fields.has('counterparties')) {
+      const key = flowSampleKey(q);
+      const first = seen.get(key);
+      if (first) return `证据：${q.queryId} 与 ${first} 的转账样本和覆盖范围相同，仅统计一次。`;
+      seen.set(key, q.queryId);
+    }
+    return section(q, claims);
+  }).join('\n\n');
+}
 export function renderAnswer(draft: AnswerDraft, queries: QueryResult[]): string {
   if (draft.kind !== 'answer') return draft.message!;
   const selected = queries.filter(q => draft.queryIds!.includes(q.queryId));
-  return selected.map(q => section(q, draft.claims!.filter(c => c.queryId === q.queryId))).join('\n\n') +
-    (draft.interpretation ? `\n\n解释与假设：${draft.interpretation}` : '');
+  // Coverage and direction-specific conclusions are derived from evidence.
+  // An unstructured model explanation cannot be checked against those facts.
+  const flowAnalysis = draft.claims!.some(c => c.field === 'flow_summary' || c.field === 'counterparties');
+  const interpretation = flowAnalysis ? undefined : draft.interpretation;
+  return renderSections(selected, q => draft.claims!.filter(c => c.queryId === q.queryId)) +
+    (interpretation ? `\n\n解释与假设：${interpretation}` : '');
 }
 export function fallbackAnswer(queries: QueryResult[], reason = '', includeFlows = false): string {
-  const text = queries.map(q => {
+  const text = renderSections(queries, q => {
     const fields = q.kind === 'get_erc20_balance' ? ['token_balance'] : q.kind === 'get_eth_balance' ? ['eth', 'wei'] : q.kind === 'list_normal_transactions' ? ['count'] :
       includeFlows ? ['flow_summary', 'counterparties'] : ['incoming.count', 'outgoing.count', 'categories'];
-    return section(q, q.status === 'error' ? [] : fields.map(field => ({ queryId: q.queryId, field })));
-  }).join('\n\n');
+    return q.status === 'error' ? [] : fields.map(field => ({ queryId: q.queryId, field }));
+  });
   return [text, reason].filter(Boolean).join('\n\n') || '未取得可用于回答的数据。';
 }

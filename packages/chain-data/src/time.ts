@@ -30,10 +30,16 @@ export async function resolveTimeWindow(api: Pick<Api, 'blockByTime' | 'blockTim
   snapshot: number, sourceQueryId: string): Promise<ResolvedTimeWindow> {
   ensure(validTimeWindow(window) && window.startTimestamp >= 1, 'invalid time window');
   const startBlock = await api.blockByTime(window.startTimestamp - 1) + 1;
-  const endBlock = Math.min(await api.blockByTime(window.endTimestamp), snapshot);
+  let endBlock = Math.min(await api.blockByTime(window.endTimestamp), snapshot);
+  // The time index can lag the RPC head by a block. Read the successor
+  // first so it can serve either side of the proof within four headers.
+  const successor = endBlock < snapshot ? await api.blockTime(endBlock + 1) : undefined;
+  if (successor && successor.timestamp <= window.endTimestamp) endBlock++;
   ensure(startBlock >= 1 && startBlock <= endBlock && endBlock <= snapshot, 'requested time window has no available mined blocks');
   const proof: BlockTime[] = [];
-  for (const n of new Set([startBlock - 1, startBlock, endBlock, ...(endBlock < snapshot ? [endBlock + 1] : [])])) proof.push(await api.blockTime(n));
+  for (const n of new Set([startBlock - 1, startBlock, endBlock, ...(endBlock < snapshot ? [endBlock + 1] : [])])) {
+    proof.push(successor?.number === n ? successor : await api.blockTime(n));
+  }
   const resolved = { ...window, startBlock, endBlock, snapshot, sourceQueryId, proof };
   ensure(validResolvedWindow(resolved), 'timestamp boundary verification failed');
   return resolved;

@@ -214,11 +214,13 @@ export class QueryService {
         return summary;
       });
       while (page.length > 1 && Buffer.byteLength(JSON.stringify(page), 'utf8') > 1600) page.pop();
-      return { queryId, collection, offset, records: page, totalAvailable: records.length,
+      return { queryId, collection, offset, records: page, totalAvailable: records.length, coverage: flow.coverage,
         hasMore: offset + page.length < records.length, upstreamComplete: q.completeness.complete };
     }
+    const upstreamComplete = collection === 'incoming' || collection === 'outgoing'
+      ? Boolean(q.data[collection].complete) : q.completeness.complete;
     return { queryId, collection, offset, records: records.slice(offset, offset + limit), totalAvailable: records.length,
-      hasMore: offset + limit < records.length, upstreamComplete: q.completeness.complete };
+      hasMore: offset + limit < records.length, upstreamComplete };
   }
 }
 export const createQueryService = (options: ConstructorParameters<typeof QueryService>[0]) => new QueryService(options);

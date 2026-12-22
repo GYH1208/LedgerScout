@@ -5,33 +5,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseConfig } from '@ledgerscout/chain-data';
 import { flowQuery, row, owner, peer } from '../../chain-data/test/fixtures/flows.js';
-import { parseAnswer, renderAnswer } from '../src/answer.js';
+import { fallbackAnswer, parseAnswer, renderAnswer } from '../src/answer.js';
 import { runAgent } from '../src/runtime.js';
 import type { ModelRequest } from '../src/types.js';
 const final = (queryId: string) => ({ content: JSON.stringify({ kind: 'answer', queryIds: [queryId],
   claims: [{ queryId, field: 'flow_summary' }, { queryId, field: 'counterparties' }] }) });
 function id(r: ModelRequest): string { return JSON.parse(r.messages.find(m => m.role === 'tool')!.content).queryId; }
-async function harness(partial = false, rich = false) {
+async function harness(partial: boolean | 'incoming' = false, rich = false) {
   const dir = await mkdtemp(join(tmpdir(), 'ledger-flow-runtime-')); let http = 0; let models = 0;
   const config = parseConfig({ ALCHEMY_API_KEY: 'offline', ETHERSCAN_API_KEY: 'offline', REQUEST_INTERVAL_MS: '0', MAX_RETRIES: '0' });
   const request = async (r: ModelRequest) => {
     models++;
     if (!r.messages.some(m => m.role === 'tool')) return { content: '', toolCalls: [{ id: 'transfers', name: 'list_asset_transfers',
-      arguments: { address: owner, ...(partial ? { pageSize: 1, maxRecords: 1 } : {}) } }] };
+      arguments: { address: owner, ...(partial === true ? { pageSize: 1, maxRecords: 1 } : {}) } }] };
     if (!r.messages.some(m => m.role === 'tool' && m.name === 'analyze_asset_flows')) return { content: '', toolCalls: [
       { id: 'analysis', name: 'analyze_asset_flows', arguments: { queryId: id(r) } }] };
     return final(id(r));
   };
   const fetcher = (async (_input, init) => {
     http++; const b = JSON.parse(String(init?.body)); const incoming = b.params?.[0]?.toAddress === owner;
-    const transfers = Array.from({ length: rich ? 5 : 1 }, (_, i) => ({
-      uniqueId: (incoming ? 'in' : 'out') + i, hash: '0x' + 'a'.repeat(64), blockNum: '0xa',
+    const offset = Number(b.params?.[0]?.pageKey ?? 0);
+    const length = partial === 'incoming' ? (incoming ? Number(b.params[0].maxCount) : 0) : rich ? 5 : 1;
+    const transfers = Array.from({ length }, (_, i) => ({
+      uniqueId: (incoming ? 'in' : 'out') + (offset + i), hash: '0x' + 'a'.repeat(64), blockNum: '0xa',
       from: incoming ? rich ? '0x' + String(i + 2).repeat(40) : peer : owner, to: incoming ? owner : peer,
       category: rich ? 'erc20' : 'external', asset: rich ? 'TESTTOKEN' : 'ETH', value: incoming ? 2 : 3,
       rawContract: { value: incoming ? '0x1bc16d674ec80000' : '0x29a2241af62c0000', decimal: '0x12', address: rich ? '0x' + String(i + 2).repeat(40) : null },
     }));
     const value = b.method === 'eth_chainId' ? '0x1' : b.method === 'eth_blockNumber' ? '0xa' :
-      { transfers, ...(partial ? { pageKey: incoming ? 'more-in' : 'more-out' } : {}) };
+      { transfers, ...(partial && length ? { pageKey: String(offset + length) } : {}) };
     return Response.json({ jsonrpc: '2.0', id: b.id, result: value });
   }) as typeof fetch;
   const run = (extra: Partial<Parameters<typeof runAgent>[0]> = {}) => runAgent({ input: `分析 ${owner} 的资金流和主要往来地址`, config,
@@ -58,10 +60,106 @@ test('Pi queries transfers then analyzes full evidence with no extra data reques
     assert.equal(r.queries[0]?.data.flowAnalysis.assets[0].netAmount, '-1');
   } finally { await h.close(); }
 });
+test('a page-size change reuses both directions at the same 50-record limit', async () => {
+  const h = await harness('incoming');
+  let turn = 0;
+  try {
+    const r = await h.run({ request: async req => {
+      if (++turn <= 2) return { content: '', toolCalls: [{ id: 'transfers' + turn, name: 'list_asset_transfers',
+        arguments: { address: owner, ...(turn === 2 ? { pageSize: 50, maxPages: 2 } : {}) } }] };
+      return final(id(req));
+    } });
+    assert.equal(r.counts.http, 5); // chain, snapshot, two incoming pages, one outgoing page
+    assert.equal(h.calls().http, 5);
+    assert.equal(r.queries.length, 1);
+    assert.equal(r.queries[0]?.data.incoming.count, 50);
+    assert.equal(r.status, 'partial');
+    assert.equal((r.answer.match(/资金流分析/g) ?? []).length, 1);
+    assert.doesNotMatch(r.answer, /未通过校验/);
+  } finally { await h.close(); }
+});
+test('a larger attainable sample or a different block range must not hit the transfer cache', async () => {
+  const h = await harness('incoming');
+  let turn = 0;
+  try {
+    const r = await h.run({ request: async () => ++turn === 1 ? { content: '', toolCalls: [
+      { id: 'small', name: 'list_asset_transfers', arguments: { address: owner, pageSize: 1, maxPages: 1 } },
+      { id: 'more', name: 'list_asset_transfers', arguments: { address: owner, pageSize: 2, maxPages: 1 } },
+      { id: 'other', name: 'list_asset_transfers', arguments: { address: owner, pageSize: 2, maxPages: 1, startBlock: 5 } },
+    ] } : { content: JSON.stringify({ kind: 'clarification', message: '请选择范围' }) } });
+    assert.deepEqual(r.queries.map(q => [q.range.startBlock, q.data.incoming.count]), [[0,1],[0,2],[5,2]]);
+    assert.equal(r.counts.http, 8);
+    assert.equal((r.answer.match(/资金流分析/g) ?? []).length, 3);
+  } finally { await h.close(); }
+});
+test('identical samples render once in normal and fallback answers without hiding either evidence ID', () => {
+  const q = flowQuery([row('a'), row('b')]);
+  const other = { ...flowQuery([row('b'), row('a')]), queryId: 'q_other' };
+  const queries = [q, other];
+  const draft = parseAnswer(JSON.stringify({ kind: 'answer', queryIds: queries.map(x => x.queryId),
+    claims: queries.flatMap(x => JSON.parse(final(x.queryId).content).claims) }), queries);
+  for (const answer of [renderAnswer(draft, queries), fallbackAnswer(queries, '', true)]) {
+    assert.equal((answer.match(/资金流分析/g) ?? []).length, 1);
+    assert.match(answer, /q_flow/);
+    assert.match(answer, /q_other/);
+  }
+  other.data.incoming.transfers[0].rawValue = '0x3';
+  assert.equal((fallbackAnswer(queries, '', true).match(/资金流分析/g) ?? []).length, 2);
+});
 test('flow analysis cannot upgrade a page-limited source to complete', async () => {
   const h = await harness(true);
   try { const r = await h.run(); assert.equal(r.status, 'partial'); assert.match(r.answer, /部分历史|已取得样本/); }
   finally { await h.close(); }
+});
+test('historical follow-up explains an exhausted zero outflow without appending a contradictory model guess', async () => {
+  const h = await harness('incoming');
+  try {
+    const first = await h.run();
+    const queryId = first.queries[0]!.queryId;
+    const follow = await h.run({ sessionId: first.sessionId,
+      input: `请基于查询 ${queryId} 的现有证据分析主要往来地址，解释最大的资金流出去了哪里，不要刷新数据。`,
+      request: async () => ({ content: JSON.stringify({ ...JSON.parse(final(queryId).content),
+        interpretation: '如方向为流出而未显示，很可能是翻页上限未覆盖，需要继续分页。' }) }) });
+    assert.equal(follow.counts.http, 0);
+    assert.equal(follow.status, 'partial');
+    assert.match(follow.answer, /流入：部分历史/);
+    assert.match(follow.answer, /流出：范围完成/);
+    assert.match(follow.answer, /没有最大流出去向/);
+    assert.doesNotMatch(follow.answer, /翻页上限未覆盖|继续分页/);
+  } finally { await h.close(); }
+});
+test('a mixed tool batch cannot restart a stalled analysis of one explicitly named historical transfer query', async () => {
+  const h = await harness('incoming');
+  try {
+    const first = await h.run();
+    const queryId = first.queries[0]!.queryId;
+    const analysis = { name: 'analyze_asset_flows', arguments: { queryId } };
+    const peers = { name: 'read_query_evidence', arguments: { queryId, collection: 'flow_counterparties', offset: 0, limit: 20 } };
+    const batches = [[analysis], [peers], [analysis], [peers, { ...peers, arguments: { ...peers.arguments, collection: 'flow_assets' } }]];
+    const follow = await h.run({ sessionId: first.sessionId, input: `根据 ${queryId} 分析主要往来地址和最大流出，不要刷新`,
+      request: async () => {
+        const calls = batches.shift();
+        if (!calls) throw Error('No model budget left');
+        return { content: '', toolCalls: calls.map((call, i) => ({ ...call, id: `batch${batches.length}_${i}` })) };
+      } });
+    assert.equal(follow.status, 'partial');
+    assert.equal(follow.counts.models, 4);
+    assert.equal(follow.counts.http, 0);
+    assert.deepEqual(follow.queries.map(q => q.queryId), [queryId]);
+    assert.match(follow.answer, /主要对手方/);
+    assert.match(follow.answer, /没有最大流出去向/);
+    assert.match(follow.warnings.join(''), /重复/);
+  } finally { await h.close(); }
+});
+test('zero outgoing sample with incomplete coverage cannot establish the absence of outflows', () => {
+  const partial = flowQuery([row('in')], [], false);
+  const answer = fallbackAnswer([partial], '', true);
+  assert.match(answer, /不能断定没有流出/);
+  assert.doesNotMatch(answer, /没有最大流出去向/);
+  const paid = flowQuery([], [row('out', { direction: 'outgoing', from: owner, to: peer })]);
+  const paidAnswer = fallbackAnswer([paid], '', true);
+  assert.match(paidAnswer, /流出已知金额排名/);
+  assert.doesNotMatch(paidAnswer, /没有最大流出去向|不能断定没有流出/);
 });
 test('analysis request repairs a count-only answer instead of claiming analysis was completed', async () => {
   const h = await harness(); let turn = 0;

@@ -72,6 +72,17 @@ test('partial, empty and unknown counterparties retain source coverage', () => {
   const empty = analyzeFlows(flowQuery()); assert.deepEqual(empty.assets, []); assert.equal(empty.complete, true);
   assert.doesNotThrow(() => JSON.stringify(partial));
 });
+test('a truncated incoming sample does not mask exhausted outgoing evidence in previews or details', async () => {
+  const { createQueryService, parseConfig } = await import('../src/index.js');
+  const q = flowQuery([row('in')], [], false);
+  q.data.outgoing = flowQuery().data.outgoing;
+  const service = createQueryService({ config: parseConfig({}), outputDirectory: 'unused', initialResults: [q] });
+  const coverage = { incoming: { complete: false, stopReason: 'limit' }, outgoing: { complete: true, stopReason: 'exhausted' } };
+  assert.deepEqual(previewFlows(analyzeFlows(q)).coverage, coverage);
+  assert.equal(service.readEvidence(q.queryId, 'incoming', 0, 1).upstreamComplete, false);
+  assert.equal(service.readEvidence(q.queryId, 'outgoing', 0, 1).upstreamComplete, true);
+  assert.deepEqual(service.readEvidence(q.queryId, 'flow_counterparties', 0, 1).coverage, coverage);
+});
 test('failed or non-transfer queries cannot supply flow facts', () => {
   assert.throws(() => analyzeFlows({ ...flowQuery(), kind: 'get_eth_balance' }), /INVALID_ARGUMENT/);
   assert.throws(() => analyzeFlows({ ...flowQuery(), status: 'error' }), /INVALID_ARGUMENT/);

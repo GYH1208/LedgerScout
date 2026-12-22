@@ -112,7 +112,7 @@ export function analyzeFlows(query: QueryResult): FlowAnalysis {
 }
 
 export function previewFlows(report: FlowAnalysis) {
-  const preview = { queryId: report.sourceQueryId, complete: report.complete, counts: report.counts,
+  const preview = { queryId: report.sourceQueryId, complete: report.complete, coverage: report.coverage, counts: report.counts,
     assetCount: report.assets.length, counterpartyCount: report.counterparties.length, issueCount: report.issues.length,
     unidentifiedAssetCount: report.unidentifiedAssetCount, excludedRecordCount: report.excludedRecordIds.length,
     assets: report.assets.slice(0, 3).map(a => ({ key: a.key, symbol: a.symbol, incoming: a.incoming.amount,

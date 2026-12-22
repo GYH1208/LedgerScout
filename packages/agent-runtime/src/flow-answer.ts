@@ -1,4 +1,17 @@
-import { analyzeFlows, type QueryResult, type FlowAmount, type FlowAsset } from '@ledgerscout/chain-data';
+import { analyzeFlows, flowRecordFingerprint, type QueryResult, type FlowAmount, type FlowAsset } from '@ledgerscout/chain-data';
+
+// Page order and cursors can change without changing the evidence. Include
+// amounts and conflicts as well as IDs so different facts never collapse.
+export function flowSampleKey(q: QueryResult): string {
+  const w = q.range.timeWindow;
+  const sides = [q.data.incoming, q.data.outgoing].map(side => [
+    side.complete, side.stopReason, side.conflictingRecordIds,
+    side.transfers.map((row: Record<string, unknown>) =>
+      JSON.stringify([row.id, row.asset, flowRecordFingerprint(row)])).sort(),
+  ]);
+  return JSON.stringify([q.network, q.address.toLowerCase(), q.range.startBlock, q.range.endBlock,
+    w?.startTimestamp, w?.endTimestamp, w?.clipped, q.status, sides]);
+}
 
 const units = (a: FlowAmount, asset: FlowAsset) => a.amount !== null ? a.amount : `${a.raw} 原始单位（精度${asset.precisionStatus === 'conflict' ? '冲突' : '缺失'}，未换算）`;
 const records = (ids: string[]) => ids.slice(0, 3).join(', ') + (ids.length > 3 ? `，另${ids.length - 3}条` : '');
@@ -6,6 +19,13 @@ export function renderFlowSummary(query: QueryResult): string {
   const r = analyzeFlows(query);
   const lines = [`资金流分析：${r.complete ? '源查询声明范围完成' : '仅已取得样本，部分历史'}；净流量不等于利润或余额变化，不含gas。`,
     `去重后流入 ${r.counts.incoming} 条，流出 ${r.counts.outgoing} 条；自转 ${r.counts.self} 条单列，不参与净额及对手方排名。`];
+  // An empty ranking alone is not proof of zero transfers: self transfers
+  // and conflicting records can also have been excluded from the ranking.
+  if (query.data.outgoing.count === 0) {
+    lines.push(r.coverage.outgoing.complete
+      ? '所查范围和转账类别内，流出已查完，共 0 条，没有最大流出去向。'
+      : '流出记录尚未查全，当前样本为 0 条，不能断定没有流出。');
+  }
   for (const a of r.assets.slice(0, 10)) {
     const label = a.tokenAddress ? `${JSON.stringify(a.symbol ?? '未标识')} ERC20 ${a.tokenAddress}` : 'ETH（外部与内部转账）';
     const net = a.netAmount !== null ? a.netAmount : `${a.netRaw} 原始单位（精度${a.precisionStatus === 'conflict' ? '冲突' : '缺失'}，未换算）`;

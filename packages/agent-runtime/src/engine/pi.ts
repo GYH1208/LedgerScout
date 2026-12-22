@@ -43,6 +43,8 @@ export async function runPi(options: {
   messages: ChatMessage[]; tools: RuntimeTool[]; request: RequestModel; signal?: AbortSignal;
   maxRequests: number; onEvent?: (event: EngineEvent) => Promise<void>;
   followUp?: () => string | undefined; shouldFinalize?: () => boolean;
+  /** The caller already has a fully supported local answer for this batch. */
+  finishAfterTools?: () => boolean;
   /** Executor owns strict validation after durable attempt accounting. Provider still sees original schemas. */
   validateInExecute?: boolean;
 }): Promise<{ content: string; messages: ChatMessage[]; requests: number; exhausted: boolean }> {
@@ -58,7 +60,8 @@ export async function runPi(options: {
   const messages = options.messages.map(toPi);
   const result = await runAgentLoop([], { messages, tools }, {
     model, convertToLlm: m => m as Message[], toolExecution: 'sequential',
-    finishTurn: () => requests >= options.maxRequests ? { action: 'end' } : undefined,
+    finishTurn: turn => requests >= options.maxRequests || (turn.toolResults.length && options.finishAfterTools?.())
+      ? { action: 'end' } : undefined,
     getFollowUpMessages: async () => {
       const instruction = options.followUp?.();
       return instruction ? [{ role: 'user', content: instruction, timestamp: Date.now() }] : [];

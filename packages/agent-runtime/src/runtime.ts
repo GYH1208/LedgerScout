@@ -30,6 +30,19 @@ type Options = { fastBalance?: boolean; input: string; config: Config; request: 
   counter?: TokenCounter; limits?: Partial<Limits>; now?: () => Date; onEvent?: (event: { type: string; [key: string]: unknown }) => void };
 const activeSessions = new Set<string>();
 
+// Only reuse a differently paginated request when neither direction could
+// contribute another row, and the old result fits the new record limit.
+function coversTransfers(q: QueryResult, input: ReturnType<typeof validateQuery>, snapshot: number | undefined) {
+  if (q.kind !== 'list_asset_transfers' || q.error || q.status === 'error' ||
+      q.address.toLowerCase() !== input.address.toLowerCase()) return false;
+  const window = q.range.timeWindow;
+  if (q.range.startBlock !== (window?.startBlock ?? input.startBlock) ||
+      q.range.endBlock !== (input.endBlock ?? window?.endBlock ?? snapshot)) return false;
+  const capacity = Math.min(input.maxRecords, input.pageSize * input.maxPages);
+  return [q.data.incoming, q.data.outgoing].every(side =>
+    side.complete ? side.count <= capacity : side.count === capacity);
+}
+
 export async function runAgent(options: Options): Promise<RunResult> {
   if (options.resumeRunId && (!options.sessionId || options.input.trim())) throw new Error('Resume requires sessionId and no new input / 问题');
   const sessionId = options.sessionId ?? `s_${randomUUID()}`;
@@ -235,6 +248,8 @@ async function execute(options: Options, sessionId: string, recovery?: Awaited<R
     let stagnant = recovery?.state.stagnant ?? 0;
     cp.stagnant=stagnant;
     function progress(repeated:boolean) {
+      // A subsequent call in the same batch must not undo the stop decision.
+      if (stagnant >= 2) return;
       stagnant = repeated ? stagnant+1 : 0;
       cp.stagnant=stagnant;
       if(stagnant===2)result.warnings.push('连续两次重复读取相同证据，已停止查询并汇总。');
@@ -262,8 +277,11 @@ async function execute(options: Options, sessionId: string, recovery?: Awaited<R
           throw Error('INVALID_ARGUMENT: use the exact user-supplied startBlock and endBlock');
         if (!allowedAddresses.has(normalized.address.toLowerCase())) throw new Error('INVALID_ARGUMENT: address was not supplied by the user');
         if (definition.name === 'get_erc20_balance' && !allowedContracts.has(normalized.contractAddress!)) throw new Error('INVALID_ARGUMENT: token contract was not supplied by the user');
-        const signature = `${definition.name}:${JSON.stringify({ ...normalized, address: normalized.address.toLowerCase() })}`;
-        const cached = cache.get(signature);
+        const signature = `${definition.name}:${JSON.stringify({ ...normalized, address: normalized.address.toLowerCase(),
+          startBlock: cp.timeWindow && args.startBlock === undefined ? undefined : normalized.startBlock })}`;
+        const cached = cache.get(signature) ?? (definition.name === 'list_asset_transfers'
+          ? activeChainQueries().find(q => (args.startBlock === undefined || q.range.startBlock === normalized.startBlock) &&
+              coversTransfers(q, normalized, cp.snapshot)) : undefined);
         if (cached) { progress(true); await record('query_cache_hit', { toolCallId, queryId: cached.queryId }); return preview(cached); }
         if ((failures.get(signature) ?? 0) >= 2) throw new Error('Repeated failed query blocked; change parameters or finish');
         const toolController = new AbortController();
@@ -428,6 +446,19 @@ async function execute(options: Options, sessionId: string, recovery?: Awaited<R
       // The gateway fits every actual request with its actual tool set, including retries.
       const messages = useSavedMessages ? cp.messages : buildMessages();
       const engineResult = await runPi({ messages, tools, signal, maxRequests: limits.maxModelRequests,
+        finishAfterTools: () => {
+          if (stagnant < 2 || !historyOnly || !wantsFlows || signal.aborted) return false;
+          const ids = new Set(input.match(/\bq_[a-zA-Z0-9_-]+\b/g));
+          if (ids.size !== 1) return false;
+          const q = service!.all().find(q => ids.has(q.queryId) && canUseEvidence(q));
+          // Only the exact, authorized query already analyzed by the tool
+          // can be rendered without another model turn.
+          if (!q || q.kind !== 'list_asset_transfers' || q.status === 'error' || !reads.has(q.queryId)) return false;
+          draft = parseAnswer(JSON.stringify({ kind: 'answer', queryIds: [q.queryId],
+            claims: ['flow_summary', 'counterparties'].map(field => ({ queryId: q.queryId, field })) }), [q]);
+          needsRepair = false;
+          return true;
+        },
         shouldFinalize:()=> !replayReply && (stagnant>=2 || result.counts.tools>=limits.maxToolCalls ||
           result.counts.http>=limits.maxHttpRequests || (result.counts.tools>0 &&
           previousElapsed+performance.now()-began+limits.modelTimeoutMs>=limits.runTimeoutMs)),
