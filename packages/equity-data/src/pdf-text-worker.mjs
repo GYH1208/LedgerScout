@@ -9,16 +9,18 @@ const maxCharacters=500000;
 const loading=getDocument({
   data:new Uint8Array(workerData),
   standardFontDataUrl:resolve(pdfRoot,'standard_fonts').replaceAll('\\','/')+'/',
+  cMapUrl:resolve(pdfRoot,'cmaps').replaceAll('\\','/')+'/',cMapPacked:true,
   useSystemFonts:false,disableFontFace:true,isEvalSupported:false,useWasm:false,
   useWorkerFetch:false,stopAtErrors:true,verbosity:VerbosityLevel.ERRORS,
 });
 try {
   const document=await loading.promise;
-  const lines=[];
+  const lines=[],pages=[];
   const warnings=[];
   let remaining=maxCharacters;
   let skippedPages=0;
   for(let pageNumber=1;pageNumber<=Math.min(maxPages,document.numPages)&&remaining>0;pageNumber++){
+    const firstLine=lines.length;
     const page=await document.getPage(pageNumber);
     const reader=page.streamTextContent().getReader();
     let line='',length=0;
@@ -35,6 +37,7 @@ try {
         }
       }
       if(line.trim())lines.push(line);
+      pages.push(lines.slice(firstLine).join('\n'));
       if(!length)skippedPages++;
     }finally{
       await reader.cancel().catch(()=>{});
@@ -43,7 +46,7 @@ try {
   }
   if(document.numPages>maxPages||remaining<=0)warnings.push('PDF text truncated at 100 pages or 500000 characters.');
   if(skippedPages)warnings.push(`${skippedPages} PDF pages had no extractable text and were not indexed; OCR was not run.`);
-  parentPort.postMessage({lines,warnings});
+  parentPort.postMessage({lines,pages,warnings});
 }catch{
   parentPort.postMessage(null);
 }finally{

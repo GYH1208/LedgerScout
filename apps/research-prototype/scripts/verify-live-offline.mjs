@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
-const output = fileURLToPath(
+const output = process.env.LEDGERSCOUT_QA_DIR ?? fileURLToPath(
     new URL("../../../docs/design/qa/", import.meta.url)
   ),
   browser = await chromium.launch({ channel: "chrome", headless: true }),
@@ -109,7 +109,7 @@ await page.route("**/api/**", async (route) => {
   });
 });
 try {
-  await page.goto("http://127.0.0.1:4173/?mode=live");
+  await page.goto((process.env.PROTOTYPE_URL ?? "http://127.0.0.1:4173") + "/?mode=live");
   await page.getByRole("button", { name: "离线接入测试" }).click();
   await page.getByRole("heading", { name: /ETH 余额/ }).waitFor();
   assert(

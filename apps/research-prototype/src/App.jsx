@@ -223,6 +223,7 @@ function Composer({
   inputRef,
   live = false,
   blocked = false,
+  research = false,
 }) {
   return (
     <form
@@ -242,12 +243,12 @@ function Composer({
         ref={inputRef}
         id={home ? "home-question" : "followup-question"}
         rows={1}
-        maxLength={2000}
+        maxLength={research ? 4000 : 2000}
         value={value}
         disabled={loading || blocked}
         onChange={(e) => setValue(e.target.value)}
         placeholder={
-          home
+          research ? (home ? "例如：比较两份材料的主要差异" : "继续研究所提供的材料") : home
             ? "例如：分析 vitalik.eth 最近七天的资金流"
             : live
             ? "继续提问，例如：查看主要往来地址"

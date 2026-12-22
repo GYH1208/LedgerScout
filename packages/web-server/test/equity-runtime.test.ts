@@ -97,3 +97,19 @@ test('resumed compacted evidence keeps its input-truncation limitation',async()=
   const result=await runEquityResearch({job:source,snapshot,peers:[],checkpoint:cp,saveCheckpoint:async()=>{},request:async()=>({content:JSON.stringify({analysis:'有限片段 [q_disclosure]',sourceRefs:['q_disclosure']})})});
   assert.ok(result.answer!.dataGaps.some(g=>g.includes('输入预算')));
 });
+
+test('cached equity analysis exposes only authorized disclosure tools',async()=>{
+ const source=job();
+ source.queries.push({queryId:'q_saved',symbol:'AAPL',source:'SEC disclosure',fetchedAt:snapshot.fetchedAt,data:{}});
+ let names:string[]=[];
+ const r=await runEquityResearch({job:source,snapshot,peers:[],saveCheckpoint:async()=>{},
+   readSavedDisclosure:async id=>({queryId:id,text:'原文',source:'SEC disclosure'}),
+   request:async req=>{
+     names=req.tools.map(t=>t.name);
+     return {content:JSON.stringify({analysis:'原文',sourceRefs:['q_saved']})};
+   }});
+ assert.ok(names.includes('read_saved_disclosure'));
+ assert.ok(!names.includes('read_sec_disclosure'));
+ assert.ok(!names.includes('compare_pool_peers'));
+ assert.equal(r.counts.dataHttpRequests,0);
+});

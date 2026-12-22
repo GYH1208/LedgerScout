@@ -8,14 +8,18 @@ export const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url)
 export class ModelError extends Error {
   constructor(message: string, readonly retryable = false) { super(message); }
 }
-export function loadRuntimeConfig(env = process.env) {
+export function loadModelConfig(env = process.env) {
   let local: Record<string, string | undefined> = {};
   try { local = parseEnv(readFileSync(join(workspaceRoot, '.env'), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Unable to read local model configuration'); }
   const key = (env.DEEPSEEK_API_KEY ?? local.DEEPSEEK_API_KEY ?? '').trim();
   const model = env.DEEPSEEK_MODEL ?? local.DEEPSEEK_MODEL ?? 'deepseek-flash';
   if (!['deepseek-flash', 'deepseek-v4-pro'].includes(model)) throw new Error('DEEPSEEK_MODEL must be deepseek-flash or deepseek-v4-pro');
-  return { key, model, chain: loadConfig(env), outputDirectory: join(workspaceRoot, 'runtime-results') };
+  return { key, model, outputDirectory: join(workspaceRoot, 'runtime-results') };
+}
+
+export function loadRuntimeConfig(env = process.env) {
+  return { ...loadModelConfig(env), chain: loadConfig(env) };
 }
 
 async function responseText(response: Response, signal: AbortSignal): Promise<string> {

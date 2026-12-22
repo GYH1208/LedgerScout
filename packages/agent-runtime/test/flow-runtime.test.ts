@@ -140,3 +140,17 @@ test('flow raw-detail requests keep truthful pagination without overflowing anal
     assert.equal(r.status, 'completed'); assert.equal(r.queries[0]?.data.incoming.count, 5);
   } finally { await h.close(); }
 });
+
+test('historical counterparty reads stop on the second duplicate page without refreshing data',async()=>{
+  const h=await harness();
+  try{
+    const first=await h.run(); const queryId=first.queries[0]!.queryId;let calls=0;
+    const follow=await h.run({sessionId:first.sessionId,input:'分析上次资金流的对手方 '+queryId,request:async r=>{
+      calls++;
+      if(r.finalOnly)return final(queryId);
+      return{content:'',toolCalls:[{id:'f'+calls,name:'read_query_evidence',arguments:{queryId,collection:'flow_counterparties',offset:0,limit:5}}]};
+    }});
+    assert.equal(follow.status,'completed');assert.equal(calls,4);assert.equal(follow.counts.http,0);
+    assert.match(follow.warnings.join(''),/重复/);
+  }finally{await h.close();}
+});

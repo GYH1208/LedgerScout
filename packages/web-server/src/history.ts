@@ -2,7 +2,7 @@ import { open, lstat, opendir, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import { CheckpointStore, defaultLimits, type RunResult } from '@ledgerscout/agent-runtime';
+import { CheckpointStore, ResearchStore, defaultLimits, type RunResult } from '@ledgerscout/agent-runtime';
 import { redact, isQueryKind, formatTokenAmount, type QueryResult } from '@ledgerscout/chain-data';
 import { WebStore } from './storage.js';
 import { validId, publicRun, type StoredJob } from './views.js';
@@ -69,6 +69,7 @@ export async function loadEvidence(base: string, job: StoredJob, ref: {queryId:s
 export async function recovery(base: string, job: StoredJob) {
   if (!job.runId || job.status === 'loading') return undefined;
   try {
+    if(job.kind==='research'){await new ResearchStore(base,job.sessionId).loadCheckpoint(job.runId);return {sessionId:job.sessionId,runId:job.runId};}
     // Route every dependency read (including parents, summaries and ENS proofs)
     // through the same bounded reader rather than checking paths after reading.
     await CheckpointStore.load(base,job.sessionId,job.runId,defaultLimits,async(path,max)=>{
@@ -82,6 +83,10 @@ export async function recovery(base: string, job: StoredJob) {
 
 export async function initializeHistory(base: string, store: WebStore, secrets: string[]) {
   for (const job of [...store.unfinished(),...store.unhashed()]) {
+    if(job.kind==='research'){
+      let summary;try{if(job.runId)summary=await new ResearchStore(base,job.sessionId).reconcile(job.runId);}catch{}
+      if(summary)store.finishResearch(job.id,summary);else if(job.status==='loading')store.interrupt(job.id,'通用研究已中断，可校验后手动恢复。');continue;
+    }
     let result: RunResult | undefined;
     if (job.runId) { try { result=await loadSummary(base,job.sessionId,job.runId); } catch {} }
     if (result) store.finish(job.id,redact(result,secrets) as RunResult);

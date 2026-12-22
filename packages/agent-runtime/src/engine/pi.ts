@@ -42,10 +42,13 @@ function toPi(m: ChatMessage): Message {
 export async function runPi(options: {
   messages: ChatMessage[]; tools: RuntimeTool[]; request: RequestModel; signal?: AbortSignal;
   maxRequests: number; onEvent?: (event: EngineEvent) => Promise<void>;
-  followUp?: () => string | undefined;
+  followUp?: () => string | undefined; shouldFinalize?: () => boolean;
+  /** Executor owns strict validation after durable attempt accounting. Provider still sees original schemas. */
+  validateInExecute?: boolean;
 }): Promise<{ content: string; messages: ChatMessage[]; requests: number; exhausted: boolean }> {
   let requests = 0; let exhausted = false; let fatal: unknown; let content = '';
-  const tools: AgentTool<any>[] = options.tools.map(t => ({ ...t, label: t.name, executionMode: 'sequential',
+  const tools: AgentTool<any>[] = options.tools.map(t => ({ ...t,
+    ...(options.validateInExecute ? {parameters: {type:'object',additionalProperties:true}} : {}), label: t.name, executionMode: 'sequential',
     execute: async (id, args, signal) => {
       signal?.throwIfAborted();
       const value = await raceSignal(t.execute(args, id, signal), signal);
@@ -72,9 +75,9 @@ export async function runPi(options: {
         options.signal?.throwIfAborted();
         if (requests >= options.maxRequests) throw new Error('Model request budget exhausted');
         requests++;
-        const finalOnly = requests === options.maxRequests;
+        const finalOnly = requests === options.maxRequests || options.shouldFinalize?.() === true;
         const reply = await raceSignal(options.request({ messages: fromPi(context.messages),
-          tools: finalOnly ? [] : getCurrentTools(context.messages).map(t => ({ ...t, parameters: { ...t.parameters } })), signal: options.signal, finalOnly }), options.signal);
+          tools: finalOnly ? [] : getCurrentTools(context.messages).map(t => ({ ...t, parameters: { ...(options.validateInExecute ? options.tools.find(original=>original.name===t.name)!.parameters : t.parameters) } })), signal: options.signal, finalOnly }), options.signal);
         if (reply.content) assistant.content.push({ type: 'text', text: reply.content });
         if (finalOnly && reply.toolCalls?.length) exhausted = true;
         if (!finalOnly) for (const call of reply.toolCalls ?? []) assistant.content.push({ type: 'toolCall', ...call, arguments: call.arguments as any });

@@ -15,6 +15,7 @@ export type Checkpoint = {
   queryRefs: { runId: string; queryId: string; hash: string }[]; snapshot?: number;
   cache: [string, string][]; failures: [string, number][]; repairUsed: boolean;
   elapsedMs: number; reservedMs: number; closed: boolean; resumedBy?: string;
+  stagnant?: number;
   timeWindow?: TimeWindow;
   tokenContracts?: string[];
   ensNames?: string[]; ensRefs?: EnsReference[]; ensReady?: boolean; ensLiteralAddresses?: string[];
@@ -73,6 +74,7 @@ export class CheckpointStore {
       if (!c.tokenUsage || c.tokenUsage.source !== 'provider' || !['inputTokens', 'outputTokens', 'totalTokens', 'reportedRequests', 'unknownRequests'].every(k => integer((c.tokenUsage as any)[k])) || c.tokenUsage.reportedRequests + c.tokenUsage.unknownRequests !== c.counts.models) invalid();
       if (!Number.isFinite(c.elapsedMs) || c.elapsedMs < 0 || !integer(c.reservedMs) || c.reservedMs > c.limits.runTimeoutMs! ||
         c.snapshot !== undefined && !integer(c.snapshot) || typeof c.repairUsed !== 'boolean') invalid();
+      if (c.stagnant!==undefined && (!integer(c.stagnant)||c.stagnant>c.counts.tools)) invalid();
       if (c.timeWindow !== undefined && !validTimeWindow(c.timeWindow)) invalid();
       if (!Array.isArray(c.messages) || !c.messages.length || c.messages.some(m => !['user', 'assistant', 'system', 'tool'].includes(m.role) || typeof m.content !== 'string')) invalid();
       if (c.reply && (typeof c.reply.content !== 'string' || c.reply.toolCalls && (!Array.isArray(c.reply.toolCalls) || c.reply.toolCalls.length > 128 || c.reply.toolCalls.some(t => typeof t.id !== 'string' || typeof t.name !== 'string' || !t.arguments || typeof t.arguments !== 'object' || Array.isArray(t.arguments))))) invalid();

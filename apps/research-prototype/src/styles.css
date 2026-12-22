@@ -1143,3 +1143,38 @@ th:last-child {
 .live-evidence section {
   padding-bottom: 8px;
 }
+
+.research-mode { display:flex; align-items:center; gap:12px; margin:20px 0; color:#6e6e73; font-size:14px; }
+.research-mode select { border:1px solid #d2d2d7; background:white; border-radius:9px; padding:9px 12px; color:#1d1d1f; font:inherit; }
+.research-materials { text-align:left; width:100%; margin-bottom:20px; }
+.research-material { display:grid; gap:7px; margin:14px 0; }
+.research-material label { color:#6e6e73; font-size:13px; }
+.research-material input,.research-material textarea { width:100%; min-width:0; border:1px solid #d2d2d7; background:#fff; border-radius:10px; padding:10px 12px; font:inherit; color:#1d1d1f; }
+.research-material textarea { resize:vertical; min-height:90px; }
+.research-evidence-text { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.7; margin:20px 0; padding:12px; border-left:3px solid #0071e3; background:#f5f5f7; }
+.research-result .live-answer-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+.is-home:has(.research-materials) .home-content { margin-top:clamp(20px,6vh,70px); padding-top:8px; padding-bottom:35px; }
+.is-home:has(.research-materials) { overflow-y:auto; }
+
+.composer-dock .research-materials { max-height:260px; overflow-y:auto; padding:0 8px; }
+.attachment-heading, .attachment-row, .file-picker {
+  display:flex; align-items:center; gap:10px; color:#545760; font-size:13px;
+}
+.attachment-heading { justify-content:space-between; margin:10px 0; }
+.attachment-heading strong { font-size:15px; color:#1d1d1f; }
+.file-picker {
+  position:relative; padding:16px; border:1px dashed #a5b7cf; border-radius:12px;
+  color:#0065ca; background:#f7faff; flex-wrap:wrap; font-size:14px;
+}
+.file-picker:focus-within { outline:2px solid #0071e3; }
+.file-picker:hover { background:#eff6ff; }
+.file-picker:has(:disabled) { opacity:.65; }
+.file-picker input { cursor:pointer; position:absolute; inset:0; width:100%; height:100%; opacity:0; }
+.file-picker small { color:#555c69; margin-left:auto; }
+.attachment-row { padding:10px 6px; border-bottom:1px solid #e1e4e9; }
+.attachment-row span { flex:1; min-width:0; overflow-wrap:anywhere; }
+.attachment-row button { display:flex; padding:7px; color:inherit; background:transparent; border:none; }
+.material-note { font-size:13px; line-height:1.65; color:#626772; margin:10px 0 18px; text-align:left; }
+.attachment-heading .over-limit { color:#ae2424; }
+.research-materials .text-action { padding:5px 0; }
+@media(max-width:600px){.file-picker small {width:100%;}}

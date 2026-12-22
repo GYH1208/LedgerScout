@@ -10,7 +10,9 @@ import {
   FileText,
 } from "@phosphor-icons/react";
 import { Composer, Drawer, CopyAddress, useNarrow } from "./App.jsx";
-import { getState, startRun, cancelRun, getEvidence } from "./live-api.js";
+import { ResearchMaterials, encodeUpload } from "./ResearchMaterials.jsx";
+import { ResearchResult, ResearchEvidence } from "./ResearchResult.jsx";
+import { getState, startRun, cancelRun, getEvidence, getResearchEvidence } from "./live-api.js";
 const statuses = {
   loading: "正在查询",
   completed: "查询完成",
@@ -70,8 +72,8 @@ function QueryInfo({ data, notify, loadMore }) {
         <p>{range(q)}</p>
         <p className="muted">获取时间：{date(q.fetchedAt)} · Asia/Shanghai</p>
         <p>
-          {q.kind === "get_erc20_balance"
-            ? q.status === "error" ? "未取得该区块余额" : q.completeness.complete ? "该区块余额查询完成" : "已取得原始余额，代币精度未知"
+          {q.status === "error" ? "未取得数据，请检查下方的失败原因。" : q.kind === "get_erc20_balance"
+            ? q.completeness.complete ? "该区块余额查询完成" : "已取得原始余额，代币精度未知"
             : q.completeness.complete ? "该查询声明范围已遍历完成" : "部分数据，仅覆盖已取得记录"}
         </p>
         <p className="muted">停止原因：{q.completeness.stopReason}</p>
@@ -199,6 +201,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
         )}
       </div>
     );
+  if(r.kind==="research")return <ResearchResult run={r} onEvidence={(id,element)=>open(turn.id,id,element,true)} resume={resume} busy={busy}/>;
   const ids = new Map(r.queries.map((q) => [q.queryId, q]));
   return (
     <div className="answer live-answer">
@@ -246,7 +249,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
                   : q.kind === "list_asset_transfers"
                   ? "双向转账"
                   : "普通交易"}{" "}
-                · {q.completeness.complete ? "范围完成" : "部分数据"}
+                · {q.status==="error"?"未取得数据":q.completeness.complete ? "范围完成" : "部分数据"}
                 <small>{q.queryId}</small>
               </span>
               <ArrowRight size={16} />
@@ -263,7 +266,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
         运行 {r.runId}
         <br />
         模型 {r.counts.models} 次 · 工具 {r.counts.tools} 次 · 数据 HTTP{" "}
-        {r.counts.http} 次<br />
+        {r.counts.http} 次{r.elapsedMs!==undefined && ` · ${(r.elapsedMs/1000).toFixed(1)} 秒`}<br />
         供应商已报告 {r.tokenUsage.totalTokens} Token
         {r.tokenUsage.unknownRequests
           ? `；${r.tokenUsage.unknownRequests} 次请求用量未知`
@@ -282,7 +285,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
     </div>
   );
 }
-export function LiveApp({ onEquity }) {
+export function LiveApp({ onEquity, initialKind="ethereum" }) {
   const [state, setState] = useState({
       sessions: [],
       ready: false,
@@ -290,6 +293,9 @@ export function LiveApp({ onEquity }) {
     }),
     [active, setActive] = useState(null),
     [question, setQuestion] = useState(""),
+    [draftKind,setDraftKind]=useState(initialKind),
+    [files,setFiles]=useState([]),
+    [materials,setMaterials]=useState([{title:"材料1",text:""}]),
     [error, setError] = useState(""),
     [sending, setSending] = useState(false),
     [nav, setNav] = useState(false),
@@ -342,6 +348,10 @@ export function LiveApp({ onEquity }) {
     turns = session?.turns ?? [],
     loading = turns.some((t) => t.status === "loading"),
     home = !turns.length;
+  const kind=session?.kind??draftKind;
+  const directOnly=kind==="ethereum" && state.configured?.alchemy && !state.configured.deepseek;
+  const ready=directOnly || (state.capabilities?.[kind]?.ready??state.ready);
+  const needsMaterials=kind==="research"&&!turns.at(-1)?.run?.sources?.length;
   useEffect(() => {
     if (scroll.current) {
       if (previous.current.id !== active) scroll.current.scrollTop = 0;
@@ -374,6 +384,8 @@ export function LiveApp({ onEquity }) {
   }, [panel, narrow]);
   function choose(id) {
     setActive(id);
+    setMaterials([{title:"材料1",text:""}]);
+    setFiles([]);
     setQuestion("");
     setNav(false);
     sequence.current++;
@@ -384,14 +396,25 @@ export function LiveApp({ onEquity }) {
     requestAnimationFrame(() => inputRef.current?.focus());
   }
   async function submit() {
-    if (!question.trim() || sending || state.busy || !state.ready || error) return;
+    if (!question.trim() || sending || state.busy || !ready || error) return;
     setSending(true);
     try {
+      const attach=kind==="research"&&(home||needsMaterials);
+      const texts=materials.filter(m=>m.text.trim());
+      if (attach && (texts.length+files.length>4 || texts.some(m=>!m.title.trim()) ||
+        texts.reduce((n,m)=>n+new TextEncoder().encode(m.text).length,0)>16000)) {
+        notify("请检查材料标题、份数和粘贴文本长度");
+        return;
+      }
       const next = await startRun({
         question: question.trim(),
+        kind,
+        ...(attach?{texts,...(files.length?{files:await Promise.all(files.map(encodeUpload))}:{})}:{}),
         ...(active ? { sessionId: active } : {}),
       });
       setActive(next.sessionId);
+      setMaterials([{title:"材料1",text:""}]);
+      setFiles([]);
       setQuestion("");
       sequence.current++;
       setPanel(null);
@@ -417,7 +440,7 @@ export function LiveApp({ onEquity }) {
     if (state.busy || sending) return;
     setSending(true);
     try {
-      await startRun({ sessionId: run.sessionId, resumeRunId: run.runId });
+      await startRun({ kind, sessionId: run.sessionId, resumeRunId: run.runId });
       await refresh();
     } catch (e) {
       notify(e.message);
@@ -425,12 +448,12 @@ export function LiveApp({ onEquity }) {
       setSending(false);
     }
   }
-  async function open(jobId, queryId, element) {
+  async function open(jobId, queryId, element, research=false) {
     trigger.current = element;
     const seq = ++sequence.current;
     setPanel({ jobId, queryId, loading: true });
     try {
-      const data = await getEvidence(jobId, queryId);
+      const data = research?await getResearchEvidence(jobId,queryId):await getEvidence(jobId, queryId);
       if (seq === sequence.current) setPanel({ jobId, queryId, ...data });
     } catch (e) {
       if (seq === sequence.current)
@@ -461,6 +484,8 @@ export function LiveApp({ onEquity }) {
       notify(e.message);
     }
   }
+  const materialForm = <ResearchMaterials {...{materials,setMaterials,files,setFiles,notify}} busy={state.busy||sending}/>;
+  const chain=state.capabilities?.ethereum;
   const sidebar = (
     <>
       <a
@@ -473,7 +498,7 @@ export function LiveApp({ onEquity }) {
       >
         LedgerScout
       </a>
-      <p className="sidebar-caption">Ethereum Mainnet · 真实查询</p>
+      <p className="sidebar-caption">通用研究 · Ethereum Mainnet</p>
       {onEquity && <button className="text-action" onClick={onEquity}>美股研究 →</button>}
       <button className="primary new-research" onClick={newResearch}>
         <Plus size={17} />
@@ -517,6 +542,8 @@ export function LiveApp({ onEquity }) {
     </p>
   ) : panel?.error ? (
     <p className="live-error panel-message">{panel.error}</p>
+  ) : panel?.evidence ? (
+    <ResearchEvidence data={panel}/>
   ) : panel ? (
     <QueryInfo data={panel} notify={notify} loadMore={loadMore} />
   ) : null;
@@ -537,12 +564,13 @@ export function LiveApp({ onEquity }) {
           <span className="wordmark">LedgerScout</span>
           <span className="mobile-demo">真实</span>
         </header>
-        {(error || !state.ready) && (
+        {(error || !ready) && (
           <div className="live-banner" role="status">
             {error ||
-              "真实查询需要本机配置 DeepSeek、Alchemy 和 Etherscan 密钥。填写 .env 后会自动重新检查。"}
+              (kind==="research"?"文本研究需要本机配置 DeepSeek 密钥。":"链上研究需配置 DeepSeek 和 Alchemy 或 Etherscan。也可切换到通用研究，直接分析本地文件。")}
           </div>
         )}
+        {directOnly && <div className="live-banner" role="status">未配置 DeepSeek。可直接输入“查询 0x完整地址 当前 ETH 余额”，无需模型调用。</div>}
         {state.busy && !loading && (
           <div className="live-banner" role="status">
             其他会话正在查询，可切换回该会话查看进度或取消。
@@ -553,20 +581,27 @@ export function LiveApp({ onEquity }) {
         {home ? (
           <div className="home-content">
             <div className="welcome">
-              <h1>看清链上资金的来龙去脉。</h1>
-              <p>从一个地址、一个问题开始。</p>
+              <h1>{kind==="research"?"从材料中，找到清晰的结论。":"看清链上资金的来龙去脉。"}</h1>
+              <p>{kind==="research"?"上传文件或粘贴文本，提出你的研究问题。":"从一个地址、一个问题开始。"}</p>
             </div>
+            <div className="research-mode"><label htmlFor="research-kind">研究类型</label><select id="research-kind" value={draftKind} onChange={e=>setDraftKind(e.target.value)} disabled={state.busy||sending}><option value="ethereum">链上研究</option><option value="research">通用研究</option></select></div>
+            {kind==="ethereum" && chain?.ready && !chain.dateWindow &&
+              <p className="material-note">{chain.explicitBlocksOnly
+                ? "仅配置了 Etherscan。请指定普通交易的区块范围，例如“区块 100 到 200”。"
+                : "仅配置了 Alchemy。可查余额、ENS 和区块范围内的转账。普通交易与按日期查询需要 Etherscan。"}</p>}
+            {kind==="research"&&materialForm}
             <Composer
+              research={kind==="research"}
               live
               value={question}
               setValue={setQuestion}
               submit={submit}
               home
               loading={false}
-              blocked={!state.ready || state.busy || sending || Boolean(error)}
+              blocked={!ready || state.busy || sending || Boolean(error)}
               inputRef={inputRef}
             />
-            <div className="suggestions">
+            {kind==="ethereum"&&!directOnly&&!chain?.explicitBlocksOnly&&<div className="suggestions">
               <p>你也可以尝试：</p>
               {[
                 [
@@ -577,7 +612,7 @@ export function LiveApp({ onEquity }) {
                   "分析 vitalik.eth 最近七天的资金流",
                   "分析 vitalik.eth 最近七天的资金流",
                 ],
-              ].map(([value, label]) => (
+              ].filter((_,i)=>!chain || (i===0?chain.balance:chain.dateWindow)).map(([value, label]) => (
                 <button
                   key={value}
                   onClick={() => {
@@ -590,9 +625,10 @@ export function LiveApp({ onEquity }) {
                 </button>
               ))}
             </div>
+            }
             <p className="home-disclaimer">
-              真实查询 · Ethereum Mainnet
-              <span>余额以快照为准，历史以查询范围为准</span>
+              {kind==="research"?"文本研究 · 材料快照":"真实查询 · Ethereum Mainnet"}
+              <span>{kind==="research"?"材料按任务需要发送给模型处理":"余额以快照为准，历史以查询范围为准"}</span>
             </p>
           </div>
         ) : (
@@ -623,7 +659,9 @@ export function LiveApp({ onEquity }) {
               </div>
             </div>
             <div className="composer-dock">
+              {needsMaterials&&materialForm}
               <Composer
+                research={kind==="research"}
                 live
                 value={question}
                 setValue={setQuestion}
@@ -632,14 +670,14 @@ export function LiveApp({ onEquity }) {
                 blocked={
                   sending ||
                   (!loading && state.busy) ||
-                  !state.ready ||
+                  !ready ||
                   Boolean(error)
                 }
                 cancel={cancel}
                 inputRef={inputRef}
               />
               <p>
-                真实查询 · 只读数据<span>部分结果不代表完整历史</span>
+                {kind==="research"?"沿用本会话材料快照":"真实查询 · 只读数据"}<span>{kind==="research"?"新材料请新建研究":"部分结果不代表完整历史"}</span>
               </p>
             </div>
           </>

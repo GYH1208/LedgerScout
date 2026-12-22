@@ -2,10 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import type { RunResult } from '@ledgerscout/agent-runtime';
+import { validateResearchResult, type ResearchResult, type TaskKind, type RunResult } from '@ledgerscout/agent-runtime';
+import { backupBeforeMigration } from './backup.js';
 import { publicRun, validId, type StoredJob } from './views.js';
 
-type Accept = { sessionId?: string; title: string; question: string; date: string; resumeOf?: string };
+type Accept = { sessionId?: string; title: string; question: string; date: string; resumeOf?: string; kind?: TaskKind };
 type Row = Record<string, unknown>;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
 
@@ -20,12 +21,7 @@ export class WebStore {
     try {
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2500');
       const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
-      if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw Error('Unsupported Web database schema');
-      if (version !== 0) {
-        const owner = this.db.prepare("SELECT value FROM meta WHERE key='owner'").get();
-        if (owner) { const previous=JSON.parse(String(owner.value)); if(!Number.isSafeInteger(previous.pid)||previous.pid<1||alive(previous.pid))throw Error('Web database already has an active owner'); }
-        if(version<3)this.db.exec(`VACUUM INTO '${`${path.replace(/[^\\/]+$/, '')}web-before-v3-${randomUUID()}.sqlite`.replaceAll("'","''")}'`);
-      }
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) throw Error('Unsupported Web database schema');
       if (version === 0) {
         if (this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").get()) throw Error('Unknown Web database schema');
         this.transaction(() => this.db.exec(`
@@ -46,12 +42,6 @@ export class WebStore {
           PRAGMA user_version=1;
         `));
       }
-      if (this.db.prepare('PRAGMA user_version').get()!.user_version === 1) this.transaction(() => {
-        this.db.exec("ALTER TABLE evidence_refs ADD COLUMN hash TEXT NOT NULL DEFAULT ''; PRAGMA user_version=2");
-      });
-      if (this.db.prepare('PRAGMA user_version').get()!.user_version === 2) this.transaction(() => {
-        this.db.exec("ALTER TABLE sessions ADD COLUMN research_domain TEXT NOT NULL DEFAULT 'ethereum' CHECK(research_domain='ethereum'); PRAGMA user_version=3");
-      });
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
       this.transaction(() => {
         const owner = this.db.prepare("SELECT value FROM meta WHERE key='owner'").get();
@@ -61,8 +51,35 @@ export class WebStore {
         }
         this.db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('owner',?)").run(JSON.stringify({ pid: process.pid, token: this.token }));
       });
+      const migrateVersion = this.db.prepare('PRAGMA user_version').get()!.user_version;
+      if (migrateVersion !== 4) {
+        if (version !== 0) backupBeforeMigration(this.db,path);
+        this.transaction(() => {
+          if (migrateVersion === 1) this.db.exec("ALTER TABLE evidence_refs ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
+          // Both earlier branches shipped v3. Identify the layout by columns, not version alone.
+          const hasColumn = (table:string, column:string) => Boolean(this.db.prepare(
+            'SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column));
+          const hasKind = hasColumn('sessions','kind');
+          const hasDomain = hasColumn('sessions','research_domain');
+          if (hasKind !== hasColumn('jobs','kind') || migrateVersion === 3 && hasKind === hasDomain)
+            throw Error('Unknown Web v3 schema');
+          if (hasDomain) this.db.exec('ALTER TABLE sessions DROP COLUMN research_domain');
+          if (!hasKind) this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
+            ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
+            CREATE TABLE research_sources(session_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(session_id,source_id));
+            CREATE TABLE research_evidence_refs(job_id TEXT NOT NULL REFERENCES jobs(id),evidence_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(job_id,evidence_id));
+          `);
+          this.db.prepare('SELECT session_id,source_id,hash FROM research_sources LIMIT 0').all();
+          this.db.prepare('SELECT job_id,evidence_id,source_id,hash FROM research_evidence_refs LIMIT 0').all();
+          this.db.exec(`ALTER TABLE sessions ADD COLUMN research_domain TEXT GENERATED ALWAYS AS (kind) VIRTUAL;
+            PRAGMA user_version=4;`);
+        });
+      }
       chmodSync(path, 0o600);
-    } catch (error) { this.db.close(); throw error; }
+    } catch (error) {
+      try {this.db.prepare("DELETE FROM meta WHERE key='owner' AND value=?").run(JSON.stringify({pid:process.pid,token:this.token}));} catch {}
+      this.db.close(); throw error;
+    }
   }
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -72,20 +89,23 @@ export class WebStore {
   private row(row: Row): StoredJob {
     return { id: String(row.id), sessionId: String(row.session_id), question: String(row.question), status: String(row.status),
       ...(row.run_id ? { runId: String(row.run_id) } : {}), ...(row.resume_of ? { resumeOf: String(row.resume_of) } : {}),
-      progress: JSON.parse(String(row.progress_json)), ...(row.error ? { error: String(row.error) } : {}),
-      ...(row.result_json ? { run: JSON.parse(String(row.result_json)) } : {}) };
+      kind: String(row.kind ?? 'ethereum') as TaskKind, progress: JSON.parse(String(row.progress_json)), ...(row.error ? { error: String(row.error) } : {}),
+      ...(row.result_json ? row.kind === 'research' ? { research: JSON.parse(String(row.result_json)) } : { run: JSON.parse(String(row.result_json)) } : {}) };
   }
   accept(value: Accept) {
     const sessionId = value.sessionId ?? `s_${randomUUID()}`, jobId = `j_${randomUUID()}`;
     if (!validId(sessionId, 's') || value.resumeOf && !validId(value.resumeOf, 'r')) throw Error('Invalid identity');
     return this.transaction(() => {
+      const kind=value.kind??'ethereum'; if(kind!=='ethereum'&&kind!=='research')throw Error('Invalid task kind');
+      if(value.sessionId && this.hasSession(sessionId) && this.sessionKind(sessionId)!==kind)throw Error('Session kind mismatch');
       if (value.sessionId && !this.hasSession(sessionId)) throw Error('Unknown session');
-      if (!value.sessionId) this.db.prepare('INSERT INTO sessions(id,title,date) VALUES(?,?,?)').run(sessionId, value.title, value.date);
+      if (!value.sessionId) this.db.prepare('INSERT INTO sessions(id,title,date,kind) VALUES(?,?,?,?)').run(sessionId, value.title, value.date,kind);
       const now = new Date().toISOString();
-      this.db.prepare("INSERT INTO jobs(id,session_id,question,status,resume_of,created_at,updated_at) VALUES(?,?,?,'loading',?,?,?)").run(jobId, sessionId, value.question, value.resumeOf ?? null, now, now);
+      this.db.prepare("INSERT INTO jobs(id,session_id,question,status,resume_of,created_at,updated_at,kind) VALUES(?,?,?,'loading',?,?,?,?)").run(jobId, sessionId, value.question, value.resumeOf ?? null, now, now,kind);
       return { sessionId, jobId };
     });
   }
+  sessionKind(id:string):TaskKind|undefined {return this.db.prepare('SELECT kind FROM sessions WHERE id=?').get(id)?.kind as TaskKind|undefined;}
   hasSession(id: string) { return Boolean(this.db.prepare('SELECT id FROM sessions WHERE id=?').get(id)); }
   get(id: string) { const row = this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id); return row ? this.row(row) : undefined; }
   findRun(sessionId: string, runId: string) { const row = this.db.prepare('SELECT * FROM jobs WHERE session_id=? AND run_id=?').get(sessionId, runId); return row ? this.row(row) : undefined; }
@@ -100,7 +120,7 @@ export class WebStore {
   }
   finish(id: string, result: RunResult) {
     const job = this.get(id);
-    if (!job || result.sessionId !== job.sessionId || !validId(result.runId, 'r') || job.runId && job.runId !== result.runId || result.queries.some(q => q.sessionId !== job.sessionId || !validId(q.queryId, 'q') || !validId(q.runId, 'r'))) throw Error('Runtime result identity mismatch');
+    if (!job || job.kind === 'research' || result.sessionId !== job.sessionId || !validId(result.runId, 'r') || job.runId && job.runId !== result.runId || result.queries.some(q => q.sessionId !== job.sessionId || !validId(q.queryId, 'q') || !validId(q.runId, 'r'))) throw Error('Runtime result identity mismatch');
     const projected = publicRun(result), json = JSON.stringify(projected);
     if (Buffer.byteLength(json) > 2_000_000) throw Error('Web result too large');
     this.transaction(() => {
@@ -110,6 +130,20 @@ export class WebStore {
       for (const q of result.queries) insert.run(id, q.queryId, q.runId, createHash('sha256').update(JSON.stringify(q)).digest('hex'));
     });
   }
+  finishResearch(id:string,result:ResearchResult) {
+    validateResearchResult(result);const job=this.get(id);
+    if(!job||job.kind!=='research'||job.sessionId!==result.sessionId||job.runId&&job.runId!==result.runId)throw Error('Research result identity mismatch');
+    // Keep the immutable full snapshot on disk. History polling only needs cited passages.
+    const cited=new Set(result.citedEvidenceIds);
+    const json=JSON.stringify({...result,evidence:result.evidence.filter(e=>cited.has(e.id))});if(Buffer.byteLength(json)>2_000_000)throw Error('Research result too large');
+    this.transaction(()=>{
+      this.db.prepare('UPDATE jobs SET status=?,run_id=?,error=NULL,result_json=?,updated_at=? WHERE id=?').run(result.task.status,result.runId,json,new Date().toISOString(),id);
+      for(const source of result.sources){const existing=this.db.prepare('SELECT hash FROM research_sources WHERE session_id=? AND source_id=?').get(result.sessionId,source.id);if(existing&&existing.hash!==source.hash)throw Error('Immutable source changed');this.db.prepare('INSERT OR IGNORE INTO research_sources VALUES(?,?,?)').run(result.sessionId,source.id,source.hash);}
+      this.db.prepare('DELETE FROM research_evidence_refs WHERE job_id=?').run(id);
+      for(const e of result.evidence)this.db.prepare('INSERT INTO research_evidence_refs VALUES(?,?,?,?)').run(id,e.id,e.sourceId,createHash('sha256').update(JSON.stringify(e)).digest('hex'));
+    });
+  }
+  researchRefs(id:string){return this.db.prepare('SELECT evidence_id AS evidenceId,source_id AS sourceId,hash FROM research_evidence_refs WHERE job_id=?').all(id) as {evidenceId:string;sourceId:string;hash:string}[];}
   interrupt(id: string, error: string) { this.db.prepare("UPDATE jobs SET status='interrupted',error=?,updated_at=? WHERE id=?").run(error, new Date().toISOString(), id); }
   fail(id: string, error: string) { this.db.prepare("UPDATE jobs SET status='failed',error=?,updated_at=? WHERE id=?").run(error, new Date().toISOString(), id); }
   refs(id: string) { return this.db.prepare('SELECT query_id AS queryId,source_run_id AS sourceRunId,hash FROM evidence_refs WHERE job_id=?').all(id) as { queryId: string; sourceRunId: string; hash: string }[]; }
@@ -119,7 +153,7 @@ export class WebStore {
     const rows = this.db.prepare('SELECT s.*,MAX(j.created_at) AS latest,MAX(j.seq) AS tie FROM sessions s JOIN jobs j ON j.session_id=s.id GROUP BY s.id ORDER BY latest DESC,tie DESC LIMIT 31').all();
     return { hasMoreSessions: rows.length > 30, sessions: rows.slice(0,30).map(row => {
       const jobs = this.db.prepare('SELECT * FROM jobs WHERE session_id=? ORDER BY created_at DESC,seq DESC LIMIT 21').all(String(row.id));
-      return { id: String(row.id), researchDomain: 'ethereum' as const, title: String(row.title), date: String(row.date), hasMoreTurns: jobs.length > 20, turns: jobs.slice(0,20).reverse().map(row => this.row(row)) };
+      return { id: String(row.id), researchDomain: String(row.research_domain) as TaskKind, title: String(row.title), date: String(row.date), kind: String(row.kind ?? 'ethereum') as TaskKind, hasMoreTurns: jobs.length > 20, turns: jobs.slice(0,20).reverse().map(row => this.row(row)) };
     }) };
   }
   hasImported() { return Boolean(this.db.prepare("SELECT value FROM meta WHERE key='imported'").get()); }

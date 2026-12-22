@@ -67,7 +67,7 @@ export async function runEquityResearch(options:Options):Promise<EquityJob>{
     catch(error){if(signal.aborted)throw error;gaps.add('一项证据读取失败；仅使用已保存的有效证据。');return {error:'EVIDENCE_UNAVAILABLE'};}
     finally{reservedMs=0;await save();}
   }});
-  const tools:RuntimeTool[]=[
+  const available:RuntimeTool[]=[
     tool('read_company_metrics','读取本轮已核验证券的确定性财务指标和口径，不刷新数据。',{symbol:{type:'string'}},async()=>summary(snapshot)),
     tool('read_financial_periods','分页读取已取得的年度或单季财务；每页最多5条。',{symbol:{type:'string'},period:{type:'string',enum:['annual','quarterly']},offset:{type:'integer',minimum:0}},async args=>{
       if(!['annual','quarterly'].includes(String(args.period))||!Number.isSafeInteger(args.offset??0)||Number(args.offset??0)<0)throw Error('INVALID_PAGINATION');
@@ -81,12 +81,19 @@ export async function runEquityResearch(options:Options):Promise<EquityJob>{
       const proof=await options.readDisclosure(filing,toolSignal);return {queryId:proof.queryId,form:filing.form,filed:filing.filed,text:proof.text.slice(0,4500),truncated:proof.text.length>4500};
     }),
   ];
+  const tools=available.filter(t=>{
+    if(t.name==='compare_pool_peers')return options.peers.length>0;
+    if(t.name==='read_sec_disclosure')return Boolean(options.readDisclosure&&snapshot.filings.length);
+    if(t.name==='read_saved_disclosure')return Boolean(options.readSavedDisclosure&&job.queries.some(q=>
+      q.source==='SEC disclosure'||q.source==='Issuer disclosure'));
+    return true;
+  });
   // A compact filing index is useful without forcing a model to infer URLs.
-  if(snapshot.filings.length&&!options.checkpoint)messages[1]!.content+=`\n允许的披露：${JSON.stringify(snapshot.filings.slice(0,8).map(f=>({accession:f.accession,form:f.form,filed:f.filed})))}`;
+  if(options.readDisclosure&&snapshot.filings.length&&!options.checkpoint)messages[1]!.content+=`\n允许的披露：${JSON.stringify(snapshot.filings.slice(0,8).map(f=>({accession:f.accession,form:f.form,filed:f.filed})))}`;
   try{
     if(remaining<=0||job.counts.modelRequests>=MAX_MODELS||job.counts.dataHttpRequests>MAX_HTTP)throw Error('RUN_BUDGET_EXHAUSTED');
     await save();
-    const result=await runPi({messages,tools,signal,maxRequests:MAX_MODELS-job.counts.modelRequests,request:async request=>{
+    const result=await runPi({messages,tools,signal,maxRequests:MAX_MODELS-job.counts.modelRequests,shouldFinalize:()=>forceFinal||job.counts.toolCalls>=MAX_TOOLS,request:async request=>{
       if(job.counts.modelRequests>=MAX_MODELS)throw Error('MODEL_BUDGET_EXHAUSTED');
       let finalOnly=request.finalOnly||forceFinal;
       const fit=(input:ChatMessage[])=>fitContextAsync(input,24_000,{tools:finalOnly?[]:request.tools,maxTokens:10_000,signal});

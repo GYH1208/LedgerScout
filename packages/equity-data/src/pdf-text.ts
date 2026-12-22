@@ -1,6 +1,6 @@
 import {Worker} from 'node:worker_threads';
 
-type TextResult={lines:string[];warnings:string[]};
+type TextResult={lines:string[];pages:string[];warnings:string[]};
 
 export async function extractOfficialPdfText(bytes:Uint8Array,signal:AbortSignal):Promise<TextResult>{
   if(signal.aborted)throw Error('CANCELLED');

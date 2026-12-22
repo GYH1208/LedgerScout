@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { redact } from '@ledgerscout/chain-data';
 import { createDeepSeekRequest, loadRuntimeConfig } from './model.js';
+import { isDirectBalanceQuestion } from './access.js';
 import { runAgent } from './runtime.js';
 import { validId } from './session.js';
 import { createLocalTokenCounter, tokenizerDirectory } from './tokenizer.js';
@@ -32,14 +33,16 @@ async function main() {
       proxyPresent: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY), envProxyEnabled: process.env.NODE_USE_ENV_PROXY === '1' }));
     return;
   }
-  const request = createDeepSeekRequest(config);
+  const request = config.chain.alchemyKey && isDirectBalanceQuestion(words.join(' '))
+    ? async () => { throw Error('Direct balance lookup does not use a model'); }
+    : createDeepSeekRequest(config);
   const tokenizer = existsSync(join(tokenizerDirectory, 'ready.json')) ? createLocalTokenCounter({ model: config.model }) : undefined;
   async function run(input: string) {
     const controller = new AbortController();
     const interrupt = () => controller.abort(new Error('User cancelled'));
     process.on('SIGINT', interrupt);
     try {
-      const result = await runAgent({ input, config: config.chain, request, outputDirectory: config.outputDirectory,
+      const result = await runAgent({ input, fastBalance:true, config: config.chain, request, outputDirectory: config.outputDirectory,
         ...(sessionId ? { sessionId } : {}), ...(resumeRunId ? { resumeRunId } : {}), signal: controller.signal, secrets, counter: tokenizer?.count,
         onEvent: e => { if (!json && e.type === 'tool_started') console.error(`查询中：${String(e.name)}`); },
       });

@@ -1,0 +1,143 @@
+import type { RunStatus, ChatMessage } from '../types.js';
+import type { RunResult } from '../runtime.js';
+import type { BudgetLimits } from '../limits.js';
+export type { BudgetLimits } from '../limits.js';
+export type TaskKind = 'research' | 'ethereum';
+export type FileInfo = { kind: 'txt' | 'markdown' | 'pdf'; fileHash: string; warnings: string[] };
+export type TextInput = { title: string; text: string; file?: FileInfo & { pages?: string[] } };
+export type Source = {
+  version: 1;
+  id: string;
+  sessionId: string;
+  kind: 'user_text' | FileInfo['kind'];
+  title: string;
+  fileHash?: string;
+  warnings?: string[];
+  fetchedAt: string;
+  hash: string;
+  revision: number;
+};
+export type Evidence = {
+  version: 1;
+  id: string;
+  sourceId: string;
+  sourceHash: string;
+  locator: {
+    kind: 'paragraph';
+    page?: number;
+    start: number;
+    end: number;
+    charStart: number;
+    charEnd: number;
+  };
+  text: string;
+};
+export type Analysis = {
+  version: 1;
+  id: string;
+  inputEvidenceIds: string[];
+  operation: string;
+  parameters: Record<string, unknown>;
+  result: unknown;
+};
+export type Artifact = {
+  version: 1;
+  id: string;
+  taskId: string;
+  revision: number;
+  hash: string;
+  mediaType: string;
+  evidenceIds: string[];
+};
+export type BudgetState = {
+  models: number;
+  tools: number;
+  http: number;
+  elapsedMs: number;
+  reservedMs: number;
+};
+export type Task = {
+  version: 1;
+  id: string;
+  sessionId: string;
+  goal: string;
+  sourceIds: string[];
+  allowedCapabilities: string[];
+  resourceIds: string[];
+  expectedOutputs: string[];
+  steps: { name: string; status: 'pending' | 'running' | 'completed' | 'skipped' }[];
+  status: 'running' | RunStatus;
+  limits: BudgetLimits;
+  budget: BudgetState;
+};
+export type ResearchDraft = { answer: string; evidenceIds: string[]; gaps: string[] };
+export type ResearchResult = {
+  version: 1;
+  kind: 'research';
+  sessionId: string;
+  runId: string;
+  task: Task;
+  answer: string;
+  citedEvidenceIds: string[];
+  sources: Source[];
+  evidence: Evidence[];
+  analyses: Analysis[];
+  artifacts: Artifact[];
+  warnings: string[];
+  tokenUsage: RunResult['tokenUsage'];
+  resumeOf?: string;
+  resumable: boolean;
+};
+export type ResearchCheckpoint = {
+  version: 1;
+  kind: 'research';
+  runId: string;
+  lineage: string[];
+  task: Task;
+  sources: Source[];
+  evidence: Evidence[];
+  messages: ChatMessage[];
+  capabilityVersions: Record<string, number>;
+  cache: [string, unknown][];
+  noProgress: [string, number][];
+  completedCalls: [string, unknown][];
+  pending?: { kind: 'models' | 'tools'; callId?: string };
+  tokenUsage: RunResult['tokenUsage'];
+  closed: boolean;
+  resumedBy?: string;
+  terminalResult?: ResearchResult;
+};
+export const object = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+export const validResearchId = (v: unknown, prefix: string): v is string =>
+  typeof v === 'string' && new RegExp(`^${prefix}_[a-zA-Z0-9_-]{1,78}$`).test(v);
+export const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+export function validateTask(value: unknown): Task {
+  if (
+    !object(value) ||
+    value.version !== 1 ||
+    !validResearchId(value.id, 't') ||
+    !validResearchId(value.sessionId, 's') ||
+    typeof value.goal !== 'string' ||
+    !strings(value.sourceIds) ||
+    !strings(value.allowedCapabilities) ||
+    !strings(value.resourceIds) ||
+    !strings(value.expectedOutputs) ||
+    !Array.isArray(value.steps) ||
+    !value.steps.every(
+      (s: unknown) =>
+        object(s) &&
+        typeof s.name === 'string' &&
+        ['pending', 'running', 'completed', 'skipped'].includes(s.status),
+    ) ||
+    !['running', 'completed', 'partial', 'awaiting_user', 'failed', 'cancelled', 'exhausted'].includes(
+      value.status,
+    ) ||
+    !object(value.limits) ||
+    !object(value.budget) ||
+    !['models', 'tools', 'http', 'elapsedMs', 'reservedMs'].every((k) => integer(value.budget[k]))
+  )
+    throw Error('Invalid research task version or resources');
+  return value as Task;
+}

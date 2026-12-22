@@ -177,7 +177,7 @@ export function createEquityService(options:EquityServiceOptions){
       job.counts.elapsedMs=initialElapsed+Math.ceil(performance.now()-startTime);
       const request=options.request??createDeepSeekRequest(modelConfig());
       runtimeStarted=true;
-      const result=await runEquityResearch({job,snapshot,peers,request,signal,checkpoint:recovery?.cp,readDisclosure,readSavedDisclosure:async queryId=>{if(!job.queries.some(q=>q.queryId===queryId&&['SEC disclosure','Issuer disclosure'].includes(q.source)))throw Error('UNAUTHORIZED_EVIDENCE');const q=await store.readEvidence(queryId);return{queryId,text:String(q.data.text),source:q.source};},secrets:secrets(),saveCheckpoint:async cp=>{store.checkpoint(cp);store.finish(safe(job));}});
+      const result=await runEquityResearch({job,snapshot,peers,request,signal,checkpoint:recovery?.cp,...(configured().sec?{readDisclosure}:{}),readSavedDisclosure:async queryId=>{if(!job.queries.some(q=>q.queryId===queryId&&['SEC disclosure','Issuer disclosure'].includes(q.source)))throw Error('UNAUTHORIZED_EVIDENCE');const q=await store.readEvidence(queryId);return{queryId,text:String(q.data.text),source:q.source};},secrets:secrets(),saveCheckpoint:async cp=>{store.checkpoint(cp);store.finish(safe(job));}});
       store.finish(safe(result));
     }catch(error){
       if(runtimeStarted)throw error;
@@ -277,7 +277,9 @@ export function createEquityService(options:EquityServiceOptions){
       if(body.discoveryContext){if(body.sessionId||body.refresh)fail(400,'主题研究请使用独立的新会话及已保存快照');await discovery.context(body.discoveryContext,symbol);}
       if(body.sessionId){const session=store.session(String(body.sessionId));if(!session)fail(404,'未找到美股会话');if(session.symbol!==symbol)fail(400,'会话股票固定，请新建研究');}
       const c=configured();if(!c.deepseek)fail(503,'请先在本地 .env 配置 DeepSeek');
-      const cached=await store.company(symbol);if((body.refresh||!cached)&&(!c.fmp||!c.sec))fail(503,'首次或刷新研究需配置 FMP_API_KEY 和 SEC_USER_AGENT');
+      const saved=body.sessionId&&store.session(String(body.sessionId))?.turns.some(t=>t.queries.some(q=>q.source==='company_snapshot'));
+      const reusable=saved||body.discoveryContext||await store.company(symbol);
+      if((body.refresh||!reusable)&&(!c.fmp||!c.sec))fail(503,'首次或刷新研究需配置 FMP_API_KEY 和 SEC_USER_AGENT。也可以到通用研究上传本地财报。');
       let screenContext:EquityJob['screenContext'];
       if(body.screenContext!==undefined){const v=body.screenContext as Record<string,unknown>;if(!v||typeof v!=='object'||Array.isArray(v))fail(400,'无效筛选背景');only(v,['filters','snapshotId']);
         try{screenContext={filters:validateFilters(v.filters),...(typeof v.snapshotId==='string'?{snapshotId:v.snapshotId}:{})};if(screenContext.snapshotId){const p=await store.readEvidence(screenContext.snapshotId);if(p.symbol!==symbol||p.source!=='SEC / FMP normalized snapshot')fail(400,'筛选快照与股票不匹配');}}catch{fail(400,'无效筛选背景或快照引用');}}

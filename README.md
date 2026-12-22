@@ -1,6 +1,6 @@
 # LedgerScout
 
-只读的 Ethereum Mainnet 与美股研究助手。使用 Pi Agent Core 执行工具循环，DeepSeek 选择工具并组织解释；链上数据来自 Alchemy 与 Etherscan，美股数据适配 SEC、FMP 与 Twelve Data 免费接口。
+支持本地材料、Ethereum Mainnet 与美股的只读研究助手。使用 Pi Agent Core 执行工具循环，DeepSeek 选择工具并组织解释；链上数据来自 Alchemy 与 Etherscan，美股数据适配 SEC、FMP 与 Twelve Data 免费接口。
 
 已经提供链上命令行、多轮本地会话、证据引用、日期窗口查询、地址资金流分析、ENS名称解析、指定合约的ERC20余额、运行预算、超时、取消及显式恢复。美股工作台已接入市场、股票池筛选与单股研究；真实账户已验证13只ETF与5只测试个股；完整研究验收进度见 docs/superpowers/plans/2026-11-16-us-equity-research-progress.md。跨资产组合和后台自动恢复执行不在本版范围内。
 
@@ -26,7 +26,7 @@ npm run equity:verify -- --stage stocks --symbols AAPL,MSFT,GOOGL,AMZN,META
 
 美股会话/池/缓存索引/检查点存入 `runtime-results/equity.sqlite`，原始响应与不可变证据存入 `runtime-results/equity/evidence/`；FMP配额存入 `runtime-results/equity-quota.sqlite`。设置 `EQUITY_OUTPUT_DIRECTORY` 时，两家供应商的CLI/UI额度账本统一移至该目录。每次FMP尝试在请求前事务预留，失败/重试也计数，默认最多200次/UTC日；Twelve Data 使用独立 `runtime-results/twelve-data-quota.sqlite`，默认本应用600次/UTC日（可配置1–800），每次尝试至少间隔8秒，失败/重试计数，跨CLI/UI共享配置目录的账本。免费Basic官方额度为8次/分钟、800次/UTC日；其他客户端消耗仍以供应商为准。SEC在本进程共享每秒最多2次的调度。每次显式操作至多32个数据HTTP尝试、300秒；研究至多15次模型请求、12次工具调用，每次模型请求35秒。
 
-公司资料按需保留7天，已获取财务快照按需24小时校验；浏览与重启不自动刷新。失败保留旧快照并显示缺口，剩余股票需再次明确选择更新。旧Web数据库迁移会先生成一致的 `web-before-v3-*.sqlite` 备份，并将既有会话标为ethereum；不改写旧链上证据/恢复预算。备份仍须整体保留 `runtime-results/`。
+公司资料按需保留7天，已获取财务快照按需24小时校验；浏览与重启不自动刷新。失败保留旧快照并显示缺口，剩余股票需再次明确选择更新。旧 Web 数据库升级前生成一致备份，保留原有会话类型、链上证据和恢复预算。备份仍须整体保留 `runtime-results/`。
 
 ## AI 应用长期研究
 
@@ -55,15 +55,42 @@ npm run ui:dev -- --host 127.0.0.1 --port 4173 --strictPort
 
 打开终端显示的本地地址，点击首页示例开始体验。
 
-真实查询需在根目录 `.env` 配置 DeepSeek、Alchemy、Etherscan 密钥，再运行 `npm run ui:live`，打开 `http://127.0.0.1:4173/?mode=live`。真实模式保留预算、证据、取消与显式恢复，失败不回退演示。Web 会话、消息、运行状态和证据索引持久保存在 `runtime-results/web.sqlite`，重启后可重新读取并继续追问；原始运行证据和检查点继续保存为 Runtime 文件。真实供应商验收单独执行，不包含在普通测试中。
+真实模式在根目录 `.env` 配置密钥：通用材料研究只需 `DEEPSEEK_API_KEY`。链上研究按任务使用 Alchemy、Etherscan。然后运行 `npm run ui:live`，打开 `http://127.0.0.1:4173/?mode=live`。真实模式保留预算、证据、取消与显式恢复，失败不回退演示。Web 会话、消息、运行状态和证据索引持久保存在 `runtime-results/web.sqlite`，重启后可重新读取并继续追问；原始运行证据和检查点继续保存为 Runtime 文件。真实供应商验收单独执行，不包含在普通测试中。
 
 首次启动 SQLite 版本时会导入本机结构有效的旧终态记录；读取历史和启动服务不请求供应商。强制中断的 Web 任务会标记为“查询已中断”，仅在检查点与证据校验通过后提供手动恢复。当前页面展示最近 30 个会话、每个会话最近 20 轮，较早记录保留在数据库中；历史搜索与翻页入口尚未提供。
 
 备份前停止本地服务，整体备份 `runtime-results/`，同时保留数据库、原始证据和检查点；运行中不要只复制一个 sqlite 文件。数据库异常时服务会明确报错并保留原文件，不会静默重建或切回内存保存。SQLite 使用 Node 内置驱动，Node 22 分支可能输出正常的 experimental 提示；最低支持版本仍为 22.19.0。
 
+## 按任务使用数据源
+
+| 任务 | 所需配置 | 限制 |
+| --- | --- | --- |
+| 通用研究 | DeepSeek | 只分析主动提交的材料。无须金融或搜索接口 |
+| 当前 ETH 余额快查 | Alchemy | 在真实页面或单次 CLI 输入「查询 0x完整地址 当前 ETH 余额」，不调用模型。附带其他问题、ENS 或代币时走常规流程 |
+| 常规余额、ENS、转账与资金流 | DeepSeek + Alchemy | 日期范围查询另需 Etherscan |
+| 普通交易 | DeepSeek + Etherscan | 缺少 Alchemy 时须指定地址和明确区块范围，如「查询 0x完整地址 区块 100 到 200 的普通交易」 |
+| 美股 | 取决于任务 | 市场更新需 Twelve Data，首次单股研究或刷新需 FMP、SEC 联系标识及 DeepSeek。仅分析已有公司快照可用 DeepSeek，缺少 SEC 时只读取已保存披露。无快照可切换到通用研究手动上传财报 |
+
+配置检查只表示已填写。服务按实际响应区分拒绝访问、额度不足、限流与网络错误。链上查询在本轮固定快照复用相同参数的结果和已读分页。连续两次重复读取或用尽工具次数后，下一次模型请求只允许收尾，保留原有总预算、证据校验和取消恢复规则。
+
+## 通用研究与本地文件
+
+真实模式首页选择“通用研究”，或访问 `http://127.0.0.1:4173/?mode=live&domain=research`。选取本机 PDF、UTF-8 TXT 或 Markdown 文件，可混合粘贴文本后提问，例如“比较两期披露中的续约率，列出原文依据与口径变化”。
+
+- 文件和粘贴文本合计最多 4 份。每个文件最多 2 MiB，文件总计最多 4 MiB。粘贴文本合计最多 16000 UTF-8 字节，每份最多 64 段。全部材料解析后最多 512 KiB、1200 个片段，超出请拆分。
+- PDF 在本地受限工作线程中提取，最多处理前 100 页或 50 万字符。无法读取的页面和截断会标记缺口，不支持扫描件 OCR 和受密码保护的文件。只读文字，不解析表格或图片含义。
+- 仅提交后才读取所选文件。本机保留提取后的文字快照、原文件 SHA-256 与引用位置，不保存原文件副本。问题、材料标题、按需读取的原文片段及追问所需的上下文会发送给 DeepSeek，可能产生模型费用。请勿提交无权分享的内容。
+- 支持按原文关键词检索、按 PDF 页码或游标读取。点击引用可见原文、页码或段落及哈希。未覆盖全文、超出上下文或引用不足时显示部分结果。引用定位不保证每项推断都得到原文支持。没有通用网页搜索、表格计算或报告下载。
+
+会话创建后研究类型固定。追问复用本会话已保存的材料快照，并带入有界的上一轮问题/答案以理解指代；历史答案不作为材料证据。已有材料需要替换时请新建研究。没有材料时会要求补充，并在当前会话显示材料表单；不用模型常识伪造材料。取消/中断后仅在检查点有效且预算有余量时提供显式恢复；累计模型/工具/时间预算保留，已完成读取不重放。默认15次模型、35秒单次模型超时、300秒整轮、12次工具和32次数据HTTP上限；文本证据本身不发起数据HTTP。只读重复结果复用缓存，第2次无进展重复读取后收尾，末次模型调用禁用工具。
+
+通用原始快照、检查点与摘要在 `runtime-results/research/<sessionId>/<runId>/`，SQLite保存任务及引用索引；旧Ethereum目录、queryId与恢复器继续沿用。数据库 v1、v2 及两种 v3 结构会按实际列迁移至 v4。升级前在 `runtime-results/backups/schema<旧版本>_<id>/` 生成一致SQLite快照（包含WAL已提交内容）、引用会话原文件副本与哈希清单；备份失败不迁移，迁移失败事务回滚。备份不能替代后续日常整体备份。恢复备份时先停止服务，将当前 `runtime-results/` 另存，再把备份数据库与对应会话目录恢复到同一空目录核验，勿混用其他时点的WAL或源文件。
+
+离线验收：`npm test`、`npm run typecheck`、`npm --prefix apps/research-prototype run test:research-offline`。浏览器脚本使用临时SQLite、真实本地HTTP与Pi，仅模型回复为固定夹具；不会调用供应商。8个固定文本案例验证运行协议/引用/收敛/恢复，不代表真实DeepSeek研究质量或性能成绩。真实模型验收另行有界执行。
+
 ## 本地配置
 
-在项目根目录 `.env` 中配置 `ALCHEMY_API_KEY`、`ETHERSCAN_API_KEY`、`DEEPSEEK_API_KEY`。已有 `.env` 时保留原文件；首次安装可复制根目录 `.env.example`。密钥只在本地填写，不发到聊天或提交到 Git。
+在项目根目录 `.env` 中按任务配置 `ALCHEMY_API_KEY`、`ETHERSCAN_API_KEY`、`DEEPSEEK_API_KEY`。已有 `.env` 时保留原文件；首次安装可复制根目录 `.env.example`。密钥只在本地填写，不发到聊天或提交到 Git。
 
 链上配置优先级：进程环境 > `data-validation/.env` > 根目录 `.env`。DeepSeek 配置：进程环境 > 根目录 `.env`。空进程变量会覆盖文件值，不自动读取 `.env.local`。默认 `DEEPSEEK_MODEL=deepseek-flash`，也支持 `deepseek-v4-pro`；连接官方 API，关闭思考模式，单次输出最多 2000 Token。
 

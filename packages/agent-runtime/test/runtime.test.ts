@@ -505,3 +505,74 @@ test('runtime exposes durable run identity before invoking model or chain provid
   assert.equal(started.runId,r.runId);assert.equal(started.sessionId,r.sessionId);
  }finally{await h.close();}
 });
+
+test('repeated evidence triggers early final-only with one successful request to the provider',async()=>{
+  const h=await setup();
+  try{
+    const result=await h.run(async r=>r.finalOnly?draft(r):toolCall());
+    assert.equal(result.counts.models,4);
+    assert.equal(result.counts.http,3);
+    assert.equal(result.status,'completed');
+    assert.match(result.warnings.join(' '),/重复/);
+  }finally{await h.close();}
+});
+
+test('Alchemy alone can resolve balances but never advertises Etherscan tools',async()=>{
+  const h=await setup();let names:string[]=[];
+  try{
+    const result=await h.run(async r=>{
+      if(!names.length){names=r.tools.map(t=>t.name);return toolCall();}
+      return draft(r);
+    },{config:{...config,etherscanKey:''}});
+    assert.equal(result.status,'completed');
+    assert.ok(names.includes('get_eth_balance'));
+    assert.ok(!names.includes('list_normal_transactions'));
+  }finally{await h.close();}
+});
+test('Chinese end punctuation is not part of an ERC20 contract',async()=>{
+  const {extractTokenTargets}=await import('../src/token-targets.js');
+  for(const suffix of ['。','？','！','，','、'])assert.deepEqual(extractTokenTargets('查询余额 合约 '+address+suffix).contracts,[address]);
+  assert.ok(extractTokenTargets('查询余额 合约 '+address+'x。').error);
+});
+
+test('balance fast path uses zero model tokens and works with only Alchemy',async()=>{
+  const h=await setup();
+  try{
+    const r=await h.run(async()=>{throw Error('no model')},{fastBalance:true,config:{...config,etherscanKey:''}});
+    assert.equal(r.status,'completed');assert.match(r.answer,/1\.000000000000000001 ETH/);
+    assert.deepEqual(r.counts,{models:0,tools:1,http:3});
+    const follow=await h.run(async()=>{throw Error('no model')},{fastBalance:true,sessionId:r.sessionId,input:'请查 '+address+' 最近七天的转账',config:{...config,etherscanKey:''}});
+    assert.equal(follow.status,'awaiting_user');assert.match(follow.answer,/Etherscan/);
+    assert.deepEqual(follow.counts,{models:0,tools:0,http:0});
+  }finally{await h.close();}
+});
+
+test('Etherscan only requires explicit block bounds and never contacts Alchemy',async()=>{
+  const h=await setup();let turns=0;
+  try{
+    const cfg={...config,alchemyKey:''};
+    const blocked=await h.run(async()=>{throw Error('not expected')},{config:cfg,input:'查 '+address+' 普通交易'});
+    assert.equal(blocked.counts.models,0);assert.match(blocked.answer,/区块/);
+    const r=await h.run(async req=>{
+      if(++turns===1){
+        assert.ok(!req.tools.some(t=>t.name==='get_eth_balance'));
+        return toolCall('list_normal_transactions',{address,startBlock:1,endBlock:10});
+      }
+      return draft(req,'count');
+    },{config:cfg,input:'查 '+address+' 区块1到10的普通交易',fetch:async(url:URL)=>{
+      assert.match(String(url),/etherscan/);
+      return Response.json({status:'0',message:'No transactions found',result:[]});
+    }});
+    assert.equal(r.status,'completed');assert.equal(r.counts.http,1);
+  }finally{await h.close();}
+});
+
+test('cancelled fast balance resumes with committed query without new HTTP or model calls',async()=>{
+  const h=await setup();const ctl=new AbortController();const noModel=async()=>{throw Error('no model');};
+  try{
+    const first=await h.run(noModel,{fastBalance:true,signal:ctl.signal,onEvent:(e:any)=>{if(e.type==='tool_finished')ctl.abort();}});
+    assert.equal(first.status,'cancelled');
+    const next=await h.run(noModel,{fastBalance:true,input:'',sessionId:first.sessionId,resumeRunId:first.runId});
+    assert.equal(next.status,'completed');assert.equal(h.calls.length,3);assert.equal(next.counts.models,0);
+  }finally{await h.close();}
+});

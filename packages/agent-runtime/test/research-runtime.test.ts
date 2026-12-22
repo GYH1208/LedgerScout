@@ -1,0 +1,59 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {mkdtemp,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
+import {runResearch} from '../src/research/runtime.js';import {ResearchStore} from '../src/research/store.js';import type {RequestModel} from '../src/types.js';
+import {textModel} from './research-model.js';
+
+const texts=[{title:'甲',text:'甲方案10元。'},{title:'乙',text:'乙方案20元。'}];
+async function withDir(fn:(dir:string)=>Promise<void>){const dir=await mkdtemp(join(tmpdir(),'research-run-'));try{await fn(dir);}finally{await rm(dir,{recursive:true,force:true});}}
+test('research compares two directly supplied texts with valid citations and no chain HTTP',()=>withDir(async dir=>{
+ const r=await runResearch({input:'比较甲乙价格',texts,request:textModel,outputDirectory:dir});assert.equal(r.task.status,'completed');assert.equal(r.sources.length,2);assert.equal(r.citedEvidenceIds.length,2);assert.equal(r.task.budget.http,0);assert.equal('queries' in r,false);
+ const follow=await runResearch({sessionId:r.sessionId,input:'沿用材料再解释',request:textModel,outputDirectory:dir});assert.equal(follow.sources[0]!.id,r.sources[0]!.id);assert.equal(follow.task.status,'completed');
+}));
+test('missing materials ask for input before invoking the model',()=>withDir(async dir=>{const r=await runResearch({input:'总结资料',request:async()=>{throw Error('must not call');},outputDirectory:dir});assert.equal(r.task.status,'awaiting_user');assert.equal(r.task.budget.models,0);}));
+test('foreign or unread citations cannot make a completed report',()=>withDir(async dir=>{const r=await runResearch({input:'总结',texts,request:async()=>({content:JSON.stringify({answer:'伪造',evidenceIds:['e_foreign'],gaps:[]})}),outputDirectory:dir});assert.equal(r.task.status,'partial');assert.deepEqual(r.citedEvidenceIds,[]);}));
+test('repeated canonical tool arguments use one read, block second duplicate, and finalize',()=>withDir(async dir=>{
+ let calls=0,finalTools=-1;const r=await runResearch({input:'总结',texts:[texts[0]!],outputDirectory:dir,request:async req=>{
+ calls++;const sourceId=JSON.parse(req.messages.find(m=>m.role==='user')!.content).sources[0].id;
+ if(req.finalOnly){finalTools=req.tools.length;return{content:JSON.stringify({answer:'甲方案10元。',evidenceIds:[],gaps:['尚未完成']})};}
+ return{content:'',toolCalls:[{id:`c_${calls}`,name:'research_read_evidence',arguments:calls%2?{sourceId,limit:2}:{limit:2,sourceId}}]};
+ }});assert.equal(finalTools,0);assert.equal(calls,4);assert.equal(r.task.budget.tools,3);assert.ok(r.warnings.some(w=>/NO_PROGRESS/.test(w)));
+}));
+test('last model request cannot execute malicious final-only tools',()=>withDir(async dir=>{let calls=0;const r=await runResearch({input:'总结',texts:[texts[0]!],outputDirectory:dir,limits:{maxModelRequests:1},request:async req=>{calls++;assert.equal(req.tools.length,0);return{content:'',toolCalls:[{id:'malicious',name:'research_read_evidence',arguments:{}}]};}});assert.equal(calls,1);assert.equal(r.task.budget.tools,0);assert.equal(r.task.status,'exhausted');}));
+test('cancel after durable evidence resumes without resetting counts or replaying completed call',()=>withDir(async dir=>{
+ const ctl=new AbortController();const first=await runResearch({input:'比较甲乙',texts,request:textModel,outputDirectory:dir,signal:ctl.signal,onEvent:e=>{if(e.type==='tool_finished')ctl.abort();}});
+ assert.equal(first.task.status,'cancelled');assert.equal(first.resumable,true);
+ const resumed=await runResearch({input:'',sessionId:first.sessionId,resumeRunId:first.runId,request:textModel,outputDirectory:dir});assert.equal(resumed.task.status,'completed');assert.equal(resumed.task.budget.tools,2);assert.equal(resumed.task.budget.models,3);assert.ok(resumed.task.budget.elapsedMs>=first.task.budget.elapsedMs);
+ await assert.rejects(runResearch({input:'',sessionId:first.sessionId,resumeRunId:first.runId,request:textModel,outputDirectory:dir}));
+}));
+test('late model response after cancel cannot write a completed answer or leak secrets',()=>withDir(async dir=>{
+ const ctl=new AbortController();const r=await runResearch({input:'总结',texts:[texts[0]!],outputDirectory:dir,signal:ctl.signal,secrets:['private-secret'],request:async()=>{ctl.abort();await new Promise(r=>setTimeout(r,20));return{content:'private-secret'};}});assert.equal(r.task.status,'cancelled');assert.ok(!JSON.stringify(r).includes('private-secret'));assert.notEqual(r.answer,'private-secret');
+}));
+test('context overflow is bounded and does not call upstream',()=>withDir(async dir=>{let calls=0;const r=await runResearch({input:'甲'.repeat(2000),texts:[texts[0]!],outputDirectory:dir,limits:{maxContextBytes:1000},request:async()=>{calls++;return{content:''};}});assert.equal(calls,0);assert.notEqual(r.task.status,'completed');}));
+test('malformed usage is tracked as unknown without corrupting durable totals',()=>withDir(async dir=>{
+ const r=await runResearch({input:'总结',texts:[texts[0]!],outputDirectory:dir,request:async req=>({...await textModel(req),usage:{} as any})});
+ assert.equal(r.task.status,'completed');assert.equal(r.tokenUsage.unknownRequests,2);assert.equal(r.tokenUsage.totalTokens,0);
+}));
+
+test('long reads fall back to a bounded final evidence draft with no tools',()=>withDir(async dir=>{
+ let requests=0,finalized=false;
+ const r=await runResearch({input:'概括材料',texts:[{title:'报告',text:'收入上升。'.repeat(950)}],outputDirectory:dir,request:async req=>{
+   requests++;
+   if(req.finalOnly){
+     finalized=true;assert.equal(req.tools.length,0);
+     const id=JSON.stringify(req.messages).match(/e_[a-f0-9-]{36}/)?.[0];
+     return {content:JSON.stringify({answer:'收入上升。',evidenceIds:[id],gaps:[]})};
+   }
+   const sourceId=JSON.parse(req.messages.find(m=>m.role==='user')!.content).sources[0].id;
+   const last=req.messages.filter(m=>m.role==='tool').at(-1);
+   const cursor=last?JSON.parse(last.content).nextCursor:undefined;
+   return {content:'',toolCalls:[{id:'read'+requests,name:'research_read_evidence',arguments:{sourceId,...(cursor?{cursor}:{})}}]};
+ }});
+ assert.ok(finalized);assert.equal(r.task.status,'partial');assert.equal(r.answer,'收入上升。');
+ assert.equal(r.citedEvidenceIds.length,1);assert.ok(requests<6);assert.match(r.warnings.join(''),/上下文/);
+}));
+
+test('a finished excerpt answer offers a follow-up instead of a replay of the completed task',()=>withDir(async dir=>{
+ const r=await runResearch({input:'总结',texts:[{title:'报告',text:'甲\n\n乙\n\n丙',file:{kind:'txt',fileHash:'a'.repeat(64),warnings:[]}}],outputDirectory:dir,request:textModel});
+ assert.equal(r.task.status,'partial');assert.equal(r.resumable,false);
+ const next=await runResearch({input:'继续解释',sessionId:r.sessionId,outputDirectory:dir,request:textModel});
+ assert.equal(next.sources[0]!.id,r.sources[0]!.id);
+}));

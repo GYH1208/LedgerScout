@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-const root=fileURLToPath(new URL('../../../',import.meta.url)),out=join(root,'docs/design/qa');
+const root=fileURLToPath(new URL('../../../',import.meta.url)),out=process.env.LEDGERSCOUT_QA_DIR??join(root,'docs/design/qa');
 const directory=await mkdtemp(join(tmpdir(),'ledger-browser-sqlite-'));
 const ui=process.env.PROTOTYPE_URL??'http://127.0.0.1:4173';
 const question='查询 0x1111111111111111111111111111111111111111 当前 ETH 余额';
@@ -36,7 +36,7 @@ try{
  api=await start();browser=await chromium.launch({channel:'chrome',headless:true});const page=await browser.newPage({viewport:{width:1440,height:1024}});page.setDefaultTimeout(8000);page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/api/**',async route=>{
   const u=new URL(route.request().url());
-  try{const response=await route.fetch({url:api.base+u.pathname+u.search});await route.fulfill({response});}
+  try{const response=await route.fetch({url:api.base+u.pathname+u.search,headers:{...route.request().headers(),origin:'http://127.0.0.1:4173'}});await route.fulfill({response});}
   catch{await route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'本地测试服务正在重启'})}).catch(()=>{});}
  });
  await page.goto(ui+'/?mode=live');const accepted=await submit(page,question);let s=await finish(),r=s.sessions[0].turns[0].run;assert.equal(r.status,'completed');const q=r.queries[0].queryId;

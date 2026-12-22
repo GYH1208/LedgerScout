@@ -14,7 +14,7 @@ export function extractTokenTargets(input: string): { holderInput: string; contr
   // Preserve positions while excluding ENS labels such as contract.eth from syntax parsing.
   let scan = input;
   for (const name of ensCandidates(input)) scan = scan.replace(name, ' '.repeat(name.length));
-  const matches = [...scan.matchAll(/(?:(?:代币)?合约(?:地址)?|\b(?:token\s+)?contract(?:\s+address)?\b)\s*(?:[:：=]|为|是)?\s*([^\s,，;；]*)/gi)];
+  const matches = [...scan.matchAll(/(?:(?:代币)?合约(?:地址)?|\b(?:token\s+)?contract(?:\s+address)?\b)\s*(?:[:：=]|为|是)?\s*([^\s,，;；。！？、!?]*)/gi)];
   const contracts: string[] = []; let holderInput = input; let error: string | undefined;
   for (const match of matches.reverse()) {
     const value = match[1]!;

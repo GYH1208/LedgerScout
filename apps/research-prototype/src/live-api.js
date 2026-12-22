@@ -31,3 +31,5 @@ export const getEvidence = (jobId, queryId, offset = 0) =>
       queryId
     )}?offset=${offset}`
   );
+
+export const getResearchEvidence=(jobId,evidenceId)=>request(`/api/research-evidence/${encodeURIComponent(jobId)}/${encodeURIComponent(evidenceId)}`);
