@@ -1,4 +1,10 @@
-const label = { user_text: '用户提供文本', pdf: 'PDF', txt: 'TXT', markdown: 'Markdown' };
+import { ResearchExport } from './ResearchExport.jsx';
+import './research-result.css';
+
+const label = {
+  user_text: '用户提供文本', pdf: 'PDF', txt: 'TXT', markdown: 'Markdown',
+  docx: 'DOCX', csv: 'CSV', xlsx: 'XLSX',
+};
 const locationOf = (e) => (e.locator.page ? '第 ' + e.locator.page + ' 页' : '段落' + e.locator.start);
 const statuses = {
   completed: '研究完成',
@@ -10,14 +16,45 @@ const statuses = {
 };
 export function ResearchResult({ run, onEvidence, resume, busy }) {
   const cited = run.evidence.filter((e) => run.citedEvidenceIds.includes(e.id));
+  const citations = new Map(cited.map((e, i) => [e.id, {
+    number: i + 1,
+    title: run.sources.find((s) => s.id === e.sourceId)?.title,
+    location: locationOf(e),
+  }]));
   return (
     <div className="answer live-answer research-result">
       <h1>文本研究结果</h1>
       <div className="coverage">
         <span className="status-badge">{statuses[run.status ?? run.task.status]}</span>
-        <span>基于所提供材料 · 引用已定位，结论仍需结合原文判断</span>
+        {cited.length > 0 && (
+          <span>{run.claims?.length
+            ? '点击结论后的编号核对依据，引用是否支持结论仍需判断。'
+            : '引用仅对应整篇回答，未逐条关联结论。'}</span>
+        )}
       </div>
-      <section className="live-answer-text">{run.answer}</section>
+      <section className="live-answer-text">
+        {run.claims?.length ? run.claims.map((claim, i) => {
+          const ids = claim.evidenceIds.filter((id) => citations.has(id));
+          return (
+            <p key={i}>
+              {claim.text}
+              {!ids.length && <small className="missing-citation">（缺少有效引用）</small>}
+              {ids.map((id) => {
+                const { number, title, location } = citations.get(id);
+                return (
+                  <button
+                    key={id}
+                    className="citation"
+                    aria-label={`查看引用 ${number}，${title}，${location}`}
+                    title={`${title} · ${location}`}
+                    onClick={(event) => onEvidence(id, event.currentTarget)}
+                  >[{number}]</button>
+                );
+              })}
+            </p>
+          );
+        }) : run.answer}
+      </section>
       {cited.length > 0 && (
         <section className="sources">
           <h2>引用材料</h2>
@@ -51,6 +88,7 @@ export function ResearchResult({ run, onEvidence, resume, busy }) {
         供应商已报告 {run.tokenUsage.totalTokens} Token
         {run.tokenUsage.unknownRequests ? `；${run.tokenUsage.unknownRequests} 次用量未知` : ''}
       </p>
+      <ResearchExport run={run} />
       {run.resumable && (
         <button className="text-action" disabled={busy} onClick={() => resume(run)}>
           恢复本轮研究
@@ -62,7 +100,9 @@ export function ResearchResult({ run, onEvidence, resume, busy }) {
 export function ResearchEvidence({ data }) {
   return (
     <div className="evidence-content live-evidence">
-      <div className="evidence-kicker">{label[data.source.kind]} · 原始材料快照</div>
+      <div className="evidence-kicker">
+        {label[data.source.kind]} · {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
+      </div>
       <h3>{data.source.title}</h3>
       <p>
         {locationOf(data.evidence)} · 字符 {data.evidence.locator.charStart + 1}–

@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { strFromU8, unzipSync } from 'fflate';
+import { makeReport } from '../src/research-report.mjs';
+
+const run = {
+  runId: 'r_test',
+  task: { goal: '金额 & <script>bad()</script>', status: 'partial' },
+  answer: '合计 3 元\n\n缺少依据',
+  claims: [{ text: '合计 3 元', evidenceIds: ['e_1'] }, { text: '缺少依据', evidenceIds: [] }],
+  warnings: ['未读材料 <iframe src="https://example.invalid">'],
+  citedEvidenceIds: ['e_1'],
+  evidence: [
+    { id: 'e_other', text: 'PRIVATE UNREAD' },
+    { id: 'e_1', sourceId: 's1', text: '表格 A1–A3\n![x](https://example.invalid/image)', locator: { start: 3, charStart: 5, charEnd: 30 } },
+  ],
+  sources: [{ id: 's1', title: '报价.xlsx', hash: 'hash123', revision: 1, fileHash: 'file246', fetchedAt: '2026-09-01' }],
+  recentResearch: ['PRIVATE HISTORY'],
+};
+
+test('exports preserve partial status, linked findings, provenance and omissions without active markup', async () => {
+  for (const format of ['md', 'html', 'docx']) {
+    const { filename, blob } = makeReport(run, format);
+    assert.equal(filename, 'LedgerScout-部分-r_test.' + format);
+    let text;
+    if (format === 'docx') {
+      const parts = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+      assert.deepEqual(Object.keys(parts).sort(), ['[Content_Types].xml', '_rels/.rels', 'word/document.xml']);
+      text = strFromU8(parts['word/document.xml']);
+      assert.match(text, /<w:document/);
+      assert.match(text, /<w:br\/>/);
+      assert.equal(blob.type, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    } else text = await blob.text();
+    for (const term of ['部分研究结果', '合计 3 元', '缺少有效引用', '未读材料', '段落 3', '字符 6–30', '报价.xlsx', 'hash123', 'file246', 'A1–A3']) {
+      assert.ok(text.includes(term), format + ' missing ' + term);
+    }
+    assert.doesNotMatch(text, /PRIVATE|<script|<iframe|<img/i);
+    assert.match(text, /&lt;script&gt;/);
+    if (format === 'md') assert.doesNotMatch(text, /!\[x\]\(/);
+    else assert.match(text, /合计 3 元 \[1\]/);
+    if (format === 'html') assert.match(text, /default-src 'none'/);
+  }
+});
+
+test('legacy answers, PDF references, download names and incomplete runs remain explicit', async () => {
+  const legacy = {
+    ...run, claims: undefined, runId: 'r_/../draft', status: 'completed', warnings: [],
+    evidence: [{ ...run.evidence[1], locator: { page: 2, charStart: 0, charEnd: 20 } }],
+  };
+  const { blob, filename } = makeReport(legacy, 'md');
+  const text = await blob.text();
+  assert.match(text, /引用仅对应整篇回答/);
+  assert.match(text, /第 2 页/);
+  assert.equal(filename, 'LedgerScout-r_draft.md');
+  assert.throws(() => makeReport(legacy, 'exe'));
+  assert.throws(() => makeReport({ ...run, status: 'running' }, 'md'));
+  assert.throws(() => makeReport({ ...run, answer: ' ' }, 'html'));
+});

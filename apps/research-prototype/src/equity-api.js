@@ -34,6 +34,12 @@ export function createEquityApi(fetcher = (...args) => fetch(...args)) {
   }
   return {
     state: signal => request('state', undefined, signal),
+    comparison(symbol, peers, frequency, signal, assumedCap) {
+      const query = new URLSearchParams({ symbol, frequency });
+      for (const peer of peers) query.append('peer', peer);
+      if (assumedCap != null) query.set('assumedCap', String(assumedCap));
+      return request(`comparison?${query}`, undefined, signal);
+    },
     pool: symbols => request('pool', { symbols }),
     refresh: body => request('refresh', body),
     screen: body => request('screen', body),

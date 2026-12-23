@@ -12,7 +12,10 @@ import {
 import { Composer, Drawer, CopyAddress, useNarrow } from "./App.jsx";
 import { ResearchMaterials, encodeUpload } from "./ResearchMaterials.jsx";
 import { ResearchResult, ResearchEvidence } from "./ResearchResult.jsx";
-import { getState, startRun, cancelRun, getEvidence, getResearchEvidence } from "./live-api.js";
+import { SessionBrowser } from "./SessionBrowser.jsx";
+import { WebSources } from "./WebSources.jsx";
+import { useLiveHistory } from "./useLiveHistory.js";
+import { startRun, cancelRun, getEvidence, getResearchEvidence } from "./live-api.js";
 const statuses = {
   loading: "正在查询",
   completed: "查询完成",
@@ -286,17 +289,12 @@ function LiveAnswer({ turn, open, resume, busy }) {
   );
 }
 export function LiveApp({ onEquity, initialKind="ethereum" }) {
-  const [state, setState] = useState({
-      sessions: [],
-      ready: false,
-      busy: false,
-    }),
-    [active, setActive] = useState(null),
+  const [active, setActive] = useState(null),
     [question, setQuestion] = useState(""),
     [draftKind,setDraftKind]=useState(initialKind),
     [files,setFiles]=useState([]),
     [materials,setMaterials]=useState([{title:"材料1",text:""}]),
-    [error, setError] = useState(""),
+    [searching,setSearching]=useState(false),
     [sending, setSending] = useState(false),
     [nav, setNav] = useState(false),
     [panel, setPanel] = useState(null),
@@ -306,48 +304,17 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
     scroll = useRef(null),
     trigger = useRef(null),
     sequence = useRef(0),
-    mounted = useRef(true),
     noticeTimer = useRef(null),
-    previous = useRef({ id: null, length: 0 });
-  const refreshSequence = useRef(0);
-  async function refresh(signal) {
-    const ticket = ++refreshSequence.current;
-    const next = await getState(signal);
-    if (mounted.current && ticket === refreshSequence.current) {
-      setState(next);
-      setError("");
-    }
-    return next;
-  }
-  useEffect(() => {
-    mounted.current = true;
-    let alive = true,
-      timer;
-    const controller = new AbortController();
-    async function poll() {
-      try {
-        await refresh(controller.signal);
-      } catch (e) {
-        if (alive) setError(e.message);
-      }
-      if (alive) timer = setTimeout(poll, 1000);
-    }
-    poll();
-    return () => {
-      mounted.current = false;
-      alive = false;
-      controller.abort();
-      clearTimeout(timer);
-      clearTimeout(noticeTimer.current);
-    };
-  }, []);
+    previous = useRef({ id: null, last: null });
+  const history = useLiveHistory(active);
+  const { state, session, refresh, error } = history;
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
   useEffect(() => {
     if (!narrow) setNav(false);
   }, [narrow]);
-  const session = state.sessions.find((s) => s.id === active),
-    turns = session?.turns ?? [],
+  const turns = session?.turns ?? [],
     loading = turns.some((t) => t.status === "loading"),
-    home = !turns.length;
+    home = !active;
   const kind=session?.kind??draftKind;
   const directOnly=kind==="ethereum" && state.configured?.alchemy && !state.configured.deepseek;
   const ready=directOnly || (state.capabilities?.[kind]?.ready??state.ready);
@@ -355,12 +322,12 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
   useEffect(() => {
     if (scroll.current) {
       if (previous.current.id !== active) scroll.current.scrollTop = 0;
-      else if (turns.length > previous.current.length)
+      else if (turns.length && turns.at(-1).id !== previous.current.last)
         scroll.current
           .querySelector(".turn:last-child")
           ?.scrollIntoView({ block: "start" });
     }
-    previous.current = { id: active, length: turns.length };
+    previous.current = { id: active, last: turns.at(-1)?.id };
   }, [active, turns.length]);
   function notify(text) {
     setNotice(text);
@@ -413,12 +380,14 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
         ...(active ? { sessionId: active } : {}),
       });
       setActive(next.sessionId);
+      history.setFilter("all");
+      history.setQuery("");
       setMaterials([{title:"材料1",text:""}]);
       setFiles([]);
       setQuestion("");
       sequence.current++;
       setPanel(null);
-      await refresh();
+      refresh();
     } catch (e) {
       notify(e.message);
     } finally {
@@ -431,7 +400,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
     try {
       await cancelRun(running.id);
       notify("取消请求已提交，等待证据保存完成");
-      await refresh();
+      refresh();
     } catch (e) {
       notify(e.message);
     }
@@ -441,7 +410,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
     setSending(true);
     try {
       await startRun({ kind, sessionId: run.sessionId, resumeRunId: run.runId });
-      await refresh();
+      refresh();
     } catch (e) {
       notify(e.message);
     } finally {
@@ -484,7 +453,11 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
       notify(e.message);
     }
   }
-  const materialForm = <ResearchMaterials {...{materials,setMaterials,files,setFiles,notify}} busy={state.busy||sending}/>;
+  const materialForm = <>
+    <WebSources key={active ?? 'new'} {...{ materials, setMaterials, files, notify }}
+      busy={state.busy||sending} pending={searching} setPending={setSearching}/>
+    <ResearchMaterials {...{materials,setMaterials,files,setFiles,notify}} busy={state.busy||sending}/>
+  </>;
   const chain=state.capabilities?.ethereum;
   const sidebar = (
     <>
@@ -504,22 +477,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
         <Plus size={17} />
         新建研究
       </button>
-      <div className="history-heading">研究会话</div>
-      <nav aria-label="真实研究会话">
-        {state.sessions.map((s) => (
-          <button
-            key={s.id}
-            className={`session-item ${s.id === active ? "selected" : ""}`}
-            aria-current={s.id === active ? "page" : undefined}
-            onClick={() => choose(s.id)}
-          >
-            <span>{s.title}</span>
-            <time>{s.date}</time>
-          </button>
-        ))}
-        {!state.sessions.length && <p className="muted">还没有真实查询</p>}
-        {state.hasMoreSessions && <p className="muted">当前展示最近 30 个会话，更早历史仍保存在本机。</p>}
-      </nav>
+      <SessionBrowser {...{ history, active, choose, notify }} />
       <div className="sidebar-bottom">
         <p className="live-mode-label">
           真实数据 · {state.model ?? "DeepSeek"}
@@ -573,12 +531,11 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
         {directOnly && <div className="live-banner" role="status">未配置 DeepSeek。可直接输入“查询 0x完整地址 当前 ETH 余额”，无需模型调用。</div>}
         {state.busy && !loading && (
           <div className="live-banner" role="status">
-            其他会话正在查询，可切换回该会话查看进度或取消。
+            其他研究或资料更新正在运行，可切换到对应工作区查看进度或取消。
           </div>
         )}
-        {session?.hasMoreTurns && <div className="live-banner" role="status">当前展示此会话最近 20 轮对话，更早历史仍保存在本机。</div>}
         {state.importWarnings > 0 && <div className="live-banner" role="status">部分旧记录无法读取，原文件已保留；当前展示可读取的历史记录。</div>}
-        {home ? (
+        {active && !session ? <p className="muted panel-message" role="status">{error ? "请刷新会话或新建研究" : "正在读取会话…"}</p> : home ? (
           <div className="home-content">
             <div className="welcome">
               <h1>{kind==="research"?"从材料中，找到清晰的结论。":"看清链上资金的来龙去脉。"}</h1>
@@ -598,6 +555,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
               submit={submit}
               home
               loading={false}
+              submitDisabled={searching}
               blocked={!ready || state.busy || sending || Boolean(error)}
               inputRef={inputRef}
             />
@@ -635,6 +593,10 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
           <>
             <div className="conversation-scroll" ref={scroll}>
               <div className="conversation">
+                {session?.hasMoreTurns && (
+                  <button className="text-action history-earlier" disabled={history.paging}
+                    onClick={() => history.more(true)}>加载更早的对话</button>
+                )}
                 {turns.map((t) => (
                   <article className="turn" key={t.id}>
                     <div className="user-question">
@@ -667,6 +629,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
                 setValue={setQuestion}
                 submit={submit}
                 loading={loading}
+                submitDisabled={searching}
                 blocked={
                   sending ||
                   (!loading && state.busy) ||

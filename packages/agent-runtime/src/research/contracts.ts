@@ -3,7 +3,8 @@ import type { RunResult } from '../runtime.js';
 import type { BudgetLimits } from '../limits.js';
 export type { BudgetLimits } from '../limits.js';
 export type TaskKind = 'research' | 'ethereum';
-export type FileInfo = { kind: 'txt' | 'markdown' | 'pdf'; fileHash: string; warnings: string[] };
+export const fileKinds = ['txt', 'markdown', 'pdf', 'docx', 'csv', 'xlsx'] as const;
+export type FileInfo = { kind: (typeof fileKinds)[number]; fileHash: string; warnings: string[] };
 export type TextInput = { title: string; text: string; file?: FileInfo & { pages?: string[] } };
 export type Source = {
   version: 1;
@@ -70,7 +71,11 @@ export type Task = {
   limits: BudgetLimits;
   budget: BudgetState;
 };
-export type ResearchDraft = { answer: string; evidenceIds: string[]; gaps: string[] };
+export type ResearchClaim = { text: string; evidenceIds: string[] };
+export type ResearchDraft =
+  | { claims: ResearchClaim[]; gaps: string[] }
+  | { answer: string; evidenceIds: string[]; gaps: string[] };
+export const recentTurnLimit = 3;
 export type ResearchResult = {
   version: 1;
   kind: 'research';
@@ -78,6 +83,8 @@ export type ResearchResult = {
   runId: string;
   task: Task;
   answer: string;
+  claims?: ResearchClaim[];
+  recentResearch?: string[];
   citedEvidenceIds: string[];
   sources: Source[];
   evidence: Evidence[];
@@ -93,6 +100,7 @@ export type ResearchCheckpoint = {
   kind: 'research';
   runId: string;
   lineage: string[];
+  recentResearch?: string[];
   task: Task;
   sources: Source[];
   evidence: Evidence[];

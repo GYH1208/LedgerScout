@@ -25,3 +25,39 @@ test('long Chinese paragraphs split losslessly and response stays within byte li
  assert.throws(()=>createTextEvidence('s_fixture',[{title:'empty',text:'  '}],new Date()));
  assert.throws(()=>createTextEvidence('s_fixture',[{title:'big',text:'甲'.repeat(6000)}],new Date()));
 });
+
+test('a split keyword returns both original fragments in order, once each, across cursor pages', async () => {
+  const text = 'x'.repeat(1499) + 'Sales growth and SALES GROWTH';
+  const { sources, evidence } = createTextEvidence('s_fixture', [{ title: '报告', text }], new Date());
+  const sourceId = sources[0]!.id;
+  const tool = createEvidenceTools(task([sourceId]), evidence)[0]!;
+  const search = { sourceId, query: 'sales growth', limit: 1 };
+  const first: any = await tool.execute(search, 'first');
+  assert.equal(first.records[0]?.locator.charStart, 0);
+  assert.equal(first.hasMore, true);
+  const next: any = await tool.execute({ ...search, cursor: first.nextCursor }, 'next');
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual([...first.records, ...next.records], evidence);
+  await assert.rejects(tool.execute({ ...search, query: 'growth', cursor: first.nextCursor }, 'wrong'));
+});
+
+test('a Unicode keyword can span chunks on one PDF page but cannot bridge pages, paragraphs or sources', async () => {
+  const pages = ['甲'.repeat(499) + '续约率上升', '续', '约率'];
+  const { sources, evidence } = createTextEvidence('s_fixture', [
+    { title: '报告', text: '', file: { kind: 'pdf', fileHash: 'b'.repeat(64), pages, warnings: [] } },
+    { title: '附录', text: '续\n\n约率\n\n续' },
+    { title: '备注', text: '约率' },
+  ], new Date());
+  const ids = sources.map(s => s.id);
+  const tool = createEvidenceTools(task(ids), evidence)[0]!;
+  async function search(index: number, page?: number) {
+    return await tool.execute({ sourceId: ids[index]!, query: '续约率', ...(page ? { page } : {}) }, 'read') as any;
+  }
+  const hit = await search(0, 1);
+  assert.deepEqual(hit.records, evidence.slice(0, 2));
+  assert.ok(Buffer.byteLength(JSON.stringify(hit)) <= 4000);
+  assert.deepEqual((await search(0)).records, hit.records);
+  assert.deepEqual((await search(0, 2)).records, []);
+  assert.deepEqual((await search(1)).records, []);
+  assert.deepEqual((await search(2)).records, []);
+});

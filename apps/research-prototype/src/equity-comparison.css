@@ -1,0 +1,33 @@
+.equity-app .eq-tabs { overflow-x: auto; flex-shrink: 0; }
+.equity-app .eq-tabs button { flex-shrink: 0; }
+.eq-comparison { font-variant-numeric: tabular-nums; font-size: 13px; }
+.eq-comparison .eq-muted { margin: 10px 0 16px; color: #626875; }
+.eq-comparison .eq-stock-select { margin-bottom: 8px; }
+.eq-comparison .eq-inline label { display: inline-flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.eq-comparison .eq-inline input { width: 135px; }
+.eq-comparison details { color: #596472; font-size: 12px; overflow-wrap: anywhere; }
+.eq-comparison summary { color: #0067c9; cursor: pointer; }
+.eq-comparison details p { margin: 6px 0; }
+.eq-comparison .eq-valuation-basis,
+.eq-comparison .eq-valuation-grid { display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.eq-comparison .eq-valuation-basis { margin-bottom: 16px; }
+.eq-comparison .eq-valuation-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 18px 0; padding-top: 16px; border-top: 1px solid #ececf0; }
+.eq-comparison .eq-valuation span, .eq-comparison .eq-valuation small { display: block; font-size: 11px; color: #626875; }
+.eq-comparison .eq-valuation strong { display: block; margin: 5px 0; font-size: 15px; overflow-wrap: anywhere; }
+.eq-comparison .eq-valuation-grid strong { color: #155ba2; font-size: 18px; }
+.eq-comparison .eq-context { margin: 12px 0; padding: 9px 12px; }
+.eq-comparison .eq-table-wrap, .eq-comparison .eq-period-history { margin-top: 16px; }
+.eq-comparison table caption, .eq-comparison table th, .eq-comparison table small { color: #626875; font-size: 11px; }
+.eq-comparison table th[scope=row] { position: sticky; left: 0; background-color: #fff; }
+.eq-comparison table th small { display: block; font-weight: 400; white-space: normal; }
+.eq-comparison table td { white-space: nowrap; }
+.eq-comparison table td details { white-space: normal; min-width: 76px; }
+.eq-comparison table td small { max-width: none; }
+.eq-comparison table td small.eq-warning-text { white-space: normal; min-width: 105px; }
+@media (max-width: 760px) {
+  .eq-comparison .eq-valuation-basis, .eq-comparison .eq-valuation-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .eq-comparison .eq-valuation-basis > div:first-child { grid-column: 1/-1; }
+  .eq-comparison table th, .eq-comparison table td { padding: 10px 8px; }
+  .eq-comparison .eq-valuation form { align-items: flex-end; }
+  .eq-comparison .eq-valuation form label { flex-direction: column; align-items: flex-start; }
+}

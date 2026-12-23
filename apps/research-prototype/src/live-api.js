@@ -21,7 +21,9 @@ async function request(path, body, signal) {
   if (!response.ok) throw new Error(value.error || "本地请求失败");
   return value;
 }
-export const getState = (signal) => request("/api/state", undefined, signal);
+export const getState = (params, signal) => request("/api/state?" + new URLSearchParams(params), undefined, signal);
+export const editSession = (id, action, title) => request("/api/sessions/" + encodeURIComponent(id), { action, title });
+export const searchWeb = (query, provider, signal) => request("/api/research/search", { query, provider }, signal);
 export const startRun = (body) => request("/api/runs", body);
 export const cancelRun = (id) =>
   request(`/api/runs/${encodeURIComponent(id)}/cancel`, {});

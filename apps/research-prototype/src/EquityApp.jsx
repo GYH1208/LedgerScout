@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { equityApi, isEquityRunning, parseSymbols, marketReturnPair, refreshProgress } from './equity-api.js';
 import './equity.css';
 import DiscoveryApp from './DiscoveryApp.jsx';
+import EquityComparison from './EquityComparison.jsx';
 
 const PROXIES = ['SPY', 'QQQ', 'XLC', 'XLY', 'XLP', 'XLE', 'XLF', 'XLV', 'XLI', 'XLB', 'XLRE', 'XLK', 'XLU'];
 const FIELDS = {
@@ -128,11 +129,13 @@ export default function EquityApp({ onEthereum, onResearch }) {
   return <div className="equity-app">
     <aside className={`eq-sidebar ${navOpen ? 'eq-nav-open' : ''}`}><div className="eq-wordmark">LedgerScout</div><p className="eq-sidebar-caption">美股研究 · 本机工作台</p><div className="eq-domain-nav"><button aria-pressed="true">美股</button><button onClick={onEthereum}>链上 ↗</button></div><button className="eq-primary eq-new" onClick={newResearch}>＋ 新建研究</button><div className="eq-history-label">研究会话</div><nav aria-label="美股研究会话">{state?.sessions?.map(s => <button key={s.id} className={`eq-session ${s.id === active ? 'eq-selected' : ''}`} onClick={() => chooseSession(s)} aria-current={s.id === active ? 'page' : undefined}><b>{s.symbol}</b><span>{s.title}</span><small>{dt(s.createdAt)}</small></button>)}{!state?.sessions?.length && <p className="eq-muted">还没有美股研究记录</p>}</nav><div className="eq-sidebar-footer">会话与证据保存在本机<br />浏览历史不更新外部数据</div></aside>
     <div className="eq-workspace"><header className="eq-header"><div><button className="eq-menu eq-button" aria-label="展开研究会话" aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button><span>美股研究</span></div><div className="eq-source-status" aria-label="数据源配置状态"><span className={state?.configured?.sec ? 'eq-ready' : ''}>SEC 披露 {state?.configured?.sec ? '已配置' : '未配置'}</span><span className={state?.configured?.fmp ? 'eq-ready' : ''}>FMP 公司资料 {state?.configured?.fmp ? '已配置' : '未配置'}</span><span className={state?.configured?.twelveData ? 'eq-ready' : ''}>Twelve Data 行情 {state?.configured?.twelveData ? '已配置' : '未配置'}</span></div></header>
-      <nav className="eq-tabs" aria-label="美股研究视图">{[['market', '市场概览'], ['screen', '股票池筛选'], ['research', '个股研究'], ['discover','AI 应用发现'], ['theses','研究观点']].map(([key, label]) => <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => { setTab(key); setNavOpen(false); }}>{label}</button>)}</nav>
+      <nav className="eq-tabs" aria-label="美股研究视图">{[['market', '市场概览'], ['screen', '股票池筛选'], ['compare', '估值与对比'], ['research', '个股研究'], ['discover','AI 应用发现'], ['theses','研究观点']].map(([key, label]) => <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => { setTab(key); setNavOpen(false); }}>{label}</button>)}</nav>
       <main className="eq-main">
         {error && <div role="alert" className="eq-error eq-banner">{error}<button className="eq-link" onClick={() => action(() => Promise.resolve(), '已重新读取本机状态')}>重新读取本机状态</button></div>}
         {notice && <div role="status" className="eq-notice">{notice}<button aria-label="关闭提示" onClick={() => setNotice('')}>×</button></div>}
         {!state && !error && <Empty>正在读取本机研究记录…</Empty>}
+        {state && tab === 'compare' && <EquityComparison key={state.pool?.version} pool={state.pool?.symbols ?? []}
+          companies={state.companies ?? []} openCompany={openCompany} openPool={() => setTab('screen')} />}
         {missingConfig && <div className="eq-config-note"><strong>数据源配置尚未齐全</strong><p>{!state.configured.sec && 'SEC 披露需要真实联系标识。'}{!state.configured.fmp && 'FMP 公司资料尚未配置。'}{!state.configured.twelveData && 'Twelve Data 行情尚未配置。'}{!state.configured.deepseek && 'DeepSeek 分析尚未配置。'}接口权限需在使用时验证，已有快照仍可浏览。</p>{onResearch && state.configured.deepseek && <button className="eq-link" onClick={onResearch}>用本机财报或文字稿开展通用研究 →</button>}</div>}
         {state?.error && <p role="alert" className="eq-error eq-banner">{state.error}</p>}
         {!['discover','theses'].includes(tab)&&state?.activeJob?.kind && <section className="eq-card" aria-live="polite"><strong>{state.activeJob.kind==='market'?'市场更新':'股票更新'} · {STATUS[state.activeJob.status]??state.activeJob.status}</strong><p className="eq-muted">{refreshProgress(state.activeJob)}</p>{state.activeJob.status==='loading'&&<button className="eq-button" disabled={pending} onClick={()=>action(()=>equityApi.cancel(state.activeJob.id),'取消请求已提交；已完成数据保留。')}>取消更新</button>}</section>}

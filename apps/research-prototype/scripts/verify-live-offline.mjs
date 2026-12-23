@@ -138,6 +138,7 @@ try {
   await page.getByRole("button", { name: "恢复本轮查询" }).waitFor();
   await page.reload();
   await page.getByRole("button", { name: "离线接入测试" }).click();
+  await page.locator(".turn").nth(1).waitFor();
   assert.equal(await page.locator(".turn").count(), 2);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "打开研究会话" }).click();

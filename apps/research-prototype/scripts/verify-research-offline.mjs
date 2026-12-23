@@ -16,8 +16,15 @@ const root = fileURLToPath(new URL('../', import.meta.url)),
 await mkdir(output, { recursive: true });
 let api, base;
 const errors = [];
+let releaseSearch;
+const searchReady = new Promise(resolve => { releaseSearch = resolve; });
 async function start() {
   api = createWebServer({
+    search: { fetch: async url => {
+      assert.equal(new URL(url).searchParams.get('srsearch'), '报价示例');
+      await searchReady;
+      return Response.json({ query: { search: [{ pageid: 123, title: '示例来源', snippet: '甲方案10元。' }] } });
+    } },
     config: () => ({
       key: 'offline-model-key',
       model: 'deepseek-flash',
@@ -30,7 +37,15 @@ async function start() {
         request: async (r) => {
           if (JSON.parse(r.messages.find((m) => m.role === 'user').content).goal.includes('取消'))
             await new Promise((r) => setTimeout(r, 700));
-          return textModel(r);
+          const response = await textModel(r);
+          if (!response.content || JSON.parse(r.messages.find(m=>m.role==='user').content).goal !== '比较甲乙价格')
+            return response;
+          const [first,second] = JSON.parse(response.content).evidenceIds;
+          return { ...response, content:JSON.stringify({claims:[
+            { text:'甲方案报价 10 元。', evidenceIds:[first] },
+            { text:'乙方案报价 20 元。', evidenceIds:[second] },
+            { text:'甲方案比乙方案便宜 10 元。', evidenceIds:[first,second] },
+          ],gaps:[]}) };
         },
       }),
   });
@@ -77,13 +92,39 @@ await page.route('**/api/**', async (route) => {
 try {
   await page.goto('http://127.0.0.1:4317/?mode=live');
   await page.getByLabel('研究类型').selectOption('research');
+  await page.getByLabel('研究问题', { exact: true }).fill('比较甲乙价格');
+  await page.getByText('搜索网上资料', { exact:true }).click();
+  await page.getByLabel('搜索关键词').fill('报价示例');
+  await page.getByRole('button',{name:'联网搜索',exact:true}).click();
+  await page.getByRole('button',{name:'取消搜索'}).waitFor();
+  const blocked = await page.getByRole('button',{name:'开始研究',exact:true}).isDisabled();
+  releaseSearch();
+  assert.ok(blocked,'research cannot start while an opt-in search is pending');
+  await page.getByText('甲方案10元。',{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('材料1正文').inputValue(),'');
+  await page.getByRole('button',{name:'加入材料',exact:true}).click();
+  assert.match(await page.getByLabel('材料1正文').inputValue(),/curid=123/);
+  await page.getByLabel('材料1标题').fill('材料1');
   await page.getByLabel('材料1正文').fill('甲方案10元。');
   await page.getByRole('button', { name: '添加材料' }).click();
   await page.getByLabel('材料2正文').fill('乙方案20元。');
-  await page.getByLabel('研究问题', { exact: true }).fill('比较甲乙价格');
   await page.getByRole('button', { name: '开始研究', exact: true }).click();
   await page.getByRole('heading', { name: '文本研究结果' }).waitFor();
   assert.equal(await page.getByText('研究完成', { exact: true }).count(), 1);
+  const claims = page.locator('.research-result .live-answer-text p');
+  assert.equal(await claims.count(), 3);
+  assert.equal(await claims.last().getByRole('button').count(), 2);
+  await claims.nth(1).getByRole('button',{name:/查看引用 2，材料2/}).click();
+  await page.locator('.research-evidence-text').waitFor();
+  assert.equal(await page.locator('.research-evidence-text').textContent(),'乙方案20元。');
+  await page.getByRole('button', { name: '关闭证据' }).click();
+  for (const [label, extension] of [['Markdown','.md'],['Word','.docx'],['HTML（可打印为 PDF）','.html']]) {
+    const download = page.waitForEvent('download');
+    await page.getByRole('button',{name:label,exact:true}).click();
+    const file = await download;
+    assert.ok(file.suggestedFilename().endsWith(extension));
+    assert.equal(await file.failure(),null);
+  }
   await page.getByRole('button', { name: /材料1 · 段落1/ }).click();
   await page.locator('.research-evidence-text').waitFor();
   assert.equal(await page.locator('.research-evidence-text').textContent(), '甲方案10元。');
@@ -96,6 +137,7 @@ try {
   await start();
   await page.reload();
   await page.getByRole('button', { name: /比较甲乙价格/ }).click();
+  await claims.first().getByRole('button',{name:/查看引用 1，材料1/}).waitFor();
   await page.getByLabel('继续提问').fill('沿用这些材料解释');
   await page.getByRole('button', { name: '继续研究', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.research-result').length === 2);
@@ -139,9 +181,11 @@ try {
     JSON.stringify({
       passed: true,
       checks: [
+        'opt-in search and preview',
+        'Markdown, Word and printable HTML downloads',
         'file uploads',
         'text comparison',
-        'scoped evidence',
+        'per-claim evidence and restored citations',
         'reload',
         'restart',
         'follow-up snapshot',

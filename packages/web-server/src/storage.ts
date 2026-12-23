@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { validateResearchResult, type ResearchResult, type TaskKind, type RunResult } from '@ledgerscout/agent-runtime';
 import { backupBeforeMigration } from './backup.js';
+import { HistoryIndex } from './history-index.js';
 import { publicRun, validId, type StoredJob } from './views.js';
 
 type Accept = { sessionId?: string; title: string; question: string; date: string; resumeOf?: string; kind?: TaskKind };
@@ -13,11 +14,13 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 /** Short synchronous transactions; network and evidence reads stay outside SQLite. */
 export class WebStore {
   private db: DatabaseSync;
+  readonly history: HistoryIndex;
   private token = randomUUID();
   private closed = false;
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    this.history = new HistoryIndex(this.db);
     try {
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2500');
       const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
@@ -135,12 +138,13 @@ export class WebStore {
     if(!job||job.kind!=='research'||job.sessionId!==result.sessionId||job.runId&&job.runId!==result.runId)throw Error('Research result identity mismatch');
     // Keep the immutable full snapshot on disk. History polling only needs cited passages.
     const cited=new Set(result.citedEvidenceIds);
-    const json=JSON.stringify({...result,evidence:result.evidence.filter(e=>cited.has(e.id))});if(Buffer.byteLength(json)>2_000_000)throw Error('Research result too large');
+    const evidence = result.evidence.filter(e=>cited.has(e.id));
+    const json=JSON.stringify({...result,recentResearch:undefined,evidence});if(Buffer.byteLength(json)>2_000_000)throw Error('Research result too large');
     this.transaction(()=>{
       this.db.prepare('UPDATE jobs SET status=?,run_id=?,error=NULL,result_json=?,updated_at=? WHERE id=?').run(result.task.status,result.runId,json,new Date().toISOString(),id);
       for(const source of result.sources){const existing=this.db.prepare('SELECT hash FROM research_sources WHERE session_id=? AND source_id=?').get(result.sessionId,source.id);if(existing&&existing.hash!==source.hash)throw Error('Immutable source changed');this.db.prepare('INSERT OR IGNORE INTO research_sources VALUES(?,?,?)').run(result.sessionId,source.id,source.hash);}
       this.db.prepare('DELETE FROM research_evidence_refs WHERE job_id=?').run(id);
-      for(const e of result.evidence)this.db.prepare('INSERT INTO research_evidence_refs VALUES(?,?,?,?)').run(id,e.id,e.sourceId,createHash('sha256').update(JSON.stringify(e)).digest('hex'));
+      for(const e of evidence)this.db.prepare('INSERT INTO research_evidence_refs VALUES(?,?,?,?)').run(id,e.id,e.sourceId,createHash('sha256').update(JSON.stringify(e)).digest('hex'));
     });
   }
   researchRefs(id:string){return this.db.prepare('SELECT evidence_id AS evidenceId,source_id AS sourceId,hash FROM research_evidence_refs WHERE job_id=?').all(id) as {evidenceId:string;sourceId:string;hash:string}[];}
@@ -149,11 +153,11 @@ export class WebStore {
   refs(id: string) { return this.db.prepare('SELECT query_id AS queryId,source_run_id AS sourceRunId,hash FROM evidence_refs WHERE job_id=?').all(id) as { queryId: string; sourceRunId: string; hash: string }[]; }
   unfinished() { return this.db.prepare("SELECT * FROM jobs WHERE status='loading' OR (run_id IS NOT NULL AND result_json IS NULL) ORDER BY seq").all().map(row => this.row(row)); }
   unhashed() { return this.db.prepare("SELECT DISTINCT j.* FROM jobs j JOIN evidence_refs e ON e.job_id=j.id WHERE e.hash='' ORDER BY j.seq").all().map(row => this.row(row)); }
-  list() {
-    const rows = this.db.prepare('SELECT s.*,MAX(j.created_at) AS latest,MAX(j.seq) AS tie FROM sessions s JOIN jobs j ON j.session_id=s.id GROUP BY s.id ORDER BY latest DESC,tie DESC LIMIT 31').all();
-    return { hasMoreSessions: rows.length > 30, sessions: rows.slice(0,30).map(row => {
-      const jobs = this.db.prepare('SELECT * FROM jobs WHERE session_id=? ORDER BY created_at DESC,seq DESC LIMIT 21').all(String(row.id));
-      return { id: String(row.id), researchDomain: String(row.research_domain) as TaskKind, title: String(row.title), date: String(row.date), kind: String(row.kind ?? 'ethereum') as TaskKind, hasMoreTurns: jobs.length > 20, turns: jobs.slice(0,20).reverse().map(row => this.row(row)) };
+  list(id?: string, offset = 0) {
+    const page = this.history.page('', 'all', 0, id);
+    return { hasMoreSessions: page.hasMoreSessions, sessions: page.sessions.map(session => {
+      const jobs = this.db.prepare('SELECT * FROM jobs WHERE session_id=? ORDER BY created_at DESC,seq DESC LIMIT 21 OFFSET ?').all(session.id,offset);
+      return { ...session, hasMoreTurns: jobs.length > 20, turns: jobs.slice(0,20).reverse().map(row => this.row(row)) };
     }) };
   }
   hasImported() { return Boolean(this.db.prepare("SELECT value FROM meta WHERE key='imported'").get()); }

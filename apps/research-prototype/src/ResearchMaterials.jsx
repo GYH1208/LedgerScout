@@ -18,8 +18,8 @@ export function ResearchMaterials({ materials, setMaterials, files, setFiles, bu
     event.target.value = '';
     if (next.length + materials.filter((m) => m.text.trim()).length > 4)
       return notify('文件和粘贴文本合计最多 4 份');
-    if (next.some((f) => !/\.(pdf|txt|md|markdown)$/i.test(f.name) || !f.size || f.name.length > 100))
-      return notify('请选择有效的 PDF、TXT 或 Markdown 文件，文件名最多 100 个字符');
+    if (next.some((f) => !/\.(pdf|txt|md|markdown|docx|csv|xlsx)$/i.test(f.name) || !f.size || f.name.length > 100))
+      return notify('请选择有效的 PDF、TXT、Markdown、DOCX、CSV 或 XLSX 文件，文件名最多 100 个字符');
     if (next.some((f) => f.size > maxFile) || next.reduce((n, f) => n + f.size, 0) > 2 * maxFile)
       return notify('单个文件最多 2 MiB，合计最多 4 MiB');
     setMaterials((ms) => ms.filter((m) => m.text.trim() || m.title !== '材料1'));
@@ -37,13 +37,13 @@ export function ResearchMaterials({ materials, setMaterials, files, setFiles, bu
       <label className="file-picker">
         <FileText size={21} aria-hidden="true" />
         <span>选择本地文件</span>
-        <small>PDF、TXT、Markdown · 单份 2 MiB，合计 4 MiB</small>
+        <small>PDF、TXT、Markdown、DOCX、CSV、XLSX · 单份 2 MiB，合计 4 MiB</small>
         <input
           type="file"
           multiple
           disabled={busy || count >= 4}
           aria-label="选择本地文件"
-          accept=".pdf,.txt,.md,.markdown"
+          accept=".pdf,.txt,.md,.markdown,.docx,.csv,.xlsx"
           onChange={pick}
         />
       </label>
@@ -108,6 +108,10 @@ export function ResearchMaterials({ materials, setMaterials, files, setFiles, bu
         <span className={pasted > 16000 ? 'over-limit' : ''}>粘贴文本 {pasted} / 16000 字节</span>
       </div>
       <p className="material-note">
+        {files.some((file) => /\.(csv|xlsx)$/i.test(file.name)) && (
+          <>表格首个非空行用作表头。按列汇总可见数据，跳过公式及其缓存值。CSV 请用 UTF-8 和逗号分隔。<br /></>
+        )}
+        {files.some((file) => /\.docx$/i.test(file.name)) && <>DOCX 仅读取正文和表格中的文字。<br /></>}
         文件在本机解析并保存文字快照。提交后，问题、材料标题和按需读取的片段会发送给 DeepSeek。扫描件暂不支持
         OCR。
       </p>

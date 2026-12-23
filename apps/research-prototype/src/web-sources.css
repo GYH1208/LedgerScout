@@ -1,0 +1,16 @@
+.web-sources {text-align:left; font-size:13px; color:#4b5060; background:#f6f8fc; padding:11px 14px; border-radius:12px; margin:12px 0;}
+.web-sources summary {list-style:none; display:flex; align-items:center; gap:8px; cursor:pointer; color:#0664bd; font-weight:550;}
+.web-sources summary::after {content:'+'; margin-left:auto; font-size:17px;}
+.web-sources[open] summary::after {content:'−';}
+.web-sources p {margin:8px 0; line-height:1.6; overflow-wrap:anywhere;}
+.web-sources form {display:flex; gap:6px; flex-wrap:wrap;}
+.web-sources input,.web-sources select {padding:8px; background:#fff; border:1px solid #d0d6e0; border-radius:8px; min-width:0; font-size:13px;}
+.web-sources input {flex:1 1 135px;}
+.web-sources button {background:#056bcc; color:white; font-size:13px; padding:8px 12px; border-radius:8px;}
+.web-sources button:disabled {opacity:.55;}
+.web-sources a {color:#005cb7; overflow-wrap:anywhere;}
+.web-sources small {display:block; margin-top:3px;}
+.web-sources article {margin-top:12px; padding-top:12px; border-top:1px solid #dde2ed;}
+.web-sources [role=alert] {color:#a42622;}
+.composer-dock .web-sources {overflow:auto; max-height:150px;}
+@media(max-width:600px){.web-sources input {order:-1; flex-basis:100%;}}

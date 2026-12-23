@@ -14,11 +14,12 @@ import { screenCompanies,validateFilters } from '../../equity-data/src/screening
 import { MARKET_SYMBOLS,type CompanySnapshot,type PriceSeries,type SourceRef,type Filing } from '../../equity-data/src/types.js';
 import { EquityStore,validSymbol,type EquityJob,type EquityCheckpoint } from './equity-store.js';
 import { runEquityResearch } from './equity-runtime.js';
+import { readEquityComparison } from './equity-comparison.js';
 import { createDiscoveryService,DiscoveryHttpError } from './discovery-service.js';
 import { retrieveChunks } from '../../equity-data/src/documents.js';
 
 export class EquityHttpError extends Error{constructor(readonly status:number,message:string){super(message);}}
-export type EquityServiceOptions={directory:string;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig};
+export type EquityServiceOptions={directory:string;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean};
 type RouteResult={status:number;value:unknown};
 function fail(status:number,message:string):never{throw new EquityHttpError(status,message);}
 const only=(body:Record<string,unknown>,keys:string[])=>{if(Object.keys(body).some(k=>!keys.includes(k)))fail(400,'不支持的请求字段');};
@@ -40,7 +41,10 @@ export function createEquityService(options:EquityServiceOptions){
   const safe=<T>(value:T)=>redact(value,secrets()) as T;
   const getQuota=()=>quota??=new DailyQuota(join(config().outputDirectory,'equity-quota.sqlite'),config().dailyLimit);
   const getTwelveQuota=()=>twelveQuota??=new TwelveDataQuota(join(config().outputDirectory,'twelve-data-quota.sqlite'),config().twelveDataDailyLimit??600);
-  const discovery=createDiscoveryService({...options,equity:store,externalBusy:()=>Boolean(active)||accepting});
+  // Discovery checks its own admission flag, so its callback only checks other workspaces.
+  const busyOutsideDiscovery = () => Boolean(active || accepting || options.externalBusy?.());
+  const discovery = createDiscoveryService({ ...options, equity: store, externalBusy: busyOutsideDiscovery });
+  const isBusy = () => busyOutsideDiscovery() || discovery.busy;
   const lastRefresh=store.refreshJob();
   if(lastRefresh?.status==='loading')store.setRefreshJob({...lastRefresh,status:'interrupted',error:'更新已中断；已完成的缓存保留，选择剩余股票后再次更新。'});
 
@@ -189,12 +193,27 @@ export function createEquityService(options:EquityServiceOptions){
   async function route(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams):Promise<RouteResult>{
     if(closed)fail(503,'研究服务正在关闭');
     if(path.startsWith('/discovery/')){try{return await discovery.route(method,path.slice('/discovery'.length),body,params);}catch(error){if(error instanceof DiscoveryHttpError)throw new EquityHttpError(error.status,error.message);throw error;}}
+    if (method === 'GET' && path === '/comparison') {
+      const symbol = params.get('symbol'), peers = params.getAll('peer'), frequency = params.get('frequency');
+      const pool = store.pool().symbols;
+      const assumption = params.get('assumedCap');
+      if (assumption !== null && (params.getAll('assumedCap').length !== 1 || !/^[1-9]\d{0,15}$/.test(assumption)
+        || !Number.isSafeInteger(Number(assumption)))) fail(400, '假设总市值需要正整数美元');
+      if (Array.from(params.keys()).some(key => !['symbol', 'peer', 'frequency', 'assumedCap'].includes(key))
+        || params.getAll('symbol').length !== 1 || params.getAll('frequency').length !== 1
+        || !validSymbol(symbol) || !pool.includes(symbol) || (frequency !== 'annual' && frequency !== 'quarterly')
+        || peers.length > 3 || new Set(peers).size !== peers.length
+        || peers.some(peer => peer === symbol || !validSymbol(peer) || !pool.includes(peer))) {
+        fail(400, '请指定报告期、一家池内公司和最多三家不重复的池内对比公司');
+      }
+      return { status: 200, value: safe(await readEquityComparison(store, symbol, peers, frequency, assumption == null ? undefined : Number(assumption))) };
+    }
     if(method==='GET'&&path==='/state'){
       const c=configured(),sessions=store.sessions();
       for(const s of sessions)for(const j of s.turns)j.resumable=Boolean(await readyToResume(s.id,j.runId));
       const companies=await store.companies();
       let used=0,marketUsed=0,quotaError='';try{used=getQuota().usage();marketUsed=getTwelveQuota().usage();}catch{quotaError='行情额度记录无法读取；已停止供应商更新。';}
-      return{status:200,value:safe({configured:c,capabilities:{market:c.twelveData,research:c.deepseek&&(c.fmp&&c.sec||companies.length>0),secReports:c.sec},busy:Boolean(active)||discovery.busy,pool:store.pool(),market:store.marketSeries().length&&store.marketSeries().every(s=>s.source===TWELVE_PRICE_SOURCE)?store.market():null,companies,sessions,activeJob:active?.job??discovery.activeJob??store.refreshJob(),quota:{used,limit:config().dailyLimit},marketQuota:{used:marketUsed,limit:config().twelveDataDailyLimit??600,provider:'twelve-data'},coverage:store.coverage(),...(quotaError?{error:quotaError}:{})})};
+      return{status:200,value:safe({configured:c,capabilities:{market:c.twelveData,research:c.deepseek&&(c.fmp&&c.sec||companies.length>0),secReports:c.sec},busy:isBusy(),pool:store.pool(),market:store.marketSeries().length&&store.marketSeries().every(s=>s.source===TWELVE_PRICE_SOURCE)?store.market():null,companies,sessions,activeJob:active?.job??discovery.activeJob??store.refreshJob(),quota:{used,limit:config().dailyLimit},marketQuota:{used:marketUsed,limit:config().twelveDataDailyLimit??600,provider:'twelve-data'},coverage:store.coverage(),...(quotaError?{error:quotaError}:{})})};
     }
     const evidence=/^\/evidence\/(j_[A-Za-z0-9_-]+)\/(q_[A-Za-z0-9_-]+)$/.exec(path);
     if(method==='GET'&&evidence){
@@ -299,8 +318,8 @@ export function createEquityService(options:EquityServiceOptions){
   }
   async function guardedRoute(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams){
     if(method!=='POST'||!['/research','/refresh','/resume'].includes(path))return route(method,path,body,params);
-    if(accepting||active||discovery.busy)fail(409,'已有研究或更新正在准备或执行');
+    if(isBusy())fail(409,'已有研究或更新正在准备或执行');
     accepting=true;try{return await route(method,path,body,params);}finally{accepting=false;}
   }
-  return {route:guardedRoute,get busy(){return Boolean(active)||accepting;},wait:async()=>{await active?.task;await discovery.wait();},close:async()=>{closed=true;active?.controller.abort();await active?.task;await discovery.close();quota?.close();twelveQuota?.close();store.close();}};
+  return {route:guardedRoute,get busy(){return isBusy();},wait:async()=>{await active?.task;await discovery.wait();},close:async()=>{closed=true;active?.controller.abort();await active?.task;await discovery.close();quota?.close();twelveQuota?.close();store.close();}};
 }

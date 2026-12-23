@@ -31,13 +31,17 @@ npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
 
 在仓库根目录 `.env` 按任务配置服务密钥（参照根目录 `.env.example`），随后在根目录执行 `npm run ui:live`，打开 `http://127.0.0.1:4173/?mode=live`。不要将密钥放入前端 `VITE_*` 变量或发到聊天。页面按研究类型检查配置，新增密钥无需重启服务。
 
-选择“通用研究”可直接提交 PDF、TXT、Markdown 和粘贴文本，只需 DeepSeek。文件在本机解析，问题、标题与按需提取的原文片段会发送给模型。点击引用可查看页码、段落和原文。链上查询按工具使用 Alchemy 和 Etherscan，明确单地址当前 ETH 余额可只用 Alchemy。具体上限和示例见根目录 README。
+“通用研究”支持 PDF、TXT、Markdown、DOCX、CSV、XLSX 和粘贴文本。文件在本机解析，表格按列汇总。提交后，问题、标题、按需提取的原文片段及相关问答节选会发送给 DeepSeek。可点击结论后的编号核对原文，下载 Markdown、Word 或可打印为 PDF 的 HTML 报告。
+
+可选的“搜索网上资料”只发送单独填写的关键词。中文维基百科无需密钥，Brave 全网搜索使用服务器端 `BRAVE_SEARCH_API_KEY`，可能产生费用。预览后选中的摘录可编辑并随材料提交。
+
+链上查询按工具使用 Alchemy 和 Etherscan，明确单地址当前 ETH 余额可只用 Alchemy。美股的“估值与对比”使用已有快照，可选最多三家对照公司。数据口径、试算条件和文件上限见[项目说明](../../README.md)。
 
 本地 API 只监听 `127.0.0.1:4174`，页面通过同源代理访问。使用现有 Runtime 的预算、证据保存、取消和显式恢复；不会因失败切回样例。Web 会话、消息和任务索引存于根目录 `runtime-results/web.sqlite`，重启后仍可读取、打开证据和继续追问；底层证据与检查点按类型保存到 `runtime-results/<sessionId>/<runId>/` 或 `runtime-results/research/<sessionId>/<runId>/`。当前最多一个真实查询同时执行。
 
 首次启动会导入本机结构有效的旧终态记录，畸形条目会跳过并提示。启动、刷新、读取旧记录不请求供应商。强制中断的任务会在重启后显示“查询已中断”；检查点和证据通过原 Runtime 校验后可点击恢复，沿用累计预算和原查询范围。没有检查点时可重新提交问题，不会后台自动重试。
 
-页面目前显示最近 30 个会话、每个会话最近 20 轮，超出时有提示，数据库不删除旧记录。备份需停止服务后整体复制 `runtime-results/`，确保 SQLite 数据库与原始证据一起保存。数据库损坏、不可写或被其他实例占用时，页面明确报错并保留原数据。
+通用和链上会话支持搜索、重命名、收藏、移入回收站和恢复。会话每页 30 条，打开后按每页 20 轮读取记录，可加载更多。页面空闲时不定时轮询，运行中仅轮询进度。备份需停止服务后整体复制 `runtime-results/`，确保 SQLite 数据库与原始证据一起保存。数据库损坏、不可写或被其他实例占用时，页面明确报错并保留原数据。
 
 现有 HTTP(S) 代理环境变量仅传给本地服务子进程，并启用 Node 环境代理支持，不修改系统代理。使用固定端口 4173/4174，变更来源端口需要同步调整服务端来源校验。
 
@@ -50,6 +54,9 @@ npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
 ```sh
 npm run build
 npm test
+# 以下两项会启动独立的本地测试服务，需要 Chrome 和仓库根目录依赖
+npm run test:research-offline
+npm run test:history-offline
 # 保持 dev server 运行，使用本机安装的 Google Chrome：
 npm run test:ui
 ```

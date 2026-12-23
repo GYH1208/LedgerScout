@@ -4,8 +4,10 @@ import { resolve, join } from 'node:path';
 import { atomicText } from '../atomic-file.js';
 import { defaultLimits } from '../limits.js';
 import {
+  fileKinds,
   object,
   integer,
+  recentTurnLimit,
   validResearchId,
   validateTask,
   type Source,
@@ -14,6 +16,7 @@ import {
   type ResearchResult,
 } from './contracts.js';
 import { contentHash, maxMaterialBytes, maxChunks } from './evidence.js';
+import { reportFields } from './report.js';
 const unavailable = () => Error('Invalid or unavailable research snapshot');
 export function validateMaterials(sources: Source[], evidence: Evidence[], sessionId: string): void {
   if (
@@ -33,7 +36,7 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
       s.version !== 1 ||
       !validResearchId(s.id, 'src') ||
       s.sessionId !== sessionId ||
-      !['user_text', 'pdf', 'txt', 'markdown'].includes(s.kind) ||
+      (s.kind !== 'user_text' && !fileKinds.includes(s.kind)) ||
       s.revision !== 1 ||
       typeof s.title !== 'string' ||
       s.title.length > 100 ||
@@ -112,6 +115,12 @@ function validateUsage(v: unknown, models?: number) {
   )
     throw unavailable();
 }
+function validRecentResearch(ids: unknown, runId: string): boolean {
+  return ids === undefined || (
+    Array.isArray(ids) && ids.length <= recentTurnLimit && new Set(ids).size === ids.length &&
+    ids.every((id) => id !== runId && validResearchId(id, 'r'))
+  );
+}
 export function validateResearchResult(value: unknown): ResearchResult {
   if (
     !object(value) ||
@@ -119,6 +128,7 @@ export function validateResearchResult(value: unknown): ResearchResult {
     value.kind !== 'research' ||
     !validResearchId(value.sessionId, 's') ||
     !validResearchId(value.runId, 'r') ||
+    !validRecentResearch(value.recentResearch, value.runId) ||
     typeof value.answer !== 'string' ||
     value.answer.length > 100000 ||
     !Array.isArray(value.warnings) ||
@@ -136,6 +146,21 @@ export function validateResearchResult(value: unknown): ResearchResult {
     throw unavailable();
   const task = validateTask(value.task);
   if (task.sessionId !== value.sessionId || task.status === 'running') throw unavailable();
+  if (value.claims !== undefined) {
+    if (!Array.isArray(value.claims) || !value.claims.length) throw unavailable();
+    for (const claim of value.claims) {
+      if (
+        !object(claim) || typeof claim.text !== 'string' || !claim.text.trim() ||
+        !Array.isArray(claim.evidenceIds) || new Set(claim.evidenceIds).size !== claim.evidenceIds.length ||
+        (task.status === 'completed' && !claim.evidenceIds.length)
+      ) throw unavailable();
+    }
+    const fields = reportFields(value.claims);
+    if (
+      value.answer !== fields.answer ||
+      JSON.stringify(value.citedEvidenceIds) !== JSON.stringify(fields.citedEvidenceIds)
+    ) throw unavailable();
+  }
   validateLimits(task);
   validateMaterials(value.sources, value.evidence, value.sessionId);
   validateGrants(task, value.sources);
@@ -230,6 +255,7 @@ export class ResearchStore {
       cp.version !== 1 ||
       cp.kind !== 'research' ||
       cp.runId !== runId ||
+      !validRecentResearch(cp.recentResearch, runId) ||
       cp.closed !== false ||
       cp.resumedBy ||
       !Array.isArray(cp.lineage) ||
@@ -344,6 +370,7 @@ export class ResearchStore {
       if (
         JSON.stringify(parent.sources) !== JSON.stringify(cp.sources) ||
         JSON.stringify(parent.evidence) !== JSON.stringify(cp.evidence) ||
+        JSON.stringify(parent.recentResearch) !== JSON.stringify(cp.recentResearch) ||
         JSON.stringify(parent.capabilityVersions) !== JSON.stringify(cp.capabilityVersions) ||
         parent.task.goal !== cp.task.goal
       )

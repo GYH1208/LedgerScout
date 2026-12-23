@@ -35,9 +35,12 @@ test('cached reads stay GET and mutations carry the web client header', async (t
   await api.state();
   await api.refresh({ kind: 'stocks', symbols: ['AAPL'] });
   await api.evidence('job/a', 'query?#', 20);
+  await api.comparison('ABC', ['BCD', 'CDE'], 'quarterly', undefined, 300);
   assert.deepEqual(calls[0], { path: '/api/equity/state', method: 'GET', client: undefined, body: '' });
   assert.deepEqual(calls[1], { path: '/api/equity/refresh', method: 'POST', client: 'web', body: { kind: 'stocks', symbols: ['AAPL'] } });
   assert.equal(calls[2].path, '/api/equity/evidence/job%2Fa/query%3F%23?offset=20');
+  assert.equal(calls[3].method, 'GET');
+  assert.equal(calls[3].path, '/api/equity/comparison?symbol=ABC&frequency=quarterly&peer=BCD&peer=CDE&assumedCap=300');
   await assert.rejects(api.screen({ filters: [] }), /缺少可比较期间/);
 });
 

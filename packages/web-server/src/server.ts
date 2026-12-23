@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
 import { redact } from '@ledgerscout/chain-data';
 import { importMaterials, MaterialError } from './research-files.js';
+import { searchKey, searchSources, SearchError, type SearchOptions } from './research-search.js';
 import { WebStore } from './storage.js';
+import type { HistoryFilter, SessionAction } from './history-index.js';
 import { publicQuery, validId } from './views.js';
 import { initializeHistory, loadEvidence, recovery } from './history.js';
 import { createEquityService, EquityHttpError, type EquityServiceOptions } from './equity-service.js';
@@ -19,15 +21,25 @@ async function readBody(req: IncomingMessage,limit=16384) {
 }
 function send(res:ServerResponse,status:number,value:unknown) {res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(value));}
 
-export function createWebServer(options: {config?:()=>Config;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory">}={}) {
+export function createWebServer(options: {config?:()=>Config;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory"|"externalBusy">;search?:SearchOptions}={}) {
   const load=options.config??(()=>({...loadModelConfig(),get chain(){return loadRuntimeConfig().chain;}}));
   let store:WebStore|undefined,base='',initError='',initialized=false,allowWrites=true;
   let equity:ReturnType<typeof createEquityService>|undefined,equityError='';
   let importing:AbortController|undefined;
   let active:{id:string;controller:AbortController;task?:Promise<void>}|undefined;
+  const localBusy = () => Boolean(active || importing);
+  const isBusy = () => localBusy() || Boolean(equity?.busy);
   let resolveReady:(v:boolean)=>void=()=>{},resolveShutdown:()=>void=()=>{};
   const ready=new Promise<boolean>(resolve=>resolveReady=resolve),shutdown=new Promise<void>(resolve=>resolveShutdown=resolve);
-  const secrets=()=>{try{const c=load();let chain:string[]=[];try{chain=[c.chain.alchemyKey,c.chain.etherscanKey];}catch{}return[c.key,...chain].filter(Boolean);}catch{return[];}};
+  const secrets = () => {
+    const values = [(options.search?.key ?? searchKey)()];
+    try {
+      const c = load();
+      values.push(c.key);
+      values.push(c.chain.alchemyKey, c.chain.etherscanKey);
+    } catch { /* A missing chain configuration must not disable text research. */ }
+    return values.filter(Boolean);
+  };
   const clean=(v:unknown)=>redact(v,secrets());
   const configuration=()=>{
     try {
@@ -46,7 +58,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
   // The SQLite owner lease additionally guards another listener/port.
   server.once('listening',()=>{void(async()=>{
     try {base=load().outputDirectory;store=new WebStore(join(base,'web.sqlite'));await initializeHistory(base,store,secrets());
-      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
+      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
       initialized=true;resolveReady(true);}
     catch {initError='本地会话数据库无法打开或已被其他服务占用。请保留原数据，检查目录权限、数据库与重复服务后重启。';store?.close();store=undefined;resolveReady(false);}
   })();});
@@ -68,14 +80,64 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       if(!equity||equityError)throw new HttpError(503,equityError||'美股服务尚未就绪');
       const path=url.pathname.slice('/api/equity'.length);
       const body=req.method==='POST'?(await readBody(req,path.startsWith('/discovery/')?2*1024*1024:16384)).body:{};
-      if((active||importing)&&req.method==='POST'&&(['/research','/refresh','/resume'].includes(path)||path.startsWith('/discovery/')&&path!=='/discovery/cancel'))throw new HttpError(409,'已有链上研究正在执行，请等待或取消后重试');
       const result=await equity.route(req.method??'GET',path,body,url.searchParams);
       return send(res,result.status,result.value);
     }
+    if (req.method==='POST' && url.pathname==='/api/research/search') {
+      const {body} = await readBody(req,2048);
+      if (isBusy()) throw new HttpError(409,'请等待当前任务结束后再搜索');
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      importing = controller;
+      res.once('close',abort);
+      try {
+        const results = await searchSources(body,options.search ?? {},secrets(),controller.signal);
+        return send(res,200,results);
+      } catch (e) {
+        if (e instanceof SearchError) throw new HttpError(e.status,e.message);
+        throw e;
+      } finally {
+        res.off('close',abort);
+        importing = undefined;
+      }
+    }
+    const sessionPath = /^\/api\/sessions\/(s_[A-Za-z0-9_-]{1,78})$/.exec(url.pathname);
+    if (req.method === 'POST' && sessionPath) {
+      const id = sessionPath[1]!;
+      const { body } = await readBody(req, 2048);
+      if (!db.hasSession(id)) throw new HttpError(404, '未找到会话');
+      const action = body.action;
+      if (typeof action !== 'string' || !['rename','star','unstar','trash','restore'].includes(action)
+        || Object.keys(body).some(k => k !== 'action' && !(k === 'title' && action === 'rename')))
+        throw new HttpError(400, '不支持的会话操作');
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      if (action === 'rename' && (!title || title.length > 100 || /[\u0000-\u001f]/.test(title)))
+        throw new HttpError(400, '请填写 1–100 个字符的标题');
+      if (action === 'trash' && (importing || db.history.running()?.sessionId === id))
+        throw new HttpError(409, '请等待本轮研究结束后再移入回收站');
+      db.history.change(id, action as SessionAction, String(clean(title)));
+      return send(res, 200, { ok: true });
+    }
     if(req.method==='GET'&&url.pathname==='/api/state') {
+      const view = url.searchParams.get('view');
+      if (view === 'progress')
+        return send(res, 200, { busy: isBusy(), running: clean(db.history.running()) });
+      const rawOffset = url.searchParams.get('offset') ?? '0';
+      if (!/^(0|[1-9]\d{0,7})$/.test(rawOffset)) throw new HttpError(400, '无效分页');
+      const offset = Number(rawOffset);
+      if (view === 'summary') {
+        const q = (url.searchParams.get('q') ?? '').trim();
+        const filter = url.searchParams.get('filter') ?? 'all';
+        if (q.length > 100 || !['all','starred','trash'].includes(filter)) throw new HttpError(400, '无效筛选条件');
+        return send(res, 200, clean({ ...configuration(), busy: isBusy(), importWarnings: db.importWarnings(),
+          ...db.history.page(q, filter as HistoryFilter, offset) }));
+      }
+      const selected = url.searchParams.get('id');
+      if (view !== null && (view !== 'session' || !validId(selected, 's'))) throw new HttpError(400, '无效会话');
       // Keep the running flag consistent with the SQL snapshot while asynchronous
       // checkpoint reads run. A task may finish before this response is sent.
-      const snapshot=db.list(),busyAtSnapshot=Boolean(active||importing);
+      const snapshot = view === 'session' ? db.list(selected!, offset) : db.list();
+      const busyAtSnapshot = isBusy();
       const sessions=await Promise.all(snapshot.sessions.map(async s=>({...s,turns:await Promise.all(s.turns.map(async job=>{
         const candidate=job.status==='interrupted'||job.research?.resumable||job.run?.resumable||job.status==='failed'&&!job.run&&job.runId;
         const recover=candidate?await recovery(base,job):undefined;
@@ -95,6 +157,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       if(sessionId!==undefined&&!validId(sessionId,'s')||resumeRunId!==undefined&&!validId(resumeRunId,'r'))throw new HttpError(400,'无效的会话或运行 ID');
       if(resume?!sessionId||question!==undefined:typeof question!=='string'||!question.trim()||question.length>4000)throw new HttpError(400,'恢复不能附带新问题；研究问题需为 1–4000 字符');
       if(sessionId&&!db.hasSession(String(sessionId)))throw new HttpError(404,'未找到此 Web 会话');
+      if(sessionId && db.history.trashed(String(sessionId))) throw new HttpError(409,'请先从回收站恢复该会话');
       if((kind==='ethereum'||resume)&&(attachments||body.texts!==undefined))throw new HttpError(400,'此请求不能附带新材料');
       if(sessionId&&db.sessionKind(String(sessionId))!==kind)throw new HttpError(409,'会话研究类型不可更改，请新建会话');
       let directResume=false;
@@ -103,7 +166,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
         directResume=kind==='ethereum' && source.run?.counts.models===0 && isDirectBalanceQuestion(source.question);
         if(!await recovery(base,source))throw new HttpError(409,'源运行不可恢复、证据校验失败或已被恢复');
       }
-      if(active||importing||equity?.busy)throw new HttpError(409,'已有查询正在执行，请等待或取消后再试');
+      if(isBusy())throw new HttpError(409,'已有研究或更新正在执行，请等待或取消后再试');
       const capabilities=configuration();
       const direct=kind==='ethereum' && capabilities.configured.alchemy && (directResume||!resume&&isDirectBalanceQuestion(String(question)));
       if(!direct&&!capabilities.capabilities[kind].ready)throw new HttpError(503,kind==='research'?'请先在本地 .env 配置 DeepSeek 密钥':'链上研究需配置 DeepSeek 和至少一个链上数据源（Alchemy 或 Etherscan）');
@@ -113,7 +176,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
         if(sessionId){
           const previous=await new ResearchStore(base,String(sessionId)).loadLatest();
           if(previous?.sources.length)throw new HttpError(409,'请新建研究以更换已有材料。');
-          if(active||importing||equity?.busy)throw new HttpError(409,'已有查询正在执行');
+          if(isBusy())throw new HttpError(409,'已有研究或更新正在执行');
         }
         const reading=new AbortController();importing=reading;
         const abort=()=>reading.abort();
@@ -127,6 +190,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
           throw new HttpError(400,'请检查标题和内容。粘贴文本合计最多 16000 字节，每份 64 段。全部材料提取后最多 512 KiB、1200 个片段，请拆分后重试。');
         }finally{res.off('close',abort);importing=undefined;}
       }
+      if(sessionId && db.history.trashed(String(sessionId))) throw new HttpError(409,'请先从回收站恢复该会话');
       const safe=(text:string)=>String(redact(text,secretValues));
       const questionText=resume?'恢复上一次运行':safe(String(question).trim());
       const accepted=db.accept({kind,...(sessionId?{sessionId:String(sessionId)}:{}),title:questionText.slice(0,100),question:questionText,date:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),...(resume?{resumeOf:String(resumeRunId)}:{})});
@@ -162,7 +226,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
     const researchEvidence=/^\/api\/research-evidence\/(j_[a-zA-Z0-9_-]+)\/(e_[a-zA-Z0-9_-]+)$/.exec(url.pathname);
     if(req.method==='GET'&&researchEvidence){
       const job=db.get(researchEvidence[1]!);const ref=db.researchRefs(researchEvidence[1]!).find(e=>e.evidenceId===researchEvidence[2]);
-      if(!job||job.kind!=='research'||!job.runId||!ref)throw new HttpError(404,'该研究未引用此证据');
+      if(!job||job.kind!=='research'||!job.runId||!ref||!job.research?.citedEvidenceIds.includes(ref.evidenceId))throw new HttpError(404,'该研究未引用此证据');
       try{const result=await new ResearchStore(base,job.sessionId).loadSummary(job.runId),evidence=result.evidence.find(e=>e.id===ref.evidenceId);if(!evidence||createHash('sha256').update(JSON.stringify(evidence)).digest('hex')!==ref.hash)throw Error();const source=result.sources.find(s=>s.id===evidence.sourceId);return send(res,200,clean({source,evidence}));}
       catch{throw new HttpError(404,'证据缺失或校验失败，请检查本地原始记录');}
     }

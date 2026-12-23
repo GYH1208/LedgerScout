@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { runResearch } from '@ledgerscout/agent-runtime';
+import { ResearchStore, runResearch } from '@ledgerscout/agent-runtime';
 import { createWebServer } from '../src/server.js';
 import { cfg, post, state, done } from './support.js';
 import { textModel } from '../../agent-runtime/test/research-model.js';
@@ -72,6 +72,32 @@ test('research needs only model configuration and preserves real history and sco
     );
     const follow = await done(app.base);
     assert.equal(follow.sessions[0].turns[1].run.sources[0].id, turn.run.sources[0].id);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test('uncited fragments stay in the local snapshot but cannot be opened as citations', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'research-citations-'));
+  let app = await service(dir);
+  try {
+    const response = await post(app.base, '/api/runs', {
+      kind: 'research', question: '比较价格',
+      texts: [{ title: '报价', text: '甲方案10元。\n\n乙方案20元。\n\n附件条款。' }],
+    });
+    assert.equal(response.status, 202);
+    const {jobId,sessionId} = await response.json() as {jobId:string;sessionId:string};
+    const turn = (await done(app.base)).sessions[0].turns[0];
+    const snapshot = await new ResearchStore(dir,sessionId).loadSummary(turn.run.runId);
+    const omitted = snapshot.evidence.find(e => !turn.run.citedEvidenceIds.includes(e.id));
+    assert.ok(omitted);
+    const lookup = (id:string) => fetch(`${app.base}/api/research-evidence/${jobId}/${id}`);
+    assert.equal((await lookup(turn.run.citedEvidenceIds[0])).status,200);
+    assert.equal((await lookup(omitted.id)).status,404);
+    await app.close();
+    app = await service(dir);
+    assert.equal((await lookup(omitted.id)).status,404);
+    assert.equal((await lookup(turn.run.citedEvidenceIds[0])).status,200);
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

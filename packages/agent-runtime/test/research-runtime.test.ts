@@ -4,6 +4,44 @@ import {textModel} from './research-model.js';
 
 const texts=[{title:'甲',text:'甲方案10元。'},{title:'乙',text:'乙方案20元。'}];
 async function withDir(fn:(dir:string)=>Promise<void>){const dir=await mkdtemp(join(tmpdir(),'research-run-'));try{await fn(dir);}finally{await rm(dir,{recursive:true,force:true});}}
+for (const kind of ['paste', 'txt'] as const) {
+  test(`an unread price correction prevents completion for ${kind}, including after reopening`, () => withDir(async dir => {
+    const material = { title: '报价', text: '甲方案10元。\n\n乙方案20元。\n\n更正：甲方案30元。' };
+    const input = kind === 'paste' ? material : {
+      ...material, file: { kind, fileHash: 'a'.repeat(64), warnings: [] },
+    };
+    const result = await runResearch({
+      input: '比较更正后的价格', texts: [input], request: textModel, outputDirectory: dir,
+    });
+    assert.equal(result.task.status, 'partial');
+    assert.equal(result.resumable, false);
+    assert.equal(result.citedEvidenceIds.length, 2);
+    const stored = await new ResearchStore(dir, result.sessionId).loadLatest();
+    assert.equal(stored?.task.status, 'partial');
+    assert.match(stored!.warnings.join(''), /报价.*2\/3.*未读.*3/);
+  }));
+}
+
+test('reading every paragraph permits completion even when only the correction is cited', () => withDir(async dir => {
+  const result = await runResearch({
+    input: '核对价格', outputDirectory: dir,
+    texts: [{ title: '报价', text: '初报10元。\n\n周一生效。\n\n更正为30元。' }],
+    request: async req => {
+      const pages = req.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+      if (pages.length === 2) return { content: JSON.stringify({
+        answer: '更正为30元。', evidenceIds: [pages[1].records[0].id], gaps: [],
+      }) };
+      const sourceId = JSON.parse(req.messages.find(m => m.role === 'user')!.content).sources[0].id;
+      const cursor = pages.at(-1)?.nextCursor;
+      return { content: '', toolCalls: [{ id: 'read' + pages.length, name: 'research_read_evidence',
+        arguments: { sourceId, ...(cursor ? { cursor } : {}) } }] };
+    },
+  });
+  assert.equal(result.task.status, 'completed');
+  assert.equal(result.citedEvidenceIds.length, 1);
+  assert.deepEqual(result.warnings, []);
+}));
+
 test('research compares two directly supplied texts with valid citations and no chain HTTP',()=>withDir(async dir=>{
  const r=await runResearch({input:'比较甲乙价格',texts,request:textModel,outputDirectory:dir});assert.equal(r.task.status,'completed');assert.equal(r.sources.length,2);assert.equal(r.citedEvidenceIds.length,2);assert.equal(r.task.budget.http,0);assert.equal('queries' in r,false);
  const follow=await runResearch({sessionId:r.sessionId,input:'沿用材料再解释',request:textModel,outputDirectory:dir});assert.equal(follow.sources[0]!.id,r.sources[0]!.id);assert.equal(follow.task.status,'completed');

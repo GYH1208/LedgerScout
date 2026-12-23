@@ -1,0 +1,28 @@
+.research-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  font-size: 13px;
+}
+.research-export span {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  color: #545760;
+}
+.research-export button {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #cad8e8;
+  background: white;
+  color: #0065ca;
+  font: inherit;
+}
+.research-export button:hover { background: #eff6ff; }
+.research-export small { color: #ae2424; }
+@media (max-width: 600px) {
+  .research-export span { flex-basis: 100%; }
+  .research-export button { min-height: 42px; }
+}

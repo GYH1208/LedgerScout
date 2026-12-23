@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { measureContext } from '../src/context.js';
 
-async function worker() {
+async function worker(timeoutMs?: number) {
   const { createLocalTokenCounter } = await import('../src/tokenizer.js');
   const dir = await mkdtemp(join(tmpdir(), 'ledger-tokenizer-'));
   const path = join(dir, 'worker.mjs');
@@ -19,7 +19,7 @@ for await (const line of createInterface({input:process.stdin})) {
  if(process.env.DEEPSEEK_API_KEY || payload.headers || payload.key) process.exit(2);
  console.log(JSON.stringify({id,tokens:17,encoding:'v41',revision:'935817c66f5d6e64838f419692545f06787e485f'}));
 }`);
-  const counter = createLocalTokenCounter({ model: 'deepseek-flash', python: process.execPath, workerPath: path, assetsDirectory: dir, timeoutMs: 200 });
+  const counter = createLocalTokenCounter({ model: 'deepseek-flash', python: process.execPath, workerPath: path, assetsDirectory: dir, timeoutMs });
   return { counter, close: async () => { counter.close(); await rm(dir, { recursive: true, force: true }); } };
 }
 
@@ -42,7 +42,9 @@ test('local worker transports counts, reuses the process and excludes credential
 
 test('worker timeout, exit and malformed replies settle and fall back to estimates', async () => {
   for (const content of ['hang', 'exit', 'bad']) {
-    const h = await worker();
+    // Only the hang case needs a short deadline. Allow a cold Node process to
+    // start under CI load so the other cases actually exercise their replies.
+    const h = await worker(content === 'hang' ? 200 : undefined);
     try {
       const result = await measureContext([{ role: 'user', content }], [], h.counter.count);
       assert.equal(result.method, 'estimated'); assert.equal(result.fallback, 'TOKENIZER_UNAVAILABLE');

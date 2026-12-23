@@ -1,0 +1,41 @@
+name: LedgerScout checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22.19.0, 24.x]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/research-prototype/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix apps/research-prototype --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm --prefix apps/research-prototype test
+      - run: npm run ui:build
+      - name: Research, evidence and downloads with offline fixtures
+        if: matrix.node == '24.x'
+        run: npm --prefix apps/research-prototype run test:research-offline
+      - name: History management with a temporary SQLite database
+        if: matrix.node == '24.x'
+        run: npm --prefix apps/research-prototype run test:history-offline

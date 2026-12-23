@@ -223,6 +223,7 @@ function Composer({
   inputRef,
   live = false,
   blocked = false,
+  submitDisabled = false,
   research = false,
 }) {
   return (
@@ -230,7 +231,7 @@ function Composer({
       className={`composer ${home ? "home-composer" : ""}`}
       onSubmit={(e) => {
         e.preventDefault();
-        submit();
+        if (!submitDisabled) submit();
       }}
     >
       <label
@@ -257,7 +258,7 @@ function Composer({
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
-            if (!loading) submit();
+            if (!loading && !submitDisabled) submit();
           }
         }}
       />
@@ -275,7 +276,7 @@ function Composer({
           type="submit"
           className="primary submit-button"
           aria-label={home ? "开始研究" : "继续研究"}
-          disabled={!value.trim() || blocked}
+          disabled={!value.trim() || blocked || submitDisabled}
         >
           <span>{home ? "开始研究" : "继续研究"}</span>
           <ArrowUp className="submit-arrow" size={19} />

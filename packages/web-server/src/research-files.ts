@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import type { TextInput } from '@ledgerscout/agent-runtime';
 import { extractOfficialPdfText } from '../../equity-data/src/pdf-text.js';
+import { summarizeTables, type ParsedUpload } from './research-table.js';
 
 const maxFile = 2 * 1024 * 1024;
 export class MaterialError extends Error {
@@ -9,6 +11,39 @@ export class MaterialError extends Error {
     readonly status = 400,
   ) {
     super(message);
+  }
+}
+
+async function parseOffice(kind: string, bytes: Buffer, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const worker = new Worker(new URL('./research-office-worker.ts', import.meta.url), {
+    workerData: { kind, bytes }, execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16 },
+  });
+  const stop = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+  let onAbort = () => {};
+  try {
+    const parsed = await new Promise<ParsedUpload>((resolve, reject) => {
+      onAbort = () => reject(Error('timeout'));
+      stop.addEventListener('abort', onAbort, { once: true });
+      worker.once('message', ({ result, error }) => result ? resolve(result) : reject(Error(error)));
+      worker.once('error', reject);
+      worker.once('exit', () => reject(Error('invalid')));
+      if (stop.aborted) onAbort();
+    });
+    return { text: parsed.text ?? summarizeTables(parsed.sheets!), warnings: parsed.warnings };
+  } catch (error) {
+    signal.throwIfAborted();
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'timeout') throw new MaterialError('文件解析超时，请拆分文件。', 422);
+    if (code === 'limit') throw new MaterialError(
+      '文件展开最多 8 MiB、256 个条目。表格限 8 张可见表、5000 行、64 列、4 万个单元格，每格最多约 1 KiB。提取内容最多 512 KiB，请拆分文件。', 413);
+    throw new MaterialError(code === 'empty' ? '没有可读取的正文或表格内容。' :
+      kind === 'csv' ? 'CSV 无法读取，请检查 UTF-8 编码、逗号分隔和引号。' :
+        kind.toUpperCase() + ' 无法读取，请检查文件是否损坏、加密或格式不符。', 422);
+  } finally {
+    stop.removeEventListener('abort', onAbort);
+    await worker.terminate();
   }
 }
 
@@ -40,9 +75,9 @@ export async function importMaterials(
       Object.keys(item).some((k) => k !== 'name' && k !== 'data') ||
       item.name.length > 100 ||
       /[\\/\x00-\x1f\x7f]/.test(item.name) ||
-      !/^.+\.(?:md|markdown|txt|pdf)$/i.test(item.name)
+      !/^.+\.(?:md|markdown|txt|pdf|docx|csv|xlsx)$/i.test(item.name)
     )
-      throw new MaterialError('请选择 PDF、TXT 或 Markdown 文件，文件名最多 100 个字符。');
+      throw new MaterialError('请选择 PDF、TXT、Markdown、DOCX、CSV 或 XLSX 文件，文件名最多 100 个字符。');
     const bytes = Buffer.from(item.data, 'base64');
     if (!bytes.length || bytes.toString('base64') !== item.data)
       throw new MaterialError('文件为空或传输不完整。');
@@ -51,7 +86,11 @@ export async function importMaterials(
       throw new MaterialError('单个文件最多 2 MiB，合计最多 4 MiB。', 413);
     const title = item.name,
       fileHash = createHash('sha256').update(bytes).digest('hex');
-    if (/\.pdf$/i.test(title)) {
+    const kind = title.split('.').at(-1).toLowerCase();
+    if (kind === 'docx' || kind === 'csv' || kind === 'xlsx') {
+      const { text, warnings } = await parseOffice(kind, bytes, signal);
+      result.push({ title, text, file: { kind, fileHash, warnings } });
+    } else if (/\.pdf$/i.test(title)) {
       if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new MaterialError('文件缺少 PDF 标识。');
       try {
         const { pages, warnings } = await extractOfficialPdfText(bytes, signal);

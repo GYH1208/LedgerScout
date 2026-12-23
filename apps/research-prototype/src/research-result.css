@@ -1,0 +1,14 @@
+.research-result .live-answer-text p + p {
+  margin-top: 10px;
+}
+
+.research-result .citation {
+  min-width: 28px;
+  min-height: 28px;
+  font-size: 0.9em;
+  white-space: nowrap;
+}
+
+.research-result .missing-citation {
+  color: #91421e;
+}

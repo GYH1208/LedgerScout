@@ -5,6 +5,7 @@ export * from './quota.js';
 export * from './provider.js';
 export * from './financials.js';
 export * from './metrics.js';
+export * from './comparison.js';
 export * from './screening.js';
 export * from './capabilities.js';
 export * from './twelve-data.js';
