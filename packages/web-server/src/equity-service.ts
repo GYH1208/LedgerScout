@@ -15,6 +15,7 @@ import { MARKET_SYMBOLS,type CompanySnapshot,type PriceSeries,type SourceRef,typ
 import { EquityStore,validSymbol,type EquityJob,type EquityCheckpoint } from './equity-store.js';
 import { runEquityResearch } from './equity-runtime.js';
 import { readEquityComparison } from './equity-comparison.js';
+import { canReuseCompany, profileCache } from './equity-profile.js';
 import { createDiscoveryService,DiscoveryHttpError } from './discovery-service.js';
 import { retrieveChunks } from '../../equity-data/src/documents.js';
 
@@ -75,7 +76,7 @@ export function createEquityService(options:EquityServiceOptions){
     });
   }
   function provider(signal:AbortSignal,job:EquityJob|Record<string,unknown>,refs:SourceRef[],symbol:string){
-    return new EquityProvider(transport(signal,job,refs,symbol),{profileCache:{get:async ticker=>{const ref=store.profileRef(ticker);if(!ref||!fresh(ref.fetchedAt,7*86_400_000))return;const proof=await store.readEvidence(ref.id);refs.push(ref);return proof.data.body;}}});
+    return new EquityProvider(transport(signal,job,refs,symbol), { profileCache: profileCache(store, refs) });
   }
   async function obtainCompany(symbol:string,source:EquityProvider,refs:SourceRef[]):Promise<{snapshot:CompanySnapshot;id:string}>{
     const raw=await source.getCompany(symbol);
@@ -259,7 +260,9 @@ export function createEquityService(options:EquityServiceOptions){
       if(body.kind==='stocks'&&(!c.sec||symbols.length>5||symbols.some(s=>!store.pool().symbols.includes(String(s)))))fail(400,'股票更新需 SEC_USER_AGENT，且每批最多5只池内股票');
       const job:Record<string,unknown>={id:`j_${randomUUID()}`,status:'loading',kind:body.kind,symbols,completed:[],remaining:symbols,errors:[],httpAttempts:0,createdAt:new Date().toISOString()};store.setRefreshJob(job);
       start(String(job.id),job,async signal=>{
-        const refs:SourceRef[]=[],wire=transport(signal,job,refs,String(body.kind)),marketApi=new TwelveDataProvider(wire),api=new EquityProvider(wire,{profileCache:{get:async ticker=>{const ref=store.profileRef(ticker);if(!ref||!fresh(ref.fetchedAt,7*86_400_000))return;refs.push(ref);return (await store.readEvidence(ref.id)).data.body;}}}),completed:string[]=[],errors:{symbol:string;code:string}[]=[],series=new Map(store.marketSeries().filter(s=>s.source===TWELVE_PRICE_SOURCE).map(s=>[s.symbol,s]));
+        const refs:SourceRef[]=[],wire=transport(signal,job,refs,String(body.kind)),marketApi=new TwelveDataProvider(wire);
+        const api = new EquityProvider(wire, { profileCache: profileCache(store, refs) });
+        const completed:string[]=[],errors:{symbol:string;code:string}[]=[],series=new Map(store.marketSeries().filter(s=>s.source===TWELVE_PRICE_SOURCE).map(s=>[s.symbol,s]));
         for(const symbol of symbols as string[]){
           if(signal.aborted)break;
           try{
@@ -267,7 +270,7 @@ export function createEquityService(options:EquityServiceOptions){
             else{
               const existing=await store.company(symbol);
               refs.length=0;
-              if(!existing||!fresh(existing.fetchedAt,86_400_000)){
+              if(!existing || !await canReuseCompany(store, existing)){
                 const {snapshot}=await obtainCompany(symbol,api,refs);
                 const priceFailure=snapshot.warnings.find(w=>w.startsWith(stockPriceWarning));
                 if(priceFailure)throw new EquityDataError(priceFailure.slice(stockPriceWarning.length));

@@ -27,6 +27,26 @@ test('CSV quoted fields, multiline records, blanks, zeroes and decimal arithmeti
   assert.match(precise!.text, /合计 -5，平均值 -2.5/);
 });
 
+test('XLSX colors and currencies keep amounts numeric while dates, durations and percentages stay excluded', async () => {
+  const formats = ['#,##0.00;[Red](#,##0.00)', '[$USD-409]#,##0', '[h]', '[Red]0%', '[$-409]mmm d', '0" days"'];
+  const values = [100, -30, 5, 2, 0.2, 45555, 1];
+  const book = archive({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="账单" r:id="r1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/styles.xml': '<styleSheet><numFmts>' +
+      formats.map((code, i) => `<numFmt numFmtId="${164 + i}" formatCode="${code.replaceAll('"', '&quot;')}"/>`).join('') +
+      '</numFmts><cellXfs><xf numFmtId="0"/>' +
+      formats.map((_, i) => `<xf numFmtId="${164 + i}"/>`).join('') + '</cellXfs></styleSheet>',
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row><c t="inlineStr"><is><t>金额</t></is></c></row>' +
+      values.map((value, i) => `<row><c s="${i}"><v>${value}</v></c></row>`).join('') + '</sheetData></worksheet>',
+  });
+  const [sheet] = await read(upload('账单.xlsx', book));
+  assert.match(sheet!.text, /数值 4，缺失 0，其他 3，合计 76，平均值 19，最小值 -30，最大值 100/);
+  assert.match(sheet!.text, /日期时间序号 2"/);
+  assert.match(sheet!.text, /百分比原值 0\.2"/);
+  assert.match(sheet!.text, /日期时间序号 45555"/);
+});
+
 test('DOCX and XLSX round-trip through the same material hashes as historical snapshots', async () => {
   const doc = archive({
     'word/document.xml': '<w:document xmlns:w="word"><w:body><w:p><w:r><w:t>摘要 &amp; </w:t></w:r>' +

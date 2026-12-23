@@ -108,6 +108,29 @@ test('exact registered issuer PDF becomes citable text with the original bytes r
  assert.equal(job.counts.dataHttpRequests,3);
 },[{...official(),id:'transcript',kind:'pdf',url:'https://investor.issuer.example.com/products/call.pdf'}]));
 
+test('discovery refresh replaces a stale FMP response even when the snapshot and evidence file are recent',()=>fixture(async({store,equity,config,members})=>{
+ const old=await equity.evidence('AAA','fmp:profile',{
+  symbol:'AAA',provider:'fmp',endpoint:'profile',status:200,body:profile('AAA'),
+  fetchedAt:new Date(Date.now()-86_400_000).toISOString(),
+ });
+ equity.setProfileRef('AAA',old);
+ await equity.saveCompany({...snapshot('AAA'),sourceRefs:[old]});
+ const job=newDiscoveryJob('refresh',{universeVersion:1,members,companies:[],question:''});
+ await refreshDiscoverySources({job,store,equity,config,save:()=>store.saveJob(job),fetch:async input=>{
+  const url=new URL(String(input));
+  if(url.pathname.endsWith('/profile'))return Response.json([{...profile('AAA')[0],marketCap:2500}]);
+  if(url.pathname.endsWith('company_tickers_exchange.json'))return Response.json({fields:['cik','name','ticker','exchange'],data:[[1,'AAA','AAA','NASDAQ']]});
+  if(url.pathname.startsWith('/submissions/'))return Response.json(submission('AAA'));
+  if(url.pathname.includes('companyfacts'))return Response.json({cik:1,facts:{'us-gaap':{}}});
+  if(url.pathname.endsWith('/light'))return Response.json([{symbol:'AAA',date:'2025-01-02',price:5}]);
+  if(url.href===secUrl)return new Response(body);
+  throw Error('Unexpected endpoint');
+ }});
+ const ref=(await equity.company('AAA'))!.sourceRefs.find(r=>r.source==='fmp:profile')!;
+ assert.notEqual(ref.id,old.id);
+ assert.equal((await equity.readEvidence(ref.id)).data.body[0].marketCap,2500);
+}));
+
 test('fresh company/profile caches still check current submissions and retain SEC body beyond TOC and 30k',()=>fixture(async({store,equity,config,members})=>{
  const seen:string[]=[];const job=newDiscoveryJob('refresh',{universeVersion:1,members,companies:[],question:''});store.saveJob(job);
  await refreshDiscoverySources({job,store,equity,config,save:()=>store.saveJob(job),fetch:async url=>{seen.push(String(url));if(String(url).includes('submissions'))return Response.json(submission('AAA'));if(String(url)===secUrl)return new Response(body);throw Error('Unexpected network endpoint');}});

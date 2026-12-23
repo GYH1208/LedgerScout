@@ -174,7 +174,10 @@ function readFormats(xml?: string) {
       if (tag === 'numFmt' && a.numFmtId) custom.set(a.numFmtId, a.formatCode ?? '');
       if (tag !== 'xf' || parent !== 'cellXfs') return;
       const id = a.numFmtId ?? '0';
-      const code = custom.get(id)?.replace(/"[^"]*"|\\./g, '') ?? '';
+      // Skip literals, spacing/fill characters and directives like [Red] or
+      // [$USD-409]. Elapsed-time tokens such as [h] are significant.
+      const code = custom.get(id)?.replace(/"[^"]*"|[\\_*].|\[[^\]]*\]/g,
+        token => /^\[(?:h{1,2}|m{1,2}|s{1,2})\]$/i.test(token) ? token : '') ?? '';
       if (/^(1[4-9]|2[0-2]|2[7-9]|3[0-6]|4[5-7]|5[0-8])$/.test(id) || /[ymdhs]/i.test(code))
         formats.push('日期时间序号');
       else if (id === '9' || id === '10' || code.includes('%')) formats.push('百分比原值');

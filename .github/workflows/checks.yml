@@ -31,8 +31,8 @@ jobs:
       - run: npm ci --prefix apps/research-prototype --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - run: npm --prefix apps/research-prototype test
       - run: npm run ui:build
+      - run: npm --prefix apps/research-prototype test
       - name: Research, evidence and downloads with offline fixtures
         if: matrix.node == '24.x'
         run: npm --prefix apps/research-prototype run test:research-offline

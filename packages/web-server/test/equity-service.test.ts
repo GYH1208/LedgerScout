@@ -125,7 +125,7 @@ test('explicit stock refresh saves source-backed snapshots and history follow-up
     const {EquityStore}=await import('../src/equity-store.js');const aging=new EquityStore(dir);
     const old=(await aging.company('AAPL'))!;old.fetchedAt=new Date(Date.now()-2*86_400_000).toISOString();await aging.saveCompany(old);aging.close();
     await service.route('POST','/refresh',{kind:'stocks',symbols:['AAPL']},new URLSearchParams());await service.wait();
-    assert.equal(calls,9); // 3 SEC calls + price; seven-day profile cache avoids another FMP attempt.
+    assert.equal(calls,9); // 3 SEC calls + price; the profile itself is still under 24 hours old.
     const renewed=(await service.route('GET','/state',{},new URLSearchParams())).value as any;assert.equal(renewed.quota.used,3);
   } finally{await service.close();await rm(dir,{recursive:true,force:true});}
 });

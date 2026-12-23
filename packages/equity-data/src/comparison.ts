@@ -5,7 +5,10 @@ import type { CompanySnapshot, FinancialPoint } from './types.js';
 
 const DAY = 86_400_000;
 const days = (a: string, b: string) => (Date.parse(a) - Date.parse(b)) / DAY;
-const fresh = (date: string, now: string) => days(now, date) >= 0 && days(now, date) < 1;
+export function isFreshEquityData(date: string, now = new Date().toISOString()) {
+  const age = days(now, date);
+  return age >= 0 && age < 1;
+}
 const numeric = (value: number) => Number.isFinite(value) ? value : null;
 const fields = ['revenue', 'netIncome', 'netMargin', 'operatingCashFlow', 'capex', 'freeCashFlow'] as const;
 type Field = typeof fields[number];
@@ -97,7 +100,7 @@ function history(company: CompanySnapshot, frequency: Frequency): Period[] {
 }
 
 function periodGap(company: CompanySnapshot, row: Period | undefined, frequency: Frequency, now: string) {
-  if (!fresh(company.fetchedAt, now)) return '公司快照已超过 24 小时或获取时间无效';
+  if (!isFreshEquityData(company.fetchedAt, now)) return '公司快照已超过 24 小时或获取时间无效';
   if (!row) return '缺少可用报告期';
   const today = currentNewYorkDate(now);
   if (days(today, row.end) > (frequency === 'quarterly' ? 155 : 465)) return '最近报告期过早';
@@ -114,7 +117,7 @@ function valuation(company: CompanySnapshot, quarters: Period[], now: string, ca
   const latest = quarters[0];
   const gap = periodGap(company, latest, 'quarterly', assumption == null ? now : company.fetchedAt);
   const capGap = !cap || !Number.isFinite(cap.value) || cap.value <= 0 ? '未取得可核验的 FMP 美元总市值'
-    : !fresh(cap.fetchedAt, now) ? 'FMP 市值资料超过 24 小时或时间无效'
+    : !isFreshEquityData(cap.fetchedAt, now) ? 'FMP 市值资料超过 24 小时或时间无效'
     : quarters.slice(0, 4).some(row => row.filed > currentNewYorkDate(cap.fetchedAt)) ? '市值资料早于财务披露' : undefined;
   const asOf = currentNewYorkDate(company.fetchedAt);
   const metrics = deriveMetrics(company.security, {
@@ -146,7 +149,7 @@ function valuation(company: CompanySnapshot, quarters: Period[], now: string, ca
   return {
     cap, capGap, assumption, gap, revenue, fcf, ps: ratio(revenue), pFcf: ratio(fcf), fcfYield: ratio(fcf, true),
     priceDate, priceFetchedAt: prices?.fetchedAt,
-    priceStale: !prices || !priceDate || !fresh(prices.fetchedAt, now)
+    priceStale: !prices || !priceDate || !isFreshEquityData(prices.fetchedAt, now)
       || days(currentNewYorkDate(now), priceDate) > 4 || priceDate >= currentNewYorkDate(now),
     pe: { value: null, reason: '稀释 EPS 与价格的拆股和股本口径未核验' },
   };
@@ -164,7 +167,7 @@ export function compareEquity(target: Input, peers: Input[], frequency: Frequenc
     const blocked = unsupported(company);
     const rows = blocked ? [] : history(company, frequency);
     // Old SEC statements may be compared as history only, within a single acquisition date.
-    const mismatch = historical && (fresh(company.fetchedAt, now) || currentNewYorkDate(company.fetchedAt) !== historical);
+    const mismatch = historical && (isFreshEquityData(company.fetchedAt, now) || currentNewYorkDate(company.fetchedAt) !== historical);
     return { ...info, rows, reason: blocked ?? (mismatch ? '与基准历史快照不同日或新旧不一致'
       : periodGap(company, rows[0], frequency, historical ? company.fetchedAt : now)) };
   }

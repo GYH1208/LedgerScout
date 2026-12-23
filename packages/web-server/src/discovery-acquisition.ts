@@ -17,6 +17,8 @@ import type {CompanySnapshot,SourceRef,Filing} from '../../equity-data/src/types
 import type {EquityConfig} from '../../equity-data/src/config.js';
 import type {DiscoveryStore} from './discovery-store.js';
 import type {EquityStore} from './equity-store.js';
+import {canReuseCompany,profileCache} from './equity-profile.js';
+import {isFreshEquityData} from '../../equity-data/src/comparison.js';
 import {DiscoveryBudget,discoveryCode} from './discovery-runtime.js';
 
 export type DiscoveryAcquisitionOptions={job:DiscoveryJob;store:DiscoveryStore;equity:EquityStore;config:EquityConfig;fetch?:typeof fetch;signal?:AbortSignal;secrets?:string[];save:()=>void|Promise<void>};
@@ -88,14 +90,14 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
    if(r.provider==='alpha-vantage'&&r.parameters?.quarter&&r.body)rawTranscripts.set(`${symbol}|${r.parameters.quarter}`,ref);
    if(!budget.signal.aborted)await budget.settleHttp();
   }});
-  const provider=new EquityProvider(transport,{profileCache:{get:async symbol=>{const ref=equity.profileRef(symbol);if(!ref||!fresh(ref.fetchedAt,7*86400000))return;const proof=await equity.readEvidence(ref.id);if(proof.symbol!==symbol)return;refs.push(ref);return proof.data.body;}}});
+  const provider=new EquityProvider(transport,{profileCache:profileCache(equity,refs)});
   for(const frozen of job.input.members){
    if(job.completed.includes(frozen.symbol))continue;
-   assertActive();activeSymbol=frozen.symbol;refs=[];
+   assertActive();activeSymbol=frozen.symbol;refs.length=0;
    try{
     let snapshot=await equity.company(frozen.symbol),filings:Filing[];
     const profileRef=equity.profileRef(frozen.symbol);
-    if(snapshot&&fresh(snapshot.fetchedAt,86400000)&&profileRef&&fresh(profileRef.fetchedAt,7*86400000)){
+    if(snapshot && profileRef && isFreshEquityData(profileRef.fetchedAt) && await canReuseCompany(equity,snapshot)){
      if(snapshot.security.kind!=='common-stock'||snapshot.security.country!=='US'||snapshot.security.currency!=='USD')throw Error('INVALID_SECURITY_IDENTITY');
      const current=await transport.request('sec',`submissions/CIK${snapshot.security.cik}.json`,frozen.symbol);assertActive();filings=normalizeFilings(current,snapshot.security);
     }else{

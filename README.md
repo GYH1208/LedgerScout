@@ -28,7 +28,7 @@ npm run equity:verify -- --stage stocks --symbols AAPL,MSFT,GOOGL,AMZN,META
 
 美股会话/池/缓存索引/检查点存入 `runtime-results/equity.sqlite`，原始响应与不可变证据存入 `runtime-results/equity/evidence/`；FMP配额存入 `runtime-results/equity-quota.sqlite`。设置 `EQUITY_OUTPUT_DIRECTORY` 时，两家供应商的CLI/UI额度账本统一移至该目录。每次FMP尝试在请求前事务预留，失败/重试也计数，默认最多200次/UTC日；Twelve Data 使用独立 `runtime-results/twelve-data-quota.sqlite`，默认本应用600次/UTC日（可配置1–800），每次尝试至少间隔8秒，失败/重试计数，跨CLI/UI共享配置目录的账本。免费Basic官方额度为8次/分钟、800次/UTC日；其他客户端消耗仍以供应商为准。SEC在本进程共享每秒最多2次的调度。每次显式操作至多32个数据HTTP尝试、300秒；研究至多15次模型请求、12次工具调用，每次模型请求35秒。
 
-公司资料按需保留7天，已获取财务快照按需24小时校验；浏览与重启不自动刷新。失败保留旧快照并显示缺口，剩余股票需再次明确选择更新。旧 Web 数据库升级前生成一致备份，保留原有会话类型、链上证据和恢复预算。备份仍须整体保留 `runtime-results/`。
+显式更新股票时，公司快照与所引用的 FMP 公司资料均按 24 小时校验。即使快照较新，已过期的市值资料也会触发重新获取，可能消耗 FMP 额度。浏览、追问与重启不自动刷新。失败保留旧快照并显示缺口，剩余股票需再次明确选择更新。旧 Web 数据库升级前生成一致备份，保留原有会话类型、链上证据和恢复预算。备份仍须整体保留 `runtime-results/`。
 
 ## AI 应用长期研究
 
@@ -108,8 +108,8 @@ npm run ui:dev -- --host 127.0.0.1 --port 4173 --strictPort
 ```sh
 npm run typecheck
 npm test
-npm --prefix apps/research-prototype test
 npm run ui:build
+npm --prefix apps/research-prototype test
 npm --prefix apps/research-prototype run test:research-offline
 npm --prefix apps/research-prototype run test:history-offline
 ```
