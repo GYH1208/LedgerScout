@@ -1,16 +1,11 @@
-import { appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { atomicText } from './atomic-file.js';
 import { redact, normalizeEnsName, type QueryResult } from '@ledgerscout/chain-data';
 import { validTokenContracts } from './token-targets.js';
 export const validId = (id: string) => /^[A-Za-z0-9_-]{1,80}$/.test(id);
 export type SessionData = { version: 1; researchDomain?: 'ethereum'; sessionId: string; addresses: string[]; summary?: string; ensNames?: string[]; literalAddresses?: string[]; tokenContracts?: string[];
   turns: { user: string; assistant: string }[]; queries: QueryResult[] };
-async function atomicText(path: string, text: string) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temporary, text, { flag: 'wx' });
-  await rename(temporary, path);
-}
 export async function atomicJson(path: string, value: unknown) {
   await atomicText(path, JSON.stringify(value, null, 2) + '\n');
 }

@@ -1,7 +1,7 @@
-import { mkdir, lstat, open, rename, unlink } from 'node:fs/promises';
+import { mkdir, lstat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { atomicText } from '../atomic-file.js';
 import { defaultLimits } from '../limits.js';
 import {
   object,
@@ -185,9 +185,14 @@ export async function readResearchJson(base: string, parts: string[], max = 4_00
   const filename = parts.at(-1)!;
   if (!/^[a-zA-Z0-9_-]+\.json$/.test(filename)) throw unavailable();
   const dir = await directory(base, parts.slice(0, -1), false);
-  const file = await open(join(dir, filename), constants.O_RDONLY | constants.O_NOFOLLOW);
+  const path = join(dir, filename);
+  // Windows lacks O_NOFOLLOW. Check the leaf and verify the opened file still matches.
+  const entry = constants.O_NOFOLLOW ? undefined : await lstat(path);
+  if (entry && !entry.isFile()) throw unavailable();
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const stat = await file.stat();
+    if (entry && (entry.dev !== stat.dev || entry.ino !== stat.ino)) throw unavailable();
     if (!stat.isFile() || stat.size > max) throw unavailable();
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
@@ -211,27 +216,7 @@ export class ResearchStore {
       ['research', this.sessionId, ...(runId === 'r_session_index' ? [] : [runId])],
       true,
     );
-    const path = join(dir, `${name}.json`),
-      temporary = join(dir, `${name}_${randomUUID()}.tmp`);
-    const file = await open(temporary, 'wx', 0o600);
-    try {
-      await file.writeFile(JSON.stringify(value));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    try {
-      await rename(temporary, path);
-      const handle = await open(dir, 'r');
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-    } catch (e) {
-      await unlink(temporary).catch(() => {});
-      throw e;
-    }
+    await atomicText(join(dir, `${name}.json`), JSON.stringify(value), { sync: true, mode: 0o600 });
   }
   async saveCheckpoint(state: ResearchCheckpoint): Promise<void> {
     if (state.task.sessionId !== this.sessionId) throw unavailable();

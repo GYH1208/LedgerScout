@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm, rename, symlink, unlink } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, unlink } from 'node:fs/promises';
+import { redirectThroughLink } from '../../agent-runtime/test/linked-file.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -74,7 +75,8 @@ test('failed durable acceptance rolls back before invoking Runtime',async()=>{
 test('missing or symlinked evidence is unavailable instead of reading unregistered files',async()=>{
  const dir=await temp(),h=await start(dir);
  try{const accepted=await(await post(h.base,'/api/runs',{question})).json() as any;const r=(await done(h.base)).sessions[0].turns[0].run;const q=r.queries[0].queryId;
-  const file=join(dir,r.sessionId,r.runId,'queries',q,'query.json'),outside=join(dir,'unregistered.json');await rename(file,outside);await symlink(outside,file);
+  const file=join(dir,r.sessionId,r.runId,'queries',q,'query.json');
+  await redirectThroughLink(file, join(dir,'unregistered'));
   const response=await fetch(h.base+`/api/evidence/${accepted.jobId}/${q}`);assert.equal(response.status,404);assert.equal((await response.text()).includes(dir),false);
  }finally{await h.close();await rm(dir,{recursive:true,force:true});}
 });
@@ -153,6 +155,7 @@ for(const dependency of ['ENS proof','terminal summary','parent checkpoint'])tes
    }
   }
   assert.equal(r.status,'cancelled');const job={id:'j_guard',sessionId:r.sessionId,runId:r.runId,question,status:'cancelled',progress:[]};assert(await recovery(dir,job));
-  const outside=join(external,'proof.json');await rename(path,outside);await symlink(outside,path);assert.equal(await recovery(dir,job),undefined);
+  await redirectThroughLink(path, join(external,'proof'));
+  assert.equal(await recovery(dir,job),undefined);
  }finally{await rm(dir,{recursive:true,force:true});await rm(external,{recursive:true,force:true});}
 });

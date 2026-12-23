@@ -1,6 +1,36 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import { mkdtemp,rm,readFile,writeFile,symlink } from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { redirectThroughLink } from './linked-file.js';
 import { ResearchStore } from '../src/research/store.js';import {checkpoint,researchResult} from './research-support.js';
+test('reopening a research session reads the latest replacement checkpoint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'research-replace-'));
+  try {
+    const store = new ResearchStore(dir, 's_fixture');
+    const cp = checkpoint();
+    await store.saveCheckpoint(cp);
+    cp.task.budget.elapsedMs = 250;
+    await store.saveCheckpoint(cp);
+
+    const reopened = new ResearchStore(dir, 's_fixture');
+    assert.equal((await reopened.loadCheckpoint('r_fixture')).task.budget.elapsedMs, 250);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a dangling session index link is rejected instead of starting an empty session', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'research-index-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ResearchStore(dir, 's_fixture');
+  const session = join(dir, 'research', 's_fixture');
+  await mkdir(session, { recursive: true });
+  assert.equal(await store.loadLatest(), undefined);
+  await symlink(join(dir, 'missing'), join(session, 'session.json'), 'junction');
+  await assert.rejects(store.loadLatest());
+});
+
 test('research checkpoint preserves spent counts and rejects altered evidence and unknown capabilities',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'research-cp-'));try{const store=new ResearchStore(dir,'s_fixture');const cp=checkpoint();await store.saveCheckpoint(cp);
  const saved=await store.loadCheckpoint('r_fixture');assert.equal(saved.task.budget.models,2);assert.equal(saved.task.budget.reservedMs,35000);
@@ -13,7 +43,9 @@ test('research checkpoint preserves spent counts and rejects altered evidence an
 test('research store rejects symlink paths and future checkpoint versions',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'research-safe-'));try{const store=new ResearchStore(dir,'s_fixture');await store.saveCheckpoint(checkpoint());
  const path=join(dir,'research','s_fixture','r_fixture','checkpoint.json');const raw=JSON.parse(await readFile(path,'utf8'));raw.version=2;await writeFile(path,JSON.stringify(raw));await assert.rejects(store.loadCheckpoint('r_fixture'));
- await rm(path);await symlink(join(dir,'outside.json'),path);await writeFile(join(dir,'outside.json'),JSON.stringify(checkpoint()));await assert.rejects(store.loadCheckpoint('r_fixture'));
+ await store.saveCheckpoint(checkpoint());
+ await redirectThroughLink(path, join(dir, 'outside'));
+ await assert.rejects(store.loadCheckpoint('r_fixture'));
  await assert.rejects(store.loadCheckpoint('../outside'));
  }finally{await rm(dir,{recursive:true,force:true});}
 });
