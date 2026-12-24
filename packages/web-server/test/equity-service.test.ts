@@ -4,6 +4,9 @@ import { mkdtemp,rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createEquityService } from '../src/equity-service.js';
+import { EquityStore } from '../src/equity-store.js';
+import { MARKET_SYMBOLS } from '../../equity-data/src/types.js';
+import { TWELVE_PRICE_SOURCE } from '../../equity-data/src/twelve-data.js';
 import type { EquityConfig } from '../../equity-data/src/config.js';
 
 const config=(dir:string):EquityConfig=>({fmpKey:'',secUserAgent:'',timeoutMs:1000,maxRetries:0,dailyLimit:200,outputDirectory:dir});
@@ -38,6 +41,43 @@ test('market refresh uses Twelve Data without FMP or SEC, replaces old-provider 
     await service.route('POST','/refresh',{kind:'market'},new URLSearchParams());await service.wait();
     state=(await service.route('GET','/state',{},new URLSearchParams())).value as any;assert.equal(calls,1);assert.equal(state.activeJob.httpAttempts,0);
   }finally{await service.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('an explicit ETF refresh replaces only the prior New York day even within 24 hours', async t => {
+  // 00:01 ET. SPY is only two minutes old, but was requested with an earlier end_date.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-07-15T04:01:00Z') });
+  const dir = await mkdtemp(join(tmpdir(), 'equity-ny-rollover-'));
+  const seed = new EquityStore(dir);
+  seed.setMarketSeries(MARKET_SYMBOLS.map(symbol => ({
+    symbol, source: TWELVE_PRICE_SOURCE, adjustment: 'split-adjusted',
+    fetchedAt: symbol === 'SPY' ? '2026-07-15T03:59:00Z' : '2026-07-15T04:00:00Z',
+    bars: symbol === 'SPY' ? [{date:'2026-07-13',close:80}] : [{date:'2026-07-14',close:90}],
+  })));
+  seed.close();
+  const calls: string[] = [];
+  const service = createEquityService({
+    directory: dir, config: () => ({...config(dir), twelveDataKey:'offline-td', twelveDataDailyLimit:1}),
+    fetch: async input => {
+      const params = new URL(String(input)).searchParams;
+      calls.push(params.get('symbol') + '/' + params.get('end_date'));
+      return Response.json({meta:{symbol:'SPY', interval:'1day', currency:'USD', exchange_timezone:'America/New_York',
+        mic_code:'ARCX',type:'ETF'},status:'ok',values:[{datetime:'2026-07-14',close:'110'}]});
+    },
+  });
+  try {
+    await service.route('GET','/state',{},new URLSearchParams());
+    assert.deepEqual(calls, []);
+    for (let i = 0; i < 2; i++) {
+      await service.route('POST','/refresh',{kind:'market'},new URLSearchParams());
+      await service.wait();
+      const {market,activeJob} = (await service.route('GET','/state',{},new URLSearchParams())).value as any;
+      assert.deepEqual(calls,['SPY/2026-07-15']);
+      assert.equal(activeJob.status,'completed');
+      assert.equal(activeJob.httpAttempts, i === 0 ? 1 : 0);
+      assert.equal(market.commonDate,'2026-07-14');
+      assert.equal(market.rows[0].price,110);
+    }
+  } finally { await service.close(); await rm(dir,{recursive:true,force:true}); }
 });
 
 test('web and CLI use the configured shared supplier quota directory',async()=>{

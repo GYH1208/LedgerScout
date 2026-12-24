@@ -22,7 +22,9 @@ export type EquityCheckpoint = {
   counts:EquityCounts;tokenUsage:EquityUsage;queryIds:string[];messages:import('../../agent-runtime/src/types.js').ChatMessage[];
   refresh:boolean;reservedMs:number;closed:boolean;parentRunId?:string;
 };
-export type EquitySession = {id:string;researchDomain:'us-equity';symbol:string;title:string;createdAt:string;turns:EquityJob[]};
+type SessionSummary = {id:string;researchDomain:'us-equity';symbol:string;title:string;createdAt:string};
+export type EquitySession = SessionSummary & {turns:EquityJob[];hasMoreTurns:boolean};
+const sessionColumns = 'id, domain AS researchDomain, symbol, title, created_at AS createdAt';
 const identity=(id:string,prefix:string)=>new RegExp(`^${prefix}_[A-Za-z0-9_-]{1,78}$`).test(id);
 export const validSymbol=(v:unknown):v is string=>typeof v==='string'&&/^[A-Z][A-Z0-9.-]{0,9}$/.test(v);
 const hash=(body:string)=>createHash('sha256').update(body).digest('hex');
@@ -57,6 +59,10 @@ export class EquityStore {
         `));
       }
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS equity_session_order ON equity_sessions(created_at);
+        CREATE INDEX IF NOT EXISTS equity_turn_order ON equity_jobs(session_id,created_at);
+      `);
       // Only the owning Web server creates this store. Restart never replays work.
       for(const row of this.db.prepare('SELECT id,body FROM equity_jobs').all()){
         const job=JSON.parse(String(row.body)) as EquityJob;
@@ -88,16 +94,70 @@ export class EquityStore {
   coverage(){return this.meta('coverage',{verifiedMarket:0,verifiedStocks:0});}
   job(id:string):EquityJob|undefined {if(!identity(id,'j'))return;const row=this.db.prepare('SELECT body FROM equity_jobs WHERE id=?').get(id);return row?JSON.parse(String(row.body)):undefined;}
   run(sessionId:string,runId:string):EquityJob|undefined {const row=this.db.prepare('SELECT body FROM equity_jobs WHERE session_id=? AND run_id=?').get(sessionId,runId);return row?JSON.parse(String(row.body)):undefined;}
-  session(id:string):EquitySession|undefined {
-    const row=this.db.prepare('SELECT * FROM equity_sessions WHERE id=?').get(id);if(!row)return;
-    return {id:String(row.id),researchDomain:'us-equity',symbol:String(row.symbol),title:String(row.title),createdAt:String(row.created_at),turns:this.db.prepare('SELECT body FROM equity_jobs WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 20').all(id).reverse().map(r=>JSON.parse(String(r.body)))};
+  sessionInfo(id: string) {
+    return this.db.prepare(`SELECT ${sessionColumns} FROM equity_sessions WHERE id=?`).get(id) as SessionSummary | undefined;
   }
-  sessions():EquitySession[]{return this.db.prepare('SELECT id FROM equity_sessions ORDER BY created_at DESC,rowid DESC LIMIT 30').all().map(row=>this.session(String(row.id))!);}
+
+  // Use the last visible ID as a cursor. A newly inserted row cannot shift older pages.
+  sessionPage(before?: string) {
+    const anchor = before && this.db.prepare('SELECT created_at,rowid FROM equity_sessions WHERE id=?').get(before);
+    if (before && !anchor) return;
+    const rows = this.db.prepare(`
+      SELECT ${sessionColumns} FROM equity_sessions
+      ${anchor ? 'WHERE (created_at,rowid) < (?,?)' : ''}
+      ORDER BY created_at DESC,rowid DESC LIMIT 31
+    `).all(...(anchor ? [anchor.created_at!,anchor.rowid!] : [])) as SessionSummary[];
+    return {sessions:rows.slice(0,30),hasMoreSessions:rows.length > 30};
+  }
+
+  session(id: string, before?: string): EquitySession | undefined {
+    const info = this.sessionInfo(id);
+    if (!info) return;
+    const anchor = before && this.db.prepare('SELECT created_at,rowid FROM equity_jobs WHERE id=? AND session_id=?').get(before,id);
+    if (before && !anchor) return;
+    const rows = this.db.prepare(`
+      SELECT body FROM equity_jobs WHERE session_id=?
+      ${anchor ? 'AND (created_at,rowid) < (?,?)' : ''}
+      ORDER BY created_at DESC,rowid DESC LIMIT 21
+    `).all(id,...(anchor ? [anchor.created_at!,anchor.rowid!] : []));
+    return {...info, hasMoreTurns:rows.length > 20,
+      turns:rows.slice(0,20).reverse().map(row => JSON.parse(String(row.body)))};
+  }
+
+  sessions(summaries = this.sessionPage()!.sessions): EquitySession[] {
+    return summaries.map(row => this.session(row.id)!);
+  }
+
+  // Resolve evidence independently of the visible page, before inserting the new turn.
+  // Only a single frozen context containing every requested ID can authorize the follow-up.
+  historicalQueries(sessionId: string, requested: string[]): EquityQuery[] | undefined {
+    const ids = [...new Set(requested)];
+    const rows = this.db.prepare(`
+      SELECT json_extract(j.body,'$.queries') AS queries, json_extract(s.value,'$.queryId') AS snapshot
+      FROM equity_jobs j, json_each(j.body,'$.queries') s
+      WHERE j.session_id=? AND json_extract(s.value,'$.source')='company_snapshot'
+      ${ids.length ? `AND (
+        SELECT COUNT(DISTINCT json_extract(q.value,'$.queryId')) FROM json_each(j.body,'$.queries') q
+        WHERE json_extract(q.value,'$.queryId') IN (SELECT value FROM json_each(?))
+      ) = ?` : ''}
+      ORDER BY j.created_at DESC,j.rowid DESC
+    `).iterate(sessionId,...(ids.length ? [JSON.stringify(ids),ids.length] : []));
+    let selected: EquityQuery[] | undefined;
+    let snapshot: string | undefined;
+    for (const row of rows) {
+      // A peer can be shared by multiple company snapshots. Never silently pick a date.
+      if (selected && snapshot !== row.snapshot) return;
+      snapshot = String(row.snapshot);
+      selected ??= JSON.parse(String(row.queries)) as EquityQuery[];
+      if (!ids.length || ids.includes(snapshot)) break;
+    }
+    return selected;
+  }
   accept(symbol:string,question:string,sessionId?:string,screenContext?:EquityJob['screenContext']):EquityJob {
     if(!validSymbol(symbol))throw Error('Invalid security symbol');
     if(typeof question!=='string'||!question.trim()||question.length>4000)throw Error('Question must have 1–4000 characters');
     return this.transaction(()=>{
-      if(sessionId){const s=this.session(sessionId);if(!s)throw Error('Unknown equity session');if(s.symbol!==symbol)throw Error('Session symbol is fixed');}
+      if(sessionId){const s=this.sessionInfo(sessionId);if(!s)throw Error('Unknown equity session');if(s.symbol!==symbol)throw Error('Session symbol is fixed');}
       const id=sessionId??`s_${randomUUID()}`,now=new Date().toISOString();
       if(!sessionId)this.db.prepare('INSERT INTO equity_sessions VALUES(?,?,?,?,?)').run(id,'us-equity',symbol,`${symbol} · ${question.slice(0,80)}`,now);
       const job:EquityJob={id:`j_${randomUUID()}`,sessionId:id,runId:`r_${randomUUID()}`,researchDomain:'us-equity',symbol,question:question.trim(),status:'loading',createdAt:now,counts:{modelRequests:0,toolCalls:0,dataHttpRequests:0,elapsedMs:0},tokenUsage:{inputTokens:0,outputTokens:0,totalTokens:0,unknownRequests:0},queries:[],...(screenContext?{screenContext}:{} )};

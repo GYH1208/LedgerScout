@@ -39,5 +39,10 @@ function normalizeDailySeries(body:unknown,symbol:string,fetchedAt:string,type:'
 }
 export class TwelveDataProvider{
   constructor(private readonly transport:EquityTransport){}
-  async getMarket(symbol:string):Promise<PriceSeries>{return normalizeTwelvePrices(await this.transport.request('twelve-data','time_series',symbol),symbol);}
+  async getMarket(symbol:string):Promise<PriceSeries>{
+    // The transport fixes end_date before quota pacing, retries and the response.
+    const requestedAt = new Date().toISOString();
+    const body = await this.transport.request('twelve-data','time_series',symbol);
+    return normalizeTwelvePrices(body,symbol,requestedAt);
+  }
 }

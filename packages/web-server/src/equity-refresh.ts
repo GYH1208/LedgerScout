@@ -15,6 +15,11 @@ import type { EquityTasks } from './equity-tasks.js';
 import { EquityProvider } from '../../equity-data/src/provider.js';
 import { canReuseCompany, profileCache } from './equity-profile.js';
 
+// Twelve Data's exclusive end_date advances at New York midnight.
+function isCurrentDailySeries(fetchedAt: string, now = new Date().toISOString()) {
+  return isFreshEquityData(fetchedAt, now) && currentNewYorkDate(fetchedAt) === currentNewYorkDate(now);
+}
+
 export function submitRefresh(
   body: Record<string, unknown>,
   data: EquityAcquisition,
@@ -70,7 +75,7 @@ export function submitRefresh(
       try {
         if (body.kind === 'market') {
           const existing = series.get(symbol);
-          if (!existing || !isFreshEquityData(existing.fetchedAt))
+          if (!existing || !isCurrentDailySeries(existing.fetchedAt))
             series.set(symbol, await marketApi.getMarket(symbol));
         } else {
           const existing = await store.company(symbol);
@@ -81,10 +86,7 @@ export function submitRefresh(
             if (priceFailure) throw new EquityDataError(priceFailure.slice(stockPriceWarning.length));
           } else if (c.twelveData) {
             const prices = existing.prices;
-            const reusable =
-              verifiedStockPrice(prices, symbol) &&
-              isFreshEquityData(prices!.fetchedAt) &&
-              currentNewYorkDate(prices!.fetchedAt) === currentNewYorkDate();
+            const reusable = prices && verifiedStockPrice(prices, symbol) && isCurrentDailySeries(prices.fetchedAt);
             if (!reusable) await refreshCachedStockPrices(existing, api, refs);
           }
         }

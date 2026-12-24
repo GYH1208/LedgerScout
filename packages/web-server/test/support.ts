@@ -32,8 +32,8 @@ export function offlineRun(extra: { onFetch?: () => void; onModel?: () => Promis
       } });
   };
 }
-export async function start(dir: string, run = offlineRun()) {
-  const server = createWebServer({config:()=>cfg(dir),run});
+export async function start(dir: string, run = offlineRun(), equity?: NonNullable<Parameters<typeof createWebServer>[0]>['equity']) {
+  const server = createWebServer({config:()=>cfg(dir),run,equity});
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   await (server as any).ready;
   const base = `http://127.0.0.1:${(server.address() as any).port}`;

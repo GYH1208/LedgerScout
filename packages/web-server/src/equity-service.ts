@@ -2,7 +2,7 @@ import type { loadRuntimeConfig, RequestModel } from '@ledgerscout/agent-runtime
 import type { EquityConfig } from '../../equity-data/src/config.js';
 import type { CompanySnapshot } from '../../equity-data/src/types.js';
 import { TWELVE_PRICE_SOURCE } from '../../equity-data/src/twelve-data.js';
-import { EquityStore, validSymbol, type EquityJob } from './equity-store.js';
+import { EquityStore, validSymbol, type EquityJob, type EquitySession } from './equity-store.js';
 import { createEquityAcquisition } from './equity-acquisition.js';
 import { createEquityTasks } from './equity-tasks.js';
 import { createResearchRunner } from './equity-research.js';
@@ -34,6 +34,13 @@ export function createEquityService(options: EquityServiceOptions) {
   const discovery = createDiscoveryService({ ...options, equity: store, externalBusy: tasks.busy });
   const isBusy = () => tasks.busy() || discovery.busy;
   const runResearch = createResearchRunner(data, discovery);
+
+  async function checkRecovery(session: EquitySession) {
+    for (const turn of session.turns) {
+      turn.resumable = ['cancelled', 'failed', 'interrupted'].includes(turn.status)
+        && Boolean(await readyToResume(store, session.id, turn.runId));
+    }
+  }
 
   async function route(
     method: string,
@@ -91,11 +98,29 @@ export function createEquityService(options: EquityServiceOptions) {
         ),
       };
     }
+    const history = /^\/sessions(?:\/(s_[A-Za-z0-9_-]{1,78}))?$/.exec(path);
+    if (method === 'GET' && history) {
+      const id = history[1], before = params.get('before') ?? undefined;
+      const cursor = id ? /^j_[A-Za-z0-9_-]{1,78}$/ : /^s_[A-Za-z0-9_-]{1,78}$/;
+      if (Array.from(params.keys()).some(key => key !== 'before') || params.getAll('before').length > 1 ||
+          (before !== undefined && !cursor.test(before)))
+        fail(400, '无效的历史分页位置');
+      if (!id) {
+        const page = store.sessionPage(before);
+        if (!page) fail(404, '未找到分页对应的美股会话');
+        return { status: 200, value: safe(page) };
+      }
+      const session = store.session(id, before);
+      if (!session) fail(404, '未找到美股会话或对应对话');
+      await checkRecovery(session);
+      return { status: 200, value: safe(session) };
+    }
     if (method === 'GET' && path === '/state') {
-      const c = configured(),
-        sessions = store.sessions();
-      for (const s of sessions)
-        for (const j of s.turns) j.resumable = Boolean(await readyToResume(store, s.id, j.runId));
+      const c = configured();
+      const page = store.sessionPage()!;
+      // The original state endpoint includes recent turns for existing clients.
+      const detailed = params.get('view') === 'summary' ? undefined : store.sessions(page.sessions);
+      if (detailed) for (const session of detailed) await checkRecovery(session);
       const companies = await store.companies();
       let used = 0,
         marketUsed = 0,
@@ -122,7 +147,8 @@ export function createEquityService(options: EquityServiceOptions) {
               ? store.market()
               : null,
           companies,
-          sessions,
+          sessions: detailed ?? page.sessions,
+          hasMoreSessions: page.hasMoreSessions,
           activeJob: tasks.activeJob ?? discovery.activeJob ?? store.refreshJob(),
           quota: { used, limit: config().dailyLimit },
           marketQuota: {
@@ -242,18 +268,19 @@ export function createEquityService(options: EquityServiceOptions) {
         await discovery.context(body.discoveryContext, symbol);
       }
       if (body.sessionId) {
-        const session = store.session(String(body.sessionId));
+        const session = store.sessionInfo(String(body.sessionId));
         if (!session) fail(404, '未找到美股会话');
         if (session.symbol !== symbol) fail(400, '会话股票固定，请新建研究');
       }
       const c = configured();
       if (!c.deepseek) fail(503, '请先在本地 .env 配置 DeepSeek');
-      const saved =
-        body.sessionId &&
-        store
-          .session(String(body.sessionId))
-          ?.turns.some((t) => t.queries.some((q) => q.source === 'company_snapshot'));
-      const reusable = saved || body.discoveryContext || (await store.company(symbol));
+      const requested = question.match(/q_[A-Za-z0-9_-]+/g) ?? [];
+      const historical = body.sessionId && !body.refresh
+        ? store.historicalQueries(String(body.sessionId), requested)
+        : undefined;
+      if (requested.length && !historical)
+        fail(400, '历史证据需对应本会话的同一公司快照。请附上对应的公司快照 ID，刷新时请移除旧证据 ID。');
+      const reusable = historical || body.discoveryContext || (await store.company(symbol));
       if ((body.refresh || !reusable) && (!c.fmp || !c.sec))
         fail(503, '首次或刷新研究需配置 FMP_API_KEY 和 SEC_USER_AGENT。也可以到通用研究上传本地财报。');
       let screenContext: EquityJob['screenContext'];
@@ -275,19 +302,12 @@ export function createEquityService(options: EquityServiceOptions) {
           fail(400, '无效筛选背景或快照引用');
         }
       }
-      const requested = question.match(/q_[A-Za-z0-9_-]+/g) ?? [];
-      if (requested.length) {
-        const session = body.sessionId ? store.session(String(body.sessionId)) : undefined;
-        const allowed = new Set(session?.turns.flatMap((t) => t.queries.map((q) => q.queryId)) ?? []);
-        if (body.refresh || requested.some((q) => !allowed.has(q)))
-          fail(400, '历史证据必须来自本会话；刷新不能与旧证据ID混用');
-      }
       const job = store.accept(symbol, question, body.sessionId as string | undefined, screenContext);
       if (body.discoveryContext) {
         job.discoveryContext = body.discoveryContext as EquityJob['discoveryContext'];
         store.finish(job);
       }
-      start(job.id, job, (signal) => runResearch(job, body.refresh === true, signal));
+      start(job.id, job, (signal) => runResearch(job, body.refresh === true, signal, { historical }));
       return { status: 202, value: { jobId: job.id, sessionId: job.sessionId } };
     }
     if (path === '/resume') {
@@ -309,7 +329,7 @@ export function createEquityService(options: EquityServiceOptions) {
       job.queries = [...recovered.source.queries];
       store.activateResume(recovered.source.runId, job, recovered.cp);
       start(job.id, job, (signal) =>
-        runResearch(job, false, signal, { cp: recovered.cp, snapshot: recovered.snapshot }),
+        runResearch(job, false, signal, { recovery: recovered }),
       );
       return { status: 202, value: { jobId: job.id, sessionId: job.sessionId } };
     }

@@ -30,7 +30,10 @@ export function createResearchRunner(
     job: EquityJob,
     refresh: boolean,
     signal: AbortSignal,
-    recovery?: { cp: EquityCheckpoint; snapshot: CompanySnapshot },
+    { historical, recovery }: {
+      historical?: EquityJob['queries'];
+      recovery?: { cp: EquityCheckpoint; snapshot: CompanySnapshot };
+    },
   ) {
     const refs: SourceRef[] = [];
     const api = provider(signal, job, refs, job.symbol);
@@ -39,8 +42,7 @@ export function createResearchRunner(
     let runtimeStarted = false;
     try {
       let snapshot: CompanySnapshot | undefined = recovery?.snapshot,
-        id = recovery?.cp.queryIds[0],
-        historical: EquityJob | undefined;
+        id = recovery?.cp.queryIds[0];
       const themeContext =
         job.discoveryContext && !recovery
           ? await discovery.context(job.discoveryContext, job.symbol)
@@ -50,27 +52,8 @@ export function createResearchRunner(
         id = themeContext.company.snapshotId;
       }
       if (!snapshot && !refresh) {
-        const session = store.session(job.sessionId)!;
-        const requested = job.question.match(/q_[A-Za-z0-9_-]+/g) ?? [];
-        const matching = session.turns.filter(
-          (turn) => turn.id !== job.id && requested.some((id) => turn.queries.some((q) => q.queryId === id)),
-        );
-        const snapshots = new Set(
-          matching.flatMap((turn) =>
-            turn.queries.filter((q) => q.source === 'company_snapshot').map((q) => q.queryId),
-          ),
-        );
-        if (snapshots.size > 1) fail(400, '问题引用多个不同时点，请每次选择一个历史快照');
-        const previous = requested.length
-          ? matching[0]
-          : [...session.turns]
-              .reverse()
-              .find(
-                (turn) => turn.id !== job.id && turn.queries.some((q) => q.source === 'company_snapshot'),
-              );
-        historical = previous;
         id =
-          previous?.queries.find((q) => q.source === 'company_snapshot')?.queryId ??
+          historical?.find((q) => q.source === 'company_snapshot')?.queryId ??
           job.screenContext?.snapshotId ??
           store.companyRef(job.symbol);
         if (id) {
@@ -89,7 +72,7 @@ export function createResearchRunner(
       if (!id) throw Error('Snapshot missing');
       if (!recovery)
         job.queries = historical
-          ? structuredClone(historical.queries)
+          ? historical
           : [
               {
                 queryId: id,
