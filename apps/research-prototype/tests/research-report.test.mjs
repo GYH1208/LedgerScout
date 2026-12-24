@@ -42,6 +42,20 @@ test('exports preserve partial status, linked findings, provenance and omissions
   }
 });
 
+test('a later web citation keeps the original URL and retrieval time across formats', async () => {
+  const web = { url:'https://example.org/report', provider:'brave', retrievedAt:'2026-09-01T10:00:00.000Z' };
+  const report = {...run,sources:[{...run.sources[0], title:'报告', web}]};
+  for (const format of ['md','html','docx']) {
+    const {blob} = makeReport(report, format);
+    const text = format === 'docx'
+      ? strFromU8(unzipSync(new Uint8Array(await blob.arrayBuffer()))['word/document.xml'])
+      : await blob.text();
+    assert.ok(text.includes(web.url));
+    assert.ok(text.includes(web.retrievedAt));
+    assert.match(text,/Brave/);
+  }
+});
+
 test('legacy answers, PDF references, download names and incomplete runs remain explicit', async () => {
   const legacy = {
     ...run, claims: undefined, runId: 'r_/../draft', status: 'completed', warnings: [],

@@ -30,19 +30,24 @@ export function normalizePrices(body:unknown,symbol:string,fetchedAt=new Date().
   }
   return {symbol:s,bars:[...bars.values()].sort((a,b)=>a.date.localeCompare(b.date)),adjustment:'unknown',source:'fmp:historical-price-eod/light',fetchedAt};
 }
-export function normalizeSecurity(profile:unknown,tickers:unknown,symbol:string):Security {
+export function normalizeProfile(profile:unknown,symbol:string):Security {
   const s=equitySymbol(symbol);
   if(!Array.isArray(profile)||profile.length!==1)throw new EquityDataError('SECURITY_IDENTITY_UNAVAILABLE');
   const p=row(profile[0]);
   if(p.symbol!==s||typeof p.companyName!=='string'||!p.companyName.trim())throw new EquityDataError('SECURITY_IDENTITY_MISMATCH');
   if(p.currency!=='USD'||p.country!=='US'||p.isEtf!==false||p.isFund!==false||p.isAdr!==false||p.isActivelyTrading!==true||/\b(preferred|preference|warrants?|rights|units|depositary)\b/i.test(p.companyName))throw new EquityDataError('UNSUPPORTED_SECURITY');
   const securityCik=cik(p.cik),securityExchange=exchange(p.exchange??p.exchangeShortName);
+  return {symbol:s,name:p.companyName,cik:securityCik,exchange:securityExchange,currency:'USD',country:'US',kind:'common-stock',...(typeof p.sector==='string'?{sector:p.sector}:{}),...(typeof p.industry==='string'?{industry:p.industry}:{})};
+}
+export function normalizeSecurity(profile:unknown,tickers:unknown,symbol:string):Security {
+  const security = normalizeProfile(profile,symbol);
+  const { symbol:s, cik:securityCik, exchange:securityExchange } = security;
   const t=row(tickers);if(!Array.isArray(t.fields)||!Array.isArray(t.data))throw new EquityDataError('INVALID_SEC_TICKERS');
   const fields=t.fields as unknown[];
   for(const key of ['cik','ticker','exchange'])if(!fields.includes(key))throw new EquityDataError('INVALID_SEC_TICKERS');
   const matches=t.data.filter((r):r is unknown[]=>Array.isArray(r)&&r[fields.indexOf('ticker')]===s);
   if(matches.length!==1||cik(matches[0]![fields.indexOf('cik')])!==securityCik||exchange(matches[0]![fields.indexOf('exchange')])!==securityExchange)throw new EquityDataError('SECURITY_IDENTITY_MISMATCH');
-  return {symbol:s,name:p.companyName,cik:securityCik,exchange:securityExchange,currency:'USD',country:'US',kind:'common-stock',...(typeof p.sector==='string'?{sector:p.sector}:{}),...(typeof p.industry==='string'?{industry:p.industry}:{})};
+  return security;
 }
 export function normalizeFilings(submissions:unknown,security:Security):Filing[] {
   const b=row(submissions);

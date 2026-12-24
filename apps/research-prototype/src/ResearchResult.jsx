@@ -101,9 +101,13 @@ export function ResearchEvidence({ data }) {
   return (
     <div className="evidence-content live-evidence">
       <div className="evidence-kicker">
-        {label[data.source.kind]} · {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
+        {data.source.web ? '网页摘录' : label[data.source.kind]} · {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
       </div>
       <h3>{data.source.title}</h3>
+      {data.source.web && <p className="full-address">
+        {data.source.web.provider === 'wiki' ? '中文维基百科' : 'Brave'} · 检索时间 {data.source.web.retrievedAt}
+        <br />原始网址 {data.source.web.url}<br />摘录可能经过编辑，请核对原网页。
+      </p>}
       <p>
         {locationOf(data.evidence)} · 字符 {data.evidence.locator.charStart + 1}–
         {data.evidence.locator.charEnd} · 版本 {data.source.revision}

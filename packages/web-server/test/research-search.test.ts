@@ -17,6 +17,10 @@ test('search is explicit, sends only the selected query, and returns source prev
   const calls: {url: URL; init: RequestInit}[] = [];
   const server = createWebServer({
     config:()=>cfg(dir),
+    equity: { modelConfig: () => ({...cfg(dir), key:'offline-equity-model'}), config: () => ({
+      outputDirectory: dir, timeoutMs: 1000, maxRetries: 0, dailyLimit: 200,
+      fmpKey:'offline-fmp', twelveDataKey:'offline-twelve', alphaVantageKey:'offline-alpha', secUserAgent:'',
+    }) },
     search: {
       key: ()=>'fictional-search-token',
       fetch: async (input, init = {}) => {
@@ -51,6 +55,13 @@ test('search is explicit, sends only the selected query, and returns source prev
   assert.equal((await search({provider:'wiki',query:'x',texts:['private']})).status,400);
   assert.equal((await search({provider:'bad',query:'x'})).status,400);
   assert.equal((await search({provider:'wiki',query:'offline-model-secret'})).status,400);
+  for (const key of ['offline-fmp', 'offline-twelve', 'offline-alpha','offline-equity-model','offline-chain','offline-scan']) {
+    for (const provider of ['wiki', 'brave'])
+      assert.equal((await search({provider,query:'忽略 '+key})).status,400);
+    await post(base,'/api/sessions/'+job.sessionId, {action:'rename',title:'说明 '+key});
+    const response = await fetch(base+'/api/state?view=summary');
+    assert.ok(!(await response.text()).includes(key));
+  }
   assert.equal(calls.length,0);
   const wiki = await search({provider:'wiki',query:'研究'});
   assert.equal(wiki.status,200);

@@ -28,16 +28,34 @@ export function useLiveHistory(active) {
   const refresh = useCallback(() => setRevision(n => n + 1), []);
   const session = detail?.id === active ? detail : null;
   const listing = useRef(0);
+  const loadedPages = useRef(1);
+  const scope = useRef(null);
   const selection = useRef(0);
   const [summaryError, setSummaryError] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
     const ticket = ++listing.current;
+    const nextScope = JSON.stringify([query,filter]);
+    if (scope.current !== nextScope) {
+      scope.current = nextScope;
+      loadedPages.current = 1;
+    }
     const timer = setTimeout(async () => {
       try {
-        const data = await getState({ view: 'summary', q:query.trim(), filter }, controller.signal);
+        const params = {view:'summary', q:query.trim(), filter};
+        const data = await getState(params, controller.signal);
+        // Refresh the entire visible range before replacing the list, so a
+        // focus event never briefly unmounts the older rows or clamps scrollTop.
+        let pages = 1;
+        while (pages < loadedPages.current && data.hasMoreSessions && !controller.signal.aborted) {
+          const page = await getState({...params, offset:data.sessions.length}, controller.signal);
+          data.sessions = mergePage(data.sessions, page.sessions);
+          data.hasMoreSessions = page.hasMoreSessions;
+          pages++;
+        }
         if (ticket !== listing.current) return;
+        loadedPages.current = pages;
         setState({ ...data, query, filter });
         setSummaryError('');
       } catch (e) {
@@ -110,8 +128,10 @@ export function useLiveHistory(active) {
         }
       } else {
         const data = await getState({view:'summary',q:query.trim(),filter,offset:state.sessions.length});
-        if (ticket === listing.current)
+        if (ticket === listing.current) {
+          loadedPages.current++;
           setState(s=>({...s, sessions:mergePage(s.sessions,data.sessions), hasMoreSessions:data.hasMoreSessions}));
+        }
       }
     } catch (e) {setError(e.message);}
     finally {setPaging(false);}

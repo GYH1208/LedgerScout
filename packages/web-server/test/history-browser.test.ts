@@ -4,8 +4,39 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { WebStore } from '../src/storage.js';
+import { DatabaseSync } from 'node:sqlite';
 import { researchResult } from '../../agent-runtime/test/research-support.js';
 import { post, start } from './support.js';
+
+test('old answers are indexed once, short and literal queries work, and replacements remove stale matches', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'ledger-search-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path = join(dir,'web.sqlite');
+  const seed = new WebStore(path);
+  const job = seed.accept({title:'标题', kind:'research', question:'一个问题',date:'2026-12-23'});
+  const result = researchResult(job.sessionId,'r_search');
+  result.answer = '合同金额 "Q4" 50%_OK 中文检索';
+  seed.finishResearch(job.jobId,result);
+  seed.close();
+  const db = new DatabaseSync(path);
+  db.exec('DROP TRIGGER IF EXISTS search_insert; DROP TRIGGER IF EXISTS search_update; DROP TRIGGER IF EXISTS search_delete; DROP TABLE IF EXISTS history_search; PRAGMA user_version=4');
+  db.close();
+  const upgraded = new WebStore(path);
+  try {
+    const search = (q:string) => upgraded.history.page(q).sessions.map(s=>s.id);
+    for (const q of ['标题','问题','一个问','金额','额','中文检索','"q4"','50%_ok']) assert.deepEqual(search(q),[job.sessionId]);
+    assert.deepEqual(search('50_x'),[]);
+    assert.deepEqual(search('中文 OR 其他'),[]);
+    const reader = new DatabaseSync(path,{readOnly:true});
+    try {
+      const fts = reader.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS enabled").get()!.enabled;
+      if (fts) assert.equal(reader.prepare("SELECT count(*) n FROM history_search WHERE history_search MATCH '中文检索'").get()!.n,1);
+    } finally {reader.close();}
+    upgraded.finishResearch(job.jobId,{...result,answer:'已更正'});
+    assert.deepEqual(search('中文检索'),[]);
+    assert.deepEqual(search('已更正'),[job.sessionId]);
+  } finally {upgraded.close();}
+});
 
 test('summary, progress and one conversation load independently and page past the legacy caps', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ledger-browse-'));

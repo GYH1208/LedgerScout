@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { validateResearchResult, type ResearchResult, type TaskKind, type RunResult } from '@ledgerscout/agent-runtime';
 import { backupBeforeMigration } from './backup.js';
-import { HistoryIndex } from './history-index.js';
+import { HistoryIndex, installHistorySearch } from './history-index.js';
 import { publicRun, validId, type StoredJob } from './views.js';
 
 type Accept = { sessionId?: string; title: string; question: string; date: string; resumeOf?: string; kind?: TaskKind };
@@ -20,11 +20,10 @@ export class WebStore {
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
-    this.history = new HistoryIndex(this.db);
     try {
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2500');
       const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
-      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) throw Error('Unsupported Web database schema');
+      if (typeof version !== 'number' || version < 0 || version > 5) throw Error('Unsupported Web database schema');
       if (version === 0) {
         if (this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").get()) throw Error('Unknown Web database schema');
         this.transaction(() => this.db.exec(`
@@ -55,34 +54,39 @@ export class WebStore {
         this.db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('owner',?)").run(JSON.stringify({ pid: process.pid, token: this.token }));
       });
       const migrateVersion = this.db.prepare('PRAGMA user_version').get()!.user_version;
-      if (migrateVersion !== 4) {
+      if (migrateVersion !== 5) {
         if (version !== 0) backupBeforeMigration(this.db,path);
         this.transaction(() => {
-          if (migrateVersion === 1) this.db.exec("ALTER TABLE evidence_refs ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
-          // Both earlier branches shipped v3. Identify the layout by columns, not version alone.
-          const hasColumn = (table:string, column:string) => Boolean(this.db.prepare(
-            'SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column));
-          const hasKind = hasColumn('sessions','kind');
-          const hasDomain = hasColumn('sessions','research_domain');
-          if (hasKind !== hasColumn('jobs','kind') || migrateVersion === 3 && hasKind === hasDomain)
-            throw Error('Unknown Web v3 schema');
-          if (hasDomain) this.db.exec('ALTER TABLE sessions DROP COLUMN research_domain');
-          if (!hasKind) this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
-            ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
-            CREATE TABLE research_sources(session_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(session_id,source_id));
-            CREATE TABLE research_evidence_refs(job_id TEXT NOT NULL REFERENCES jobs(id),evidence_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(job_id,evidence_id));
-          `);
-          this.db.prepare('SELECT session_id,source_id,hash FROM research_sources LIMIT 0').all();
-          this.db.prepare('SELECT job_id,evidence_id,source_id,hash FROM research_evidence_refs LIMIT 0').all();
-          this.db.exec(`ALTER TABLE sessions ADD COLUMN research_domain TEXT GENERATED ALWAYS AS (kind) VIRTUAL;
-            PRAGMA user_version=4;`);
+          if (migrateVersion !== 4) this.migrateToV4(Number(migrateVersion));
+          installHistorySearch(this.db);
+          this.db.exec('PRAGMA user_version=5');
         });
       }
+      this.history = new HistoryIndex(this.db);
       chmodSync(path, 0o600);
     } catch (error) {
       try {this.db.prepare("DELETE FROM meta WHERE key='owner' AND value=?").run(JSON.stringify({pid:process.pid,token:this.token}));} catch {}
       this.db.close(); throw error;
     }
+  }
+  private migrateToV4(version: number) {
+    if (version === 1) this.db.exec("ALTER TABLE evidence_refs ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
+    // Both earlier branches shipped v3. Identify the layout by columns, not version alone.
+    const hasColumn = (table:string, column:string) => Boolean(this.db.prepare(
+      'SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column));
+    const hasKind = hasColumn('sessions','kind');
+    const hasDomain = hasColumn('sessions','research_domain');
+    if (hasKind !== hasColumn('jobs','kind') || version === 3 && hasKind === hasDomain)
+      throw Error('Unknown Web v3 schema');
+    if (hasDomain) this.db.exec('ALTER TABLE sessions DROP COLUMN research_domain');
+    if (!hasKind) this.db.exec(`ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
+      ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'ethereum' CHECK(kind IN ('ethereum','research'));
+      CREATE TABLE research_sources(session_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(session_id,source_id));
+      CREATE TABLE research_evidence_refs(job_id TEXT NOT NULL REFERENCES jobs(id),evidence_id TEXT NOT NULL,source_id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(job_id,evidence_id));
+    `);
+    this.db.prepare('SELECT session_id,source_id,hash FROM research_sources LIMIT 0').all();
+    this.db.prepare('SELECT job_id,evidence_id,source_id,hash FROM research_evidence_refs LIMIT 0').all();
+    this.db.exec('ALTER TABLE sessions ADD COLUMN research_domain TEXT GENERATED ALWAYS AS (kind) VIRTUAL');
   }
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');

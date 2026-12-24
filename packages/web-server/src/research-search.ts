@@ -50,7 +50,7 @@ export async function searchSources(body:Record<string,unknown>, options:SearchO
     throw new SearchError(400,'请选择搜索来源，关键词限 200 个字符、75 个词');
   const key = (options.key ?? searchKey)();
   const sensitive = [...secrets,key].filter(Boolean);
-  if (sensitive.some(secret=>query.includes(secret))) throw new SearchError(400,'关键词中含本地密钥，请移除');
+  if (redact(query,sensitive) !== query) throw new SearchError(400,'关键词中含本地密钥，请移除');
   const signal = AbortSignal.any([cancelled,AbortSignal.timeout(12000)]);
   const wiki = provider === 'wiki';
   if (!wiki && !key) throw new SearchError(503,'请在本地 .env 配置 BRAVE_SEARCH_API_KEY，或选择中文维基百科');
@@ -79,7 +79,7 @@ export async function searchSources(body:Record<string,unknown>, options:SearchO
       if (!title || !excerpt || typeof href!=='string' || href.length>600 || !URL.canParse(href)) continue;
       const link = new URL(href);
       if (link.protocol!=='https:' || link.username || link.password || seen.has(link.href) ||
-        sensitive.some(secret=>link.href.includes(secret))) continue;
+        link.href.length > 600 || redact(link.href,sensitive) !== link.href) continue;
       seen.add(link.href);
       results.push({ title:Array.from(title).slice(0,85).join(''),url:link.href,
         excerpt:Array.from(excerpt).slice(0,900).join('') + (Array.from(excerpt).length > 900 ? '…' : '') });

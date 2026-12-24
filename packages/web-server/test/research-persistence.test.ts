@@ -122,7 +122,7 @@ for (const layout of ['ethereum', 'research'])
       }
       const upgraded = new DatabaseSync(path);
       try {
-        assert.equal(upgraded.prepare('PRAGMA user_version').get()!.user_version, 4);
+        assert.equal(upgraded.prepare('PRAGMA user_version').get()!.user_version, 5);
       } finally {
         upgraded.close();
       }

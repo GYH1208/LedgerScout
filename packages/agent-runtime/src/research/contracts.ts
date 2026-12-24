@@ -5,7 +5,8 @@ export type { BudgetLimits } from '../limits.js';
 export type TaskKind = 'research' | 'ethereum';
 export const fileKinds = ['txt', 'markdown', 'pdf', 'docx', 'csv', 'xlsx'] as const;
 export type FileInfo = { kind: (typeof fileKinds)[number]; fileHash: string; warnings: string[] };
-export type TextInput = { title: string; text: string; file?: FileInfo & { pages?: string[] } };
+export type WebOrigin = { url: string; provider: 'wiki' | 'brave'; retrievedAt: string };
+export type TextInput = { title: string; text: string; web?: WebOrigin; file?: FileInfo & { pages?: string[] } };
 export type Source = {
   version: 1;
   id: string;
@@ -13,6 +14,7 @@ export type Source = {
   kind: 'user_text' | FileInfo['kind'];
   title: string;
   fileHash?: string;
+  web?: WebOrigin;
   warnings?: string[];
   fetchedAt: string;
   hash: string;
@@ -117,6 +119,16 @@ export type ResearchCheckpoint = {
 };
 export const object = (v: unknown): v is Record<string, any> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
+export function validWebOrigin(value: unknown): value is WebOrigin {
+  if (!object(value) || Object.keys(value).length !== 3 ||
+      (value.provider !== 'wiki' && value.provider !== 'brave') ||
+      typeof value.retrievedAt !== 'string' || !Number.isFinite(Date.parse(value.retrievedAt)) ||
+      new Date(value.retrievedAt).toISOString() !== value.retrievedAt ||
+      typeof value.url !== 'string' || value.url.length > 600 || !URL.canParse(value.url)) return false;
+  const url = new URL(value.url);
+  return url.protocol === 'https:' && !url.username && !url.password && url.href === value.url &&
+    (value.provider !== 'wiki' || /^https:\/\/zh\.wikipedia\.org\/\?curid=\d+$/.test(value.url));
+}
 export const validResearchId = (v: unknown, prefix: string): v is string =>
   typeof v === 'string' && new RegExp(`^${prefix}_[a-zA-Z0-9_-]{1,78}$`).test(v);
 export const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;

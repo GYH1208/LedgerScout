@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
 import { redact } from '@ledgerscout/chain-data';
 import { importMaterials, MaterialError } from './research-files.js';
-import { searchKey, searchSources, SearchError, type SearchOptions } from './research-search.js';
+import { searchSources, SearchError, type SearchOptions } from './research-search.js';
+import { providerSecrets } from './provider-secrets.js';
 import { WebStore } from './storage.js';
 import type { HistoryFilter, SessionAction } from './history-index.js';
 import { publicQuery, validId } from './views.js';
@@ -21,7 +22,7 @@ async function readBody(req: IncomingMessage,limit=16384) {
 }
 function send(res:ServerResponse,status:number,value:unknown) {res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(value));}
 
-export function createWebServer(options: {config?:()=>Config;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory"|"externalBusy">;search?:SearchOptions}={}) {
+export function createWebServer(options: {config?:()=>Config;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory"|"externalBusy"|"secrets">;search?:SearchOptions}={}) {
   const load=options.config??(()=>({...loadModelConfig(),get chain(){return loadRuntimeConfig().chain;}}));
   let store:WebStore|undefined,base='',initError='',initialized=false,allowWrites=true;
   let equity:ReturnType<typeof createEquityService>|undefined,equityError='';
@@ -31,15 +32,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
   const isBusy = () => localBusy() || Boolean(equity?.busy);
   let resolveReady:(v:boolean)=>void=()=>{},resolveShutdown:()=>void=()=>{};
   const ready=new Promise<boolean>(resolve=>resolveReady=resolve),shutdown=new Promise<void>(resolve=>resolveShutdown=resolve);
-  const secrets = () => {
-    const values = [(options.search?.key ?? searchKey)()];
-    try {
-      const c = load();
-      values.push(c.key);
-      values.push(c.chain.alchemyKey, c.chain.etherscanKey);
-    } catch { /* A missing chain configuration must not disable text research. */ }
-    return values.filter(Boolean);
-  };
+  const secrets = () => providerSecrets([options.config, options.equity?.modelConfig], options.equity?.config, options.search?.key);
   const clean=(v:unknown)=>redact(v,secrets());
   const configuration=()=>{
     try {
@@ -58,7 +51,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
   // The SQLite owner lease additionally guards another listener/port.
   server.once('listening',()=>{void(async()=>{
     try {base=load().outputDirectory;store=new WebStore(join(base,'web.sqlite'));await initializeHistory(base,store,secrets());
-      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
+      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,secrets,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
       initialized=true;resolveReady(true);}
     catch {initError='本地会话数据库无法打开或已被其他服务占用。请保留原数据，检查目录权限、数据库与重复服务后重启。';store?.close();store=undefined;resolveReady(false);}
   })();});
@@ -150,8 +143,10 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       const {body,bytes}=await readBody(req,6*1024*1024);
       const kind=body.kind??'ethereum';if(kind!=='ethereum'&&kind!=='research')throw new HttpError(400,'不支持的研究类型');
       const attachments=body.files!==undefined;
+      // Origin metadata is independently bounded and checked by importMaterials.
+      const hasOrigins = kind === 'research' && Array.isArray(body.texts) && body.texts.some(t=>t?.web);
       const metaBytes=attachments?Buffer.byteLength(JSON.stringify({...body,files:undefined})):bytes;
-      if(metaBytes>(kind==='research'&&body.texts!==undefined?24000:16384))throw new HttpError(413,'请求过大');
+      if(metaBytes>(kind==='research'&&body.texts!==undefined?(hasOrigins?27200:24000):16384))throw new HttpError(413,'请求过大');
       if(Object.keys(body).some(k=>!['question','sessionId','resumeRunId','kind','texts','files'].includes(k)))throw new HttpError(400,'不支持的请求字段');
       const {question,sessionId,resumeRunId}=body,resume=resumeRunId!==undefined;
       if(sessionId!==undefined&&!validId(sessionId,'s')||resumeRunId!==undefined&&!validId(resumeRunId,'r'))throw new HttpError(400,'无效的会话或运行 ID');

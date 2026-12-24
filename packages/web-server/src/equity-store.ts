@@ -3,6 +3,7 @@ import { mkdirSync, existsSync } from 'node:fs';
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join, relative, isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { pinnedProfile } from './equity-profile.js';
 import type { CompanySnapshot, MarketSnapshot, PriceSeries, SourceRef, ScreenFilter } from '../../equity-data/src/types.js';
 
 export type EquityCounts = {modelRequests:number;toolCalls:number;dataHttpRequests:number;elapsedMs:number};
@@ -129,7 +130,14 @@ export class EquityStore {
   }
   async saveCompany(snapshot:CompanySnapshot):Promise<string>{
     const ref=await this.evidence(snapshot.security.symbol,'SEC / FMP normalized snapshot',snapshot);
-    this.db.prepare('INSERT OR REPLACE INTO equity_cache VALUES(?,?)').run(snapshot.security.symbol,ref.id);return ref.id;
+    // Raw attempts remain evidence. Publish the profile only with the snapshot
+    // whose issuer has been checked against the SEC ticker and filings.
+    const profile = pinnedProfile(snapshot);
+    this.transaction(() => {
+      this.db.prepare('INSERT OR REPLACE INTO equity_cache VALUES(?,?)').run(snapshot.security.symbol,ref.id);
+      if (profile) this.setProfileRef(snapshot.security.symbol, profile);
+    });
+    return ref.id;
   }
   companyRef(symbol:string):string|undefined{return this.db.prepare('SELECT evidence_id FROM equity_cache WHERE symbol=?').get(symbol)?.evidence_id as string|undefined;}
   async company(symbol:string):Promise<CompanySnapshot|undefined>{const id=this.companyRef(symbol);return id?(await this.readEvidence(id)).data:undefined;}

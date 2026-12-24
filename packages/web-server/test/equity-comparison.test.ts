@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { createEquityService } from '../src/equity-service.js';
 import { EquityStore } from '../src/equity-store.js';
 
-for (const mode of ['fresh snapshot', 'expired snapshot', 'research refresh']) {
+for (const mode of ['fresh snapshot', 'expired snapshot', 'research refresh', 'empty profile', 'wrong company', 'incomplete profile']) {
   test(`explicit update replaces expired FMP market cap with a pinned, reusable profile (${mode})`, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'equity-profile-'));
     const seed = new EquityStore(dir);
@@ -36,7 +36,14 @@ for (const mode of ['fresh snapshot', 'expired snapshot', 'research refresh']) {
       fetch: async input => {
         const { pathname } = new URL(String(input));
         paths.push(pathname);
-        if (pathname.endsWith('/profile')) return Response.json([{ ...profile, marketCap: 2500 }]);
+        if (pathname.endsWith('/profile')) {
+          if (paths.filter(p => p.endsWith('/profile')).length === 1) {
+            if (mode === 'empty profile') return Response.json([]);
+            if (mode === 'wrong company') return Response.json([{ ...profile, cik: '456' }]);
+            if (mode === 'incomplete profile') return Response.json([{ ...profile, companyName: '' }]);
+          }
+          return Response.json([{ ...profile, marketCap: 2500 }]);
+        }
         if (pathname.endsWith('company_tickers_exchange.json'))
           return Response.json({ fields: ['cik','name','ticker','exchange'], data: [[123,'ABC','ABC','NYSE']] });
         if (pathname.startsWith('/submissions/')) return Response.json({ cik: 123, tickers: ['ABC'], exchanges: ['NYSE'],
@@ -52,6 +59,12 @@ for (const mode of ['fresh snapshot', 'expired snapshot', 'research refresh']) {
       const refresh = () => service.route('POST', '/refresh', { kind: 'stocks', symbols: ['ABC'] }, new URLSearchParams());
       assert.match((await compare()).valuation.capGap, /24 小时/);
       assert.equal(paths.length, 0);
+      const retry = ['empty profile', 'wrong company', 'incomplete profile'].includes(mode);
+      if (retry) {
+        await refresh();
+        await service.wait();
+        assert.equal((await compare()).columns[0].snapshotId, original);
+      }
       if (mode === 'research refresh')
         await service.route('POST', '/research', { symbol: 'ABC', question: '更新公司资料', refresh: true }, new URLSearchParams());
       else await refresh();
@@ -61,7 +74,7 @@ for (const mode of ['fresh snapshot', 'expired snapshot', 'research refresh']) {
       assert.equal(result.valuation.capGap, undefined);
       assert.notEqual(result.columns[0].snapshotId, original);
       assert.notEqual(result.valuation.cap.sourceId, ref.id);
-      assert.equal(paths.filter(path => path.endsWith('/profile')).length, 1);
+      assert.equal(paths.filter(path => path.endsWith('/profile')).length, retry ? 2 : 1);
       const before = paths.length;
       await refresh();
       await service.wait();

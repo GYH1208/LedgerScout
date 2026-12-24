@@ -77,6 +77,36 @@ test('research needs only model configuration and preserves real history and sco
     await rm(dir, { recursive: true, force: true });
   }
 });
+test('web metadata remains bound to a late citation after restart, and invalid provenance is rejected', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ledger-web-source-'));
+  let app = await service(dir);
+  try {
+    const web = { url:'https://example.org/report', provider:'brave', retrievedAt:'2026-09-01T10:00:00.000Z' };
+    const submit = (origin: unknown) => post(app.base, '/api/runs', {
+      kind:'research', question:'报价', texts:[{title:'报告',text:'文'.repeat(510)+'报价',web:origin}],
+    });
+    for (const invalid of [{...web,url:'file:///local'}, {...web,url:'https://name@example.org/'},
+      {...web,provider:'unknown'}, {...web,retrievedAt:'wrong'}, {...web,extra:true}])
+      assert.equal((await submit(invalid)).status,400);
+    const accepted = await submit(web);
+    assert.equal(accepted.status,202);
+    const { jobId, sessionId } = await accepted.json() as any;
+    const run = (await done(app.base)).sessions[0].turns[0].run;
+    const second = run.evidence[1];
+    assert.ok(second.locator.charStart > 0);
+    assert.deepEqual(run.sources[0].web,web);
+    await app.close();
+    app = await service(dir);
+    const res = await fetch(app.base+'/api/research-evidence/'+jobId+'/'+second.id);
+    assert.equal(res.status,200);
+    assert.deepEqual((await res.json() as any).source.web,web);
+    const store = new ResearchStore(dir,sessionId);
+    const snapshot = await store.loadLatest();
+    Object.assign(snapshot!.sources[0]!,{web:{...web,url:'https://example.org/changed'}});
+    await assert.rejects(store.finish(snapshot!));
+  } finally { await app.close(); await rm(dir, {recursive:true,force:true}); }
+});
+
 test('uncited fragments stay in the local snapshot but cannot be opened as citations', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'research-citations-'));
   let app = await service(dir);

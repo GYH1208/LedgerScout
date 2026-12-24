@@ -4,12 +4,48 @@ import type { TaskKind } from '@ledgerscout/agent-runtime';
 export type HistoryFilter = 'all' | 'starred' | 'trash';
 export type SessionAction = 'rename' | 'star' | 'unstar' | 'trash' | 'restore';
 
+// Extract only searchable text, once per write. Trigrams preserve arbitrary
+// substrings (including Chinese) without treating user input as FTS syntax.
+export function installHistorySearch(db: DatabaseSync) {
+  const fts = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS enabled").get()!.enabled;
+  const projection = "new.seq, new.session_id, lower(new.question), lower(json_extract(new.result_json,'$.answer'))";
+  db.exec(fts
+    ? "CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(session_id UNINDEXED, question, answer, tokenize='trigram case_sensitive 1')"
+    : 'CREATE TABLE IF NOT EXISTS history_search(rowid INTEGER PRIMARY KEY, session_id TEXT, question TEXT, answer TEXT)');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS history_order ON jobs(session_id, created_at DESC, seq DESC);
+    INSERT OR REPLACE INTO history_search(rowid,session_id,question,answer)
+      SELECT ${projection} FROM jobs AS new;
+    CREATE TRIGGER IF NOT EXISTS search_insert AFTER INSERT ON jobs BEGIN
+      INSERT INTO history_search(rowid,session_id,question,answer) VALUES (${projection});
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_update AFTER UPDATE OF question,result_json,session_id ON jobs BEGIN
+      DELETE FROM history_search WHERE rowid=old.seq;
+      INSERT INTO history_search(rowid,session_id,question,answer) VALUES (${projection});
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_delete AFTER DELETE ON jobs BEGIN
+      DELETE FROM history_search WHERE rowid=old.seq;
+    END;
+  `);
+}
+
 // Store reversible sidebar preferences in the existing meta table. Jobs, evidence
 // and recovery checkpoints stay untouched when a conversation is removed.
 export class HistoryIndex {
-  constructor(private db: DatabaseSync) {}
+  private readonly indexed: boolean;
+  constructor(private db: DatabaseSync) {
+    const table = db.prepare("SELECT sql FROM sqlite_master WHERE name='history_search'").get();
+    this.indexed = String(table?.sql).includes('USING fts5');
+  }
 
   page(query = '', filter: HistoryFilter = 'all', offset = 0, id?: string) {
+    // One- and two-character terms have no trigrams. Scan the smaller text
+    // projection for these queries, without parsing evidence or partial JSON.
+    const match = this.indexed && Array.from(query).length >= 3 && !query.includes('\0');
+    const matches = match
+      ? 'SELECT x.session_id FROM history_search JOIN jobs x ON x.seq=history_search.rowid WHERE history_search MATCH lower(?)'
+      : 'SELECT session_id FROM history_search WHERE instr(question,lower(?)) OR instr(answer,lower(?))';
+    const args = match ? [query, '"' + query.replaceAll('"','""') + '"'] : [query,query,query];
     const rows = this.db.prepare(`
       SELECT s.id,s.kind,s.title,s.date,star.key IS NOT NULL AS starred,
         MAX(j.created_at) AS latest,MAX(j.seq) AS tie,COUNT(*) AS turns
@@ -19,12 +55,11 @@ export class HistoryIndex {
       WHERE trash.key IS ${filter === 'trash' ? 'NOT NULL' : 'NULL'}
       ${filter === 'starred' ? 'AND star.key IS NOT NULL' : ''}
       ${id ? 'AND s.id=?' : ''}
-      ${query ? `AND (instr(lower(s.title),lower(?)) OR EXISTS (
-        SELECT 1 FROM jobs x WHERE x.session_id=s.id AND
-        (instr(lower(x.question),lower(?)) OR instr(lower(json_extract(x.result_json,'$.answer')),lower(?)))
+      ${query ? `AND (instr(lower(s.title),lower(?)) OR s.id IN (
+        ${matches}
       ))` : ''}
       GROUP BY s.id ORDER BY latest DESC,tie DESC LIMIT 31 OFFSET ?
-    `).all(...(id ? [id] : []), ...(query ? [query,query,query] : []), offset);
+    `).all(...(id ? [id] : []), ...(query ? args : []), offset);
     return {
       hasMoreSessions: rows.length > 30,
       sessions: rows.slice(0,30).map(row => ({

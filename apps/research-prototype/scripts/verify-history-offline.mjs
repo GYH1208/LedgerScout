@@ -7,10 +7,10 @@ import { chromium } from 'playwright';
 import { createServer } from 'vite';
 import { WebStore } from '../../../packages/web-server/src/storage.ts';
 import { researchResult } from '../../../packages/agent-runtime/test/research-support.ts';
-import { start } from '../../../packages/web-server/test/support.ts';
+import { post, start } from '../../../packages/web-server/test/support.ts';
 
 const dir = await mkdtemp(join(tmpdir(), 'ledger-history-ui-'));
-let browser, vite, api;
+let browser, vite, api, oldest;
 try {
   const db = new WebStore(join(dir,'web.sqlite'));
   try {
@@ -19,6 +19,7 @@ try {
       const job = db.accept({title:'研究条目'+i,question:'原始问题'+i,kind:'research',date:'2026-12-23',
         ...(i>30 ? {sessionId} : {})});
       sessionId = job.sessionId;
+      if (i === 0) oldest = sessionId;
       db.finishResearch(job.jobId, researchResult(sessionId,'r_test_'+i));
     }
   } finally { db.close(); }
@@ -42,9 +43,18 @@ try {
   assert.equal(requests.length,before,'idle pages must stop polling');
   await click('加载更多会话');
   await page.getByText('研究条目0',{exact:true}).waitFor();
+  const list = page.locator('.session-browser:visible');
+  const top = await list.evaluate(el => { el.scrollTop = 200; return el.scrollTop; });
+  assert.ok(top > 0);
+  const rename = await post(api.base, '/api/sessions/'+oldest, {action:'rename',title:'已更新的条目0'});
+  assert.equal(rename.status,200);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.getByText('已更新的条目0',{exact:true}).waitFor();
+  assert.equal(await list.locator('.history-row').count(),31);
+  assert.equal(await list.evaluate(el=>el.scrollTop),top);
   const search=page.getByLabel('搜索会话');
   await search.fill('原始问题51');
-  await page.getByText('研究条目0',{exact:true}).waitFor({state:'hidden'});
+  await page.getByText('已更新的条目0',{exact:true}).waitFor({state:'hidden'});
   await page.getByText('研究条目30',{exact:true}).click();
   await click('加载更早的对话');
   await page.getByText('原始问题30',{exact:true}).waitFor();

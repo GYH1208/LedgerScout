@@ -17,12 +17,11 @@ import type {CompanySnapshot,SourceRef,Filing} from '../../equity-data/src/types
 import type {EquityConfig} from '../../equity-data/src/config.js';
 import type {DiscoveryStore} from './discovery-store.js';
 import type {EquityStore} from './equity-store.js';
-import {canReuseCompany,profileCache} from './equity-profile.js';
+import {discoveryProfile,profileCache} from './equity-profile.js';
 import {isFreshEquityData} from '../../equity-data/src/comparison.js';
 import {DiscoveryBudget,discoveryCode} from './discovery-runtime.js';
 
 export type DiscoveryAcquisitionOptions={job:DiscoveryJob;store:DiscoveryStore;equity:EquityStore;config:EquityConfig;fetch?:typeof fetch;signal?:AbortSignal;secrets?:string[];save:()=>void|Promise<void>};
-const fresh=(date:string,age:number)=>Number.isFinite(Date.parse(date))&&Date.now()-Date.parse(date)>=0&&Date.now()-Date.parse(date)<age;
 const sourceConfig=(s:OfficialSource)=>JSON.stringify([s.id,s.kind,s.url,s.allowedHosts,s.pathPrefix,s.maxPages??1]);
 const code=(e:unknown)=>{const message=e instanceof Error?e.message.replace(/^OFFICIAL_/,''):'';return discoveryCode(Error(message));};
 const stops=(e:unknown)=>/^(?:CANCELLED|HTTP_BUDGET|STAGE_DEADLINE|QUOTA_[A-Z_]+|RATE_LIMIT|RECORD_FAILED)$/.test(e instanceof Error?e.message.replace(/^OFFICIAL_/,''):'');
@@ -85,7 +84,6 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
   transport=new EquityTransport(config,{fetch:options.fetch,signal:budget.signal,quota,beforeRequest:hook,record:async value=>{
    const r=value as {provider?:string;endpoint?:string;symbol?:string;source?:string;body?:unknown;parameters?:{quarter?:string}};
    const symbol=r.symbol??activeSymbol,ref=await equity.evidence(symbol,`${r.provider??'provider'}:${r.endpoint??'response'}`,safe(value));refs.push(ref);
-   if(r.provider==='fmp'&&r.endpoint==='profile'&&r.symbol&&r.body)equity.setProfileRef(r.symbol,ref);
    if(r.provider==='sec'&&r.endpoint==='filing'&&r.source&&typeof r.body==='string')rawFilings.set(`${symbol}|${r.source}`,ref);
    if(r.provider==='alpha-vantage'&&r.parameters?.quarter&&r.body)rawTranscripts.set(`${symbol}|${r.parameters.quarter}`,ref);
    if(!budget.signal.aborted)await budget.settleHttp();
@@ -96,21 +94,21 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
    assertActive();activeSymbol=frozen.symbol;refs.length=0;
    try{
     let snapshot=await equity.company(frozen.symbol),filings:Filing[];
-    const profileRef=equity.profileRef(frozen.symbol);
-    if(snapshot && profileRef && isFreshEquityData(profileRef.fetchedAt) && await canReuseCompany(equity,snapshot)){
+    let profile=snapshot && isFreshEquityData(snapshot.fetchedAt) ? await discoveryProfile(equity,snapshot) : undefined;
+    if(snapshot && profile){
      if(snapshot.security.kind!=='common-stock'||snapshot.security.country!=='US'||snapshot.security.currency!=='USD')throw Error('INVALID_SECURITY_IDENTITY');
      const current=await transport.request('sec',`submissions/CIK${snapshot.security.cik}.json`,frozen.symbol);assertActive();filings=normalizeFilings(current,snapshot.security);
     }else{
      const raw=await provider.getCompany(frozen.symbol);assertActive();
+     if(frozen.cik&&frozen.cik.padStart(10,'0')!==raw.security.cik)throw Error('INVALID_SECURITY_IDENTITY');
      const financials=normalizeFinancials(raw.companyFacts,raw.security.industry);
      if(!raw.security.industry?.trim()){financials.industryExclusion='unclassified';financials.warnings.push('证券行业分类尚未核验，不提供普通公司比率比较。');}
      snapshot=safe({security:raw.security,...(raw.prices?{prices:raw.prices}:{}),financials,metrics:deriveMetrics(raw.security,financials,raw.prices,refs.map(r=>r.id)),filings:raw.filings.slice(0,30),sourceRefs:[...refs],fetchedAt:new Date().toISOString(),warnings:raw.warnings});
      await equity.saveCompany(snapshot);filings=raw.filings;
+     profile=await discoveryProfile(equity,snapshot);
     }
     if(frozen.cik&&frozen.cik.padStart(10,'0')!==snapshot.security.cik)throw Error('INVALID_SECURITY_IDENTITY');
     const member:DiscoveryMember={...structuredClone(frozen),cik:snapshot.security.cik,name:snapshot.security.name,verification:'verified'};updated.set(member.symbol,member);
-    const currentProfileRef=equity.profileRef(member.symbol),proof=currentProfileRef?await equity.readEvidence(currentProfileRef.id):undefined;
-    const profile=Array.isArray(proof?.data.body)?proof!.data.body[0]:undefined;
     let website:URL|undefined;
     if(profile?.symbol===member.symbol&&String(profile.cik).padStart(10,'0')===member.cik&&typeof profile.website==='string')try{const parsed=new URL(profile.website);if(['http:','https:'].includes(parsed.protocol)&&!parsed.username&&!parsed.password&&!parsed.port)website=parsed;}catch{}
     if(website)member.website=website.href;
@@ -161,7 +159,7 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
     let homepageLinks:{url:string;label:string}[]|undefined;
     const readIssuer=async(source:OfficialSource)=>{
      assertActive();
-     const cached=source.kind==='pdf'&&source.verification==='verified'?previous.find(d=>d.url===source.url&&d.cik===member.cik&&d.form==='PDF'&&d.rawEvidenceId&&fresh(d.fetchedAt,86400000)):undefined;
+     const cached=source.kind==='pdf'&&source.verification==='verified'?previous.find(d=>d.url===source.url&&d.cik===member.cik&&d.form==='PDF'&&d.rawEvidenceId&&isFreshEquityData(d.fetchedAt)):undefined;
      if(cached){
       const partial=cached.warnings.some(w=>/truncat|not indexed/i.test(w));
       add(member.symbol,source.id,source.url,partial?'partial':'unchanged',[cached.id],partial?'复用已保存的 PDF 正文，部分页面或文字未编入索引。':'复用 24 小时内已保存的官方 PDF 正文。');
@@ -221,7 +219,7 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
      assertActive();
      if(previous.some(d=>d.cik===member.cik&&d.sourceKind==='issuer'&&d.form==='PDF'&&d.period===quarter))continue;
      const sourceId=`alpha-vantage:${quarter}`,url=alphaTranscriptUrl(member.symbol,quarter);
-     const cached=previous.find(d=>d.url===url&&d.cik===member.cik&&d.sourceKind==='alpha-vantage'&&fresh(d.fetchedAt,86400000));
+     const cached=previous.find(d=>d.url===url&&d.cik===member.cik&&d.sourceKind==='alpha-vantage'&&isFreshEquityData(d.fetchedAt));
      if(cached){add(member.symbol,sourceId,url,'unchanged',[cached.id],'复用 24 小时内已保存的电话会正文。');continue;}
      if(alphaStopped||bodies>=2){add(member.symbol,sourceId,url,'not-checked',[],alphaStopped?`本轮已停止请求 Alpha Vantage：${alphaStopped}。`:'已达到每公司两份新正文上限。');continue;}
      bodies++;

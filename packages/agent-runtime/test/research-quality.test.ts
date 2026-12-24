@@ -183,6 +183,24 @@ test('shrinking long prior answers keeps both ends intact without consuming extr
   assert.ok(Buffer.byteLength(snippets.at(-1)!) < 200);
 });
 
+test('drops optional history before shortening already read evidence on a follow-up', async t => {
+  const outputDirectory = await directory(t);
+  const prior = await runResearch({ input:'比较', texts, outputDirectory, request });
+  const follow = await runResearch({
+    input:'核对价格', sessionId:prior.sessionId, outputDirectory,
+    counter: async messages => {
+      const user = JSON.parse(messages.find(m=>m.role==='user')!.content);
+      const overflow = user.previousResearch && messages.some(m=>m.role==='tool');
+      return { tokens:overflow ? 11000 : 2000, method:'local_tokenizer', encoding:'test', revision:'1' };
+    },
+    request,
+  });
+  assert.equal(follow.task.status, 'completed');
+  assert.equal(follow.citedEvidenceIds.length, 2);
+  assert.equal(follow.task.budget.models, 2);
+  assert.match(follow.warnings.join(''), /历史对话/);
+});
+
 test('absolute fragment numbers stay scoped to the selected authorized material', async () => {
   const cp = checkpoint();
   const { sources, evidence } = createTextEvidence(cp.task.sessionId, [...texts, ...texts], new Date());

@@ -49,7 +49,11 @@ function reportBlocks(run, status) {
     add('source', refs.get(e.id) + ' ' + source.title + ' · ' + location + ' · 字符 ' + (charStart + 1) + '–' + charEnd);
     add('quote', e.text);
     add('note', '证据 ' + e.id + ' · 快照版本 ' + source.revision + ' · 保存时间 ' + source.fetchedAt);
-    if (source.url) add('note', '来源 ' + source.url);
+    if (source.web) {
+      const provider = source.web.provider === 'wiki' ? '中文维基百科' : 'Brave';
+      add('note', provider + ' · 检索时间 ' + source.web.retrievedAt + ' · 摘录可能经过编辑');
+      add('note', '原始网址 ' + source.web.url);
+    } else if (source.url) add('note', '来源 ' + source.url);
     add('note', '快照 SHA-256 ' + source.hash);
     if (source.fileHash) add('note', '原文件 SHA-256 ' + source.fileHash);
   }

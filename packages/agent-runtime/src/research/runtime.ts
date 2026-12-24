@@ -330,9 +330,10 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
           let fitted = await fit(request.messages);
           const shorter = fitted ? undefined : shorterHistory(request.messages);
           if (!fitted && shorter) fitted = await fit(shorter.reduced);
-          if (!fitted && shorter && !readIds.size) {
+          if (!fitted && shorter) {
             fitted = await fit(shorter.omitted);
-            if (fitted) result.warnings.push('上下文容量有限，本轮提问未带入历史对话。');
+            const warning = '上下文容量有限，部分请求未带入历史对话。';
+            if (fitted && !result.warnings.includes(warning)) result.warnings.push(warning);
           }
           if (!fitted && readIds.size) {
             // Keep original tool records in the checkpoint. The final call sees only

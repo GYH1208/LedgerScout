@@ -128,6 +128,7 @@ try {
   await page.getByRole('button', { name: /材料1 · 段落1/ }).click();
   await page.locator('.research-evidence-text').waitFor();
   assert.equal(await page.locator('.research-evidence-text').textContent(), '甲方案10元。');
+  await page.getByText(/原始网址 .*curid=123/).waitFor();
   await page.screenshot({ path: join(output, 'research-desktop.png') });
   await page.getByRole('button', { name: '关闭证据' }).click();
   await page.reload();

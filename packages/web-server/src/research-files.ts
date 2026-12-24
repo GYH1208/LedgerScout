@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
-import type { TextInput } from '@ledgerscout/agent-runtime';
+import { validWebOrigin, type TextInput } from '@ledgerscout/agent-runtime';
 import { extractOfficialPdfText } from '../../equity-data/src/pdf-text.js';
 import { summarizeTables, type ParsedUpload } from './research-table.js';
 
@@ -61,10 +61,11 @@ export async function importMaterials(
       !item ||
       typeof item.title !== 'string' ||
       typeof item.text !== 'string' ||
-      Object.keys(item).some((k) => k !== 'title' && k !== 'text')
+      (item.web !== undefined && !validWebOrigin(item.web)) ||
+      Object.keys(item).some((k) => k !== 'title' && k !== 'text' && k !== 'web')
     )
       throw new MaterialError('文本材料格式无效。');
-    result.push({ title: item.title, text: item.text });
+    result.push({ title: item.title, text: item.text, ...(item.web ? {web:item.web} : {}) });
   }
   let total = 0;
   for (const item of files) {

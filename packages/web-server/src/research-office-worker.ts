@@ -5,6 +5,7 @@ import { parse } from 'csv-parse/sync';
 import { SaxesParser } from 'saxes';
 import yauzl from 'yauzl';
 import type { Cell, Row, Sheet, ParsedUpload } from './research-table.js';
+import { numberFormat, type NumberFormat } from './research-number-format.ts';
 
 // Runs once per file in an isolated worker. Only XML parts in this allowlist
 // are ever inflated. Neither package paths nor relationships are opened as URLs.
@@ -168,20 +169,15 @@ function readStrings(xml?: string) {
 
 function readFormats(xml?: string) {
   const custom = new Map<string, string>();
-  const formats: string[] = [];
+  const formats: NumberFormat[] = [];
+  const compiled = new Map<string, NumberFormat>();
   if (xml) readXml(xml, 'styleSheet', {
     open(tag, a, parent) {
       if (tag === 'numFmt' && a.numFmtId) custom.set(a.numFmtId, a.formatCode ?? '');
       if (tag !== 'xf' || parent !== 'cellXfs') return;
       const id = a.numFmtId ?? '0';
-      // Skip literals, spacing/fill characters and directives like [Red] or
-      // [$USD-409]. Elapsed-time tokens such as [h] are significant.
-      const code = custom.get(id)?.replace(/"[^"]*"|[\\_*].|\[[^\]]*\]/g,
-        token => /^\[(?:h{1,2}|m{1,2}|s{1,2})\]$/i.test(token) ? token : '') ?? '';
-      if (/^(1[4-9]|2[0-2]|2[7-9]|3[0-6]|4[5-7]|5[0-8])$/.test(id) || /[ymdhs]/i.test(code))
-        formats.push('日期时间序号');
-      else if (id === '9' || id === '10' || code.includes('%')) formats.push('百分比原值');
-      else formats.push('');
+      if (!compiled.has(id)) compiled.set(id, numberFormat(id, custom.get(id)));
+      formats.push(compiled.get(id)!);
     },
   });
   return formats;
@@ -195,13 +191,13 @@ function coordinates(address: string) {
   return { row: Number(ref[2]), column };
 }
 
-function readSheet(xml: string | undefined, strings: string[], formats: string[]): Row[] {
+function readSheet(xml: string | undefined, strings: string[], formats: NumberFormat[]): Row[] {
   const rows: Row[] = [];
   const hidden = new Set<number>();
   const derived = new Set<number>();
   let rangeCells = 0;
   let index = 0, cells: Cell[] = [], skip = false, col = -1;
-  let type = '', value = '', formula = false, format = '', phonetic = false;
+  let type = '', value = '', formula = false, style = 0, phonetic = false;
   readXml(xml, 'worksheet', {
     open(tag, a, parent) {
       if (tag === 'col' && /^(1|true)$/.test(a.hidden ?? '')) {
@@ -227,7 +223,7 @@ function readSheet(xml: string | undefined, strings: string[], formats: string[]
         } else col++;
         limit(col < 64);
         value = ''; type = a.t ?? 'n'; formula = derived.has(index * 64 + col);
-        format = formats[Number(a.s ?? 0)] ?? '';
+        style = Number(a.s ?? 0);
       }
       if (tag === 'f') {
         formula = true;
@@ -256,7 +252,11 @@ function readSheet(xml: string | undefined, strings: string[], formats: string[]
         check(/^\d+$/.test(value) && strings[Number(value)] !== undefined);
         cells[col] = { value: strings[Number(value)]! };
       } else if (type === 'b') cells[col] = { value: value === '1' ? 'TRUE' : 'FALSE' };
-      else if (type === 'n' && format && value) cells[col] = { value: format + ' ' + value };
+      else if (type === 'n' && value) {
+        const format = formats[style]?.(value) ?? (style === 0 ? '' : '格式未识别');
+        if (format === '格式未识别') warnings.add('部分单元格的数字格式无法判定，保留原值但未计入统计。');
+        cells[col] = format ? { value: format + ' ' + value } : { value, numeric: true };
+      }
       else cells[col] = { value, numeric: type === 'n' };
     },
   });

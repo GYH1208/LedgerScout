@@ -84,6 +84,11 @@ export function ResearchMaterials({ materials, setMaterials, files, setFiles, bu
             value={m.text}
             onChange={(e) => update(i, 'text', e.target.value)}
           />
+          {m.web && <div className="material-note full-address">
+            报告将保留原始检索来源 {m.web.url}
+            <button type="button" className="text-action" disabled={busy}
+              onClick={() => update(i, 'web', undefined)}>取消来源关联</button>
+          </div>}
           {(materials.length > 1 || files.length > 0) && (
             <button
               className="text-action"

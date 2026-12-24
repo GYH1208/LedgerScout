@@ -9,6 +9,7 @@ import {
   integer,
   recentTurnLimit,
   validResearchId,
+  validWebOrigin,
   validateTask,
   type Source,
   type Evidence,
@@ -37,6 +38,7 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
       !validResearchId(s.id, 'src') ||
       s.sessionId !== sessionId ||
       (s.kind !== 'user_text' && !fileKinds.includes(s.kind)) ||
+      (s.web !== undefined && (s.kind !== 'user_text' || !validWebOrigin(s.web))) ||
       s.revision !== 1 ||
       typeof s.title !== 'string' ||
       s.title.length > 100 ||

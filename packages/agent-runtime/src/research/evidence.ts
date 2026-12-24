@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { compile } from '@earendil-works/pi-schema';
 import type { RuntimeTool } from '../types.js';
-import { validResearchId, type Source, type Evidence, type Task, type TextInput } from './contracts.js';
+import { validResearchId, validWebOrigin, type Source, type Evidence, type Task, type TextInput } from './contracts.js';
 export const hashText = (value: string) => createHash('sha256').update(value).digest('hex');
 export const evidenceInputSchema = {
   type: 'object',
@@ -29,10 +29,14 @@ export const evidenceResultSchema = {
 export const maxMaterialBytes = 512 * 1024;
 export const maxChunks = 1200;
 export function contentHash(
-  source: Pick<Source, 'kind' | 'fileHash'>,
+  source: Pick<Source, 'kind' | 'fileHash' | 'web'>,
   paragraphs: string[],
   pages: number[],
 ) {
+  if (source.web) {
+    const { provider, url, retrievedAt } = source.web;
+    return hashText(JSON.stringify(['web', provider, url, retrievedAt, paragraphs]));
+  }
   return source.kind === 'user_text'
     ? hashText(paragraphs.join('\n\n'))
     : hashText(JSON.stringify([source.kind, source.fileHash, paragraphs, pages]));
@@ -59,6 +63,7 @@ export function createTextEvidence(
     )
       throw Error('Empty or invalid text material');
     const file = input.file;
+    if (input.web !== undefined && (file || !validWebOrigin(input.web))) throw Error('Invalid web source');
     if (!file && (pasted += Buffer.byteLength(input.text)) > 16000)
       throw Error('Text materials exceed 16000 bytes');
     const paragraphs: string[] = [],
@@ -87,6 +92,7 @@ export function createTextEvidence(
       fetchedAt: now.toISOString(),
       hash: '',
       revision: 1,
+      ...(input.web ? { web: { ...input.web } } : {}),
       ...(file ? { fileHash: file.fileHash, warnings: file.warnings } : {}),
     };
     source.hash = contentHash(source, paragraphs, pages);

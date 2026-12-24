@@ -47,6 +47,29 @@ test('XLSX colors and currencies keep amounts numeric while dates, durations and
   assert.match(sheet!.text, /日期时间序号 45555"/);
 });
 
+test('XLSX selects a numeric section per value and flags unsupported mixed formats', async () => {
+  const book = archive({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="费用" r:id="r1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/styles.xml': '<styleSheet><numFmts>' +
+      '<numFmt numFmtId="164" formatCode="[&gt;=1]#,##0.00;[&lt;1]0.00%"/>' +
+      '<numFmt numFmtId="165" formatCode="0&quot;;%&quot;;[Red]0%;yyyy;@"/>' +
+      '<numFmt numFmtId="166" formatCode="[&gt;bad]0;0%"/>' +
+      '</numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>',
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row><c t="inlineStr"><is><t>金额</t></is></c></row>' +
+      '<row><c s="1"><v>1250</v></c><c s="2"><v>5</v></c></row>' +
+      '<row><c s="1"><v>0.2</v></c><c s="2"><v>-1</v></c></row>' +
+      '<row><c><v>100</v></c><c s="2"><v>0</v></c><c s="3"><v>55</v></c></row></sheetData></worksheet>',
+  });
+  const [sheet] = await read(upload('混合.xlsx', book));
+  assert.match(sheet!.text, /A列 .*数值 2，缺失 0，其他 1，合计 1350/);
+  assert.match(sheet!.text, /B列 .*数值 1，缺失 0，其他 2，合计 5/);
+  assert.match(sheet!.text, /百分比原值 0.2/);
+  assert.match(sheet!.text, /日期时间序号 0/);
+  assert.match(sheet!.text, /C列 .*数值 0/);
+  assert.match(sheet!.file!.warnings.join(''), /格式/);
+});
+
 test('DOCX and XLSX round-trip through the same material hashes as historical snapshots', async () => {
   const doc = archive({
     'word/document.xml': '<w:document xmlns:w="word"><w:body><w:p><w:r><w:t>摘要 &amp; </w:t></w:r>' +

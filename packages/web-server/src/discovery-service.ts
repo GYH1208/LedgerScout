@@ -12,9 +12,10 @@ import {DiscoveryStore} from './discovery-store.js';
 import {newDiscoveryJob,runDiscoveryTask,validateCitations,discoveryCode} from './discovery-runtime.js';
 import {refreshDiscoverySources} from './discovery-acquisition.js';
 import {compareSnapshots,validateThesis} from './discovery-theses.js';
+import {providerSecrets} from './provider-secrets.js';
 
 export class DiscoveryHttpError extends Error{constructor(readonly status:number,message:string){super(message);}}
-type Options={directory:string;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean};
+type Options={directory:string;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean;secrets?:()=>string[]};
 function fail(status:number,message:string):never{throw new DiscoveryHttpError(status,message);}
 const only=(body:Record<string,unknown>,keys:string[])=>{if(Object.keys(body).some(k=>!keys.includes(k)))fail(400,'不支持的发现请求字段');};
 const symbols=(value:unknown,max:number):string[]=>{
@@ -29,12 +30,7 @@ function latestDocuments(documents:DiscoveryDocument[]):DiscoveryDocument[]{
 export function createDiscoveryService(options:Options){
   const store=new DiscoveryStore(options.directory),equity=options.equity;
   const config=options.config??loadEquityConfig,modelConfig=options.modelConfig??loadRuntimeConfig;
-  const secrets=()=>{
-    const values:string[]=[];
-    try{const c=config();values.push(c.fmpKey,c.twelveDataKey??'',c.alphaVantageKey??'',c.secUserAgent);}catch{}
-    try{values.push(modelConfig().key);}catch{}
-    return values.filter(Boolean);
-  };
+  const secrets=options.secrets ?? (()=>providerSecrets([options.modelConfig],options.config));
   const safe=<T>(v:T)=>redact(v,secrets()) as T;
   let active:{job:DiscoveryJob;controller:AbortController;task:Promise<void>}|undefined,accepting=false,closed=false;
   if(!store.universe().version){

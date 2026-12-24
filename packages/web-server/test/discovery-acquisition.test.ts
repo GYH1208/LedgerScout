@@ -25,7 +25,11 @@ async function fixture(fn:(v:{store:DiscoveryStore;equity:EquityStore;config:Equ
  const dir=await mkdtemp(join(tmpdir(),'discovery-acquire-'));const store=new DiscoveryStore(dir),equity=new EquityStore(dir);
  const config:EquityConfig={fmpKey:'offline-secret',secUserAgent:'LedgerScout research@offline.org',timeoutMs:5000,maxRetries:0,dailyLimit:200,outputDirectory:dir};
  const members:DiscoveryMember[]=symbols.map(symbol=>({symbol,themes:['workflow'],verification:'pending',sources:structuredClone(sources)}));store.setUniverse(members,0);
- try{for(const symbol of symbols){await equity.saveCompany(snapshot(symbol));const ref=await equity.evidence(symbol,'fmp:profile',{body:profile(symbol)});equity.setProfileRef(symbol,ref);}await fn({store,equity,config,members});}
+ try{for(const symbol of symbols){
+  await equity.saveCompany(snapshot(symbol));
+  const ref=await equity.evidence(symbol,'fmp:profile',{symbol,provider:'fmp',endpoint:'profile',status:200,fetchedAt:new Date().toISOString(),body:profile(symbol)});
+  equity.setProfileRef(symbol,ref);
+ }await fn({store,equity,config,members});}
  finally{store.close();equity.close();await rm(dir,{recursive:true,force:true});}
 }
 
@@ -129,6 +133,18 @@ test('discovery refresh replaces a stale FMP response even when the snapshot and
  const ref=(await equity.company('AAA'))!.sourceRefs.find(r=>r.source==='fmp:profile')!;
  assert.notEqual(ref.id,old.id);
  assert.equal((await equity.readEvidence(ref.id)).data.body[0].marketCap,2500);
+}));
+
+test('discovery uses the verified issuer website even when a later rejected attempt updated the legacy pointer',()=>fixture(async({store,equity,config,members})=>{
+ const raw={symbol:'AAA',provider:'fmp',endpoint:'profile',status:200,fetchedAt:new Date().toISOString()};
+ const ref=await equity.evidence('AAA','fmp:profile',{...raw,body:profile('AAA')});
+ await equity.saveCompany({...snapshot('AAA'),sourceRefs:[ref]});
+ const invalid=await equity.evidence('AAA','fmp:profile',{...raw,body:[{...profile('AAA')[0],companyName:'',website:'https://wrong.example.org'}]});
+ equity.setProfileRef('AAA',invalid);
+ const job=newDiscoveryJob('refresh',{universeVersion:1,members,companies:[],question:''});
+ await refreshDiscoverySources({job,store,equity,config,save:()=>store.saveJob(job),fetch:async input=>
+  String(input).includes('submissions')?Response.json(submission('AAA')):new Response(body)});
+ assert.equal(store.universe().members[0]?.website,'https://www.issuer.example.com/');
 }));
 
 test('fresh company/profile caches still check current submissions and retain SEC body beyond TOC and 30k',()=>fixture(async({store,equity,config,members})=>{

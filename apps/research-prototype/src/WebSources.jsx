@@ -39,7 +39,8 @@ export function WebSources({ materials, setMaterials, files, busy, notify, pendi
     const text = ['来源 '+row.url, '检索时间 '+preview.fetchedAt+'（搜索摘录，非全文）',row.excerpt].join('\n');
     const bytes = new TextEncoder().encode([text,...current.map(m=>m.text)].join('')).length;
     if (bytes>16000) return setError('加入后会超过粘贴文本的 16000 字节上限，请先精简现有材料。');
-    setMaterials([...current,{title,text}]);
+    const web = { url:row.url, provider:preview.provider, retrievedAt:preview.fetchedAt };
+    setMaterials([...current,{title,text,web}]);
     details.current.open = false;
     setError('');
     notify('已加入网页摘录，请核对后提交');
@@ -65,7 +66,7 @@ export function WebSources({ materials, setMaterials, files, busy, notify, pendi
       <a href={row.url} target="_blank" rel="noreferrer noopener">{row.title} <ArrowSquareOut size={13}/></a>
       <small>{new URL(row.url).hostname}</small>
       <p>{row.excerpt}</p>
-      <button type="button" onClick={()=>add(row)} disabled={busy||materials.some(m=>m.text.includes(row.url))}>加入材料</button>
+      <button type="button" onClick={()=>add(row)} disabled={busy||materials.some(m=>m.web?.url===row.url||m.text.includes(row.url))}>加入材料</button>
     </article>)}
   </details>;
 }
