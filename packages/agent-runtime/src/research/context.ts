@@ -91,6 +91,79 @@ export function shorterHistory(messages: ChatMessage[]) {
   return { context, reduced: replace(context), omitted: replace(undefined) };
 }
 
+/** Provider view only. Stored replies retain hashes, exact locations and replay information. */
+export function modelView(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((m) => {
+    if (m.role !== 'tool') return m;
+    const result = JSON.parse(m.content);
+    if (!Array.isArray(result.records)) return m;
+    const records = result.records.map((e: Evidence) => ({
+      id: e.id,
+      sourceId: e.sourceId,
+      paragraph: e.locator.start,
+      page: e.locator.page,
+      text: e.text,
+    }));
+    return { ...m, content: JSON.stringify({ ...result, records }) };
+  });
+}
+
+/** Replace only complete, older batches in the provider view. Keep the last
+ * assistant/tool group intact, so the next cursor and pending question survive. */
+export function rollingView(messages: ChatMessage[], rows: Evidence[], cap: number) {
+  let boundary = messages.length - 1;
+  while (boundary >= 0 && !(messages[boundary]!.role === 'assistant' && messages[boundary]!.toolCalls?.length))
+    boundary--;
+  if (boundary < 0) return;
+  const prefix = messages.slice(0, boundary);
+  if (!prefix.some((m) => m.role === 'tool')) return;
+  const user = prefix.find((m) => m.role === 'user'),
+    system = prefix.find((m) => m.role === 'system');
+  if (!user || !system) return;
+  const latest = messages.slice(boundary);
+  const keep = new Set(
+    latest.flatMap((m) =>
+      m.role === 'tool' ? (JSON.parse(m.content).records ?? []).map((e: Evidence) => e.id) : [],
+    ),
+  );
+  const earlier = rows.filter((e) => !keep.has(e.id));
+  if (!earlier.length) return;
+  // Preserve the link to the exact stored evidence even when the text is shortened.
+  const info = JSON.parse(user.content);
+  const sources = Array.from(new Set(rows.map((e) => e.sourceId)));
+  const notes = readExcerpts(messages, earlier, cap).map((e) => [
+    e.id,
+    sources.indexOf(e.sourceId),
+    e.page ?? e.paragraph,
+    e.text,
+  ]);
+  const matches = prefix
+    .filter((m) => m.role === 'tool' && m.name === 'web_search')
+    .flatMap((m) => JSON.parse(m.content).matches ?? []);
+  const input = {
+    ...info,
+    previousResearch: undefined,
+    sourceIndex: sources,
+    readNotes: notes,
+    ...(matches.length
+      ? {
+          webResults: matches.map(({ index, title }: { index: number; title: string }) => [
+            index,
+            title.slice(0, 20),
+          ]),
+        }
+      : {}),
+  };
+  return [
+    {
+      ...system,
+      content: system.content + ' readNotes为已读节选数组[id,来源下标,页或段,原文]，仅据可见内容判断。',
+    },
+    { ...user, content: JSON.stringify(input) },
+    ...latest,
+  ];
+}
+
 export function readExcerpts(messages: ChatMessage[], rows: Evidence[], cap: number) {
   const queries = new Map<string, string[]>();
   for (const message of messages) {

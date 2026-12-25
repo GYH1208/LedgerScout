@@ -1,3 +1,4 @@
+import { ResearchPlan } from './ResearchDepth.jsx';
 import { ResearchExport } from './ResearchExport.jsx';
 import './research-result.css';
 
@@ -32,6 +33,7 @@ export function ResearchResult({ run, onEvidence, resume, busy }) {
             : '引用仅对应整篇回答，未逐条关联结论。'}</span>
         )}
       </div>
+      <ResearchPlan task={run.task}/>
       <section className="live-answer-text">
         {run.claims?.length ? run.claims.map((claim, i) => {
           const ids = claim.evidenceIds.filter((id) => citations.has(id));

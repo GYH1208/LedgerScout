@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
 import { redact } from '@ledgerscout/chain-data';
 import { researchWeb } from './research-web.js';
+import { isDepth } from '../../agent-runtime/src/research/planning.js';
 import { validGrant } from '../../agent-runtime/src/research/web-tools.js';
 import { importMaterials, MaterialError } from './research-files.js';
 import { searchKey, searchSources, SearchError, type SearchOptions } from './research-search.js';
@@ -149,8 +150,10 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       const hasOrigins = kind === 'research' && Array.isArray(body.texts) && body.texts.some(t=>t?.web);
       const metaBytes=attachments?Buffer.byteLength(JSON.stringify({...body,files:undefined})):bytes;
       if(metaBytes>(kind==='research'&&body.texts!==undefined?(hasOrigins?27200:24000):16384))throw new HttpError(413,'请求过大');
-      if(Object.keys(body).some(k=>!['question','sessionId','resumeRunId','kind','texts','files','web'].includes(k)))throw new HttpError(400,'不支持的请求字段');
+      if(Object.keys(body).some(k=>!['question','sessionId','resumeRunId','kind','texts','files','web','depth'].includes(k)))throw new HttpError(400,'不支持的请求字段');
       const {question,sessionId,resumeRunId}=body,resume=resumeRunId!==undefined;
+      const depth=body.depth;
+      if(depth!==undefined&&(kind!=='research'||resume||!isDepth(depth)))throw new HttpError(400,'研究深度仅适用于新一轮通用研究，恢复沿用原预算。');
       const web=body.web;
       if(web!==undefined&&(kind!=='research'||resume||!validGrant(web)))throw new HttpError(400,'联网授权需指定搜索服务和独立关键词');
       if(sessionId!==undefined&&!validId(sessionId,'s')||resumeRunId!==undefined&&!validId(resumeRunId,'r'))throw new HttpError(400,'无效的会话或运行 ID');
@@ -206,7 +209,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
           };
           const common={input:resume?'':String(question).trim(),sessionId:accepted.sessionId,...(resume?{resumeRunId:String(resumeRunId)}:{}),outputDirectory:base,signal:controller.signal,secrets:secretValues,onEvent};
           await dispatchTask<void>(kind,{research:async()=>{
-            const result=await(options.runResearch??runResearch)({...common,...(web?{web}:{}),webReader:researchWeb(options.search??{},secretValues),...(materials?{texts:materials}:{}),request:options.runResearch?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
+            const result=await(options.runResearch??runResearch)({...common,...(depth?{depth}:{}),...(web?{web}:{}),webReader:researchWeb(options.search??{},secretValues),...(materials?{texts:materials}:{}),request:options.runResearch?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
             if(allowWrites)db.finishResearch(accepted.jobId,redact(result,secretValues) as ResearchResult);
           },ethereum:async()=>{
             const result=await(options.run??runAgent)({...common,fastBalance:!options.run||!capabilities.configured.deepseek,config:config.chain,request:options.run||direct?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});

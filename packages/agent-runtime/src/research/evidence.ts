@@ -199,7 +199,7 @@ export function createEvidenceTools(task: Task, evidence: Evidence[]): RuntimeTo
     {
       name: 'research_read_evidence',
       description:
-        '读取已授权文本。query按原文关键词检索，忽略大小写。跨片段时须引用两侧原文。page限定PDF页码。每次最多2片段，按nextCursor继续。或用fragment直读本材料的单个片段（从1开始，不与query、page、cursor混用）。引用返回的证据id。',
+        '按来源读两段，query匹配原词，page限PDF，cursor续读。fragment单独定位片段，起始为1。',
       parameters: evidenceInputSchema,
       execute: async (args, _callId, signal) => {
         signal?.throwIfAborted();

@@ -4,7 +4,15 @@ import { raceSignal, redact } from '@ledgerscout/chain-data';
 import { providerIssue } from '../access.js';
 import { runPi } from '../engine/pi.js';
 import { fitContextAsync } from '../context.js';
-import { defaultLimits } from '../limits.js';
+import {
+  ceilings,
+  planPrompt,
+  planResearch,
+  reviewTargets,
+  toolsForStage,
+  updateProgress,
+  type Depth,
+} from './planning.js';
 import type { ChatMessage, EngineEvent, RequestModel, TokenCounter, RuntimeTool } from '../types.js';
 import {
   object,
@@ -27,11 +35,12 @@ import { tableTools } from './table-tools.js';
 import { validGrant, webTools, type WebReader } from './web-tools.js';
 import { createRegistry } from './registry.js';
 import { ResearchStore } from './store.js';
-import { readExcerpts, recentContext, shorterHistory } from './context.js';
+import { modelView, rollingView, readExcerpts, recentContext, shorterHistory } from './context.js';
 import { readReport } from './report.js';
 import { BudgetController, BudgetError } from './budget.js';
 export type ResearchOptions = {
   input: string;
+  depth?: Depth;
   web?: import('./contracts.js').WebGrant;
   webReader?: WebReader;
   texts?: TextInput[];
@@ -81,11 +90,13 @@ export async function runResearch(options: ResearchOptions): Promise<ResearchRes
 async function execute(options: ResearchOptions, sessionId: string): Promise<ResearchResult> {
   const store = new ResearchStore(options.outputDirectory, sessionId);
   const saved = options.resumeRunId ? await store.loadCheckpoint(options.resumeRunId) : undefined;
-  const limits = { ...defaultLimits, ...options.limits };
+  if (saved && options.depth !== undefined) throw Error('Resuming keeps original research depth');
+  const depth = saved ? saved.task.depth : options.depth === undefined ? 'standard' : options.depth;
+  const limits = { ...ceilings(depth), ...options.limits };
   if (saved)
     for (const k of Object.keys(limits) as (keyof BudgetLimits)[])
       limits[k] = Math.min(limits[k], saved.task.limits[k]);
-  const budget = new BudgetController(limits, saved?.task.budget),
+  const budget = new BudgetController(limits, saved?.task.budget, depth),
     runId = `r_${randomUUID()}`;
   const safe = <T>(v: T): T => redact(v, options.secrets ?? []) as T;
   const previous =
@@ -109,16 +120,14 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         version: 1 as const,
         id: `t_${randomUUID()}`,
         sessionId,
+        depth,
         goal: safe(options.input.trim()),
         sourceIds: material.sources.map((s) => s.id),
         allowedCapabilities: ['text',...(cross?['documents']:[]),...(tables?['tables']:[]),...(web?['web']:[])],
         ...(web?{web}:{}),
         resourceIds: material.sources.map((s) => s.id),
         expectedOutputs: ['answer'],
-        steps: ['understand', 'collect', 'verify', 'report'].map((name) => ({
-          name,
-          status: 'pending' as 'pending' | 'running' | 'completed' | 'skipped',
-        })),
+        steps: planResearch(options.input, material.sources, !!web, depth ?? 'standard'),
         status: 'running' as const,
         limits,
         budget: budget.snapshot(),
@@ -132,9 +141,11 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
     task,
     ...material,
     messages: saved?.messages ?? [
-      { role: 'system', content: prompt +
-        (tables?' 表格优先用inspect_table、query_table复算，引用结果ID。':'')+
-        (web?' 本轮已授权联网，先调用web_search，再用read_webpage获取正文。未读网页正文不得据摘要作答。':'') },
+      {
+        role: 'system',
+        content: planPrompt(task, material.sources, material.evidence) +
+          (history ? ' 历史仅作指代，按原片段重新核验。' : ''),
+      },
       {
         role: 'user',
         content: JSON.stringify({
@@ -310,6 +321,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       cp.pending = undefined;
       completed.set(callId, value);
       if (object(value) && Array.isArray(value.records)) for (const e of value.records) readIds.add(e.id);
+      updateProgress(task, material.evidence, material.sources, readIds, 'collect');
       cp.messages.push({ role: 'tool', name: tool.name, callId, content: JSON.stringify(value) });
       await save();
       record('tool_finished', { name: tool.name });
@@ -328,7 +340,8 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       result.answer = '请上传文件或粘贴需要研究的文本材料，并说明要摘要或比较的问题。';
     } else {
       signal.throwIfAborted();
-      for (const step of task.steps) step.status = step.name === 'understand' ? 'completed' : 'pending';
+      updateProgress(task, material.evidence, material.sources, readIds, 'collect');
+      record('research_plan', { name: task.steps.map((s) => s.name).join(',') });
       // Complete only unresolved read calls from the saved assistant batch. Never rerun a completed call.
       const assistant = [...cp.messages].reverse().find((m) => m.role === 'assistant' && m.toolCalls?.length);
       if (saved && assistant)
@@ -349,7 +362,8 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         shouldFinalize: () => finalize || budget.mustFinalize(),
         request: async (request) => {
           signal.throwIfAborted();
-          const fit = (messages: ChatMessage[], selected = request.tools) =>
+          const stageTools = toolsForStage(request.tools, cp);
+          const fit = (messages: ChatMessage[], selected = stageTools) =>
             fitContextAsync(messages, limits.maxContextBytes, {
               tools: selected,
               maxTokens: limits.maxContextTokens - limits.reservedOutputTokens,
@@ -359,26 +373,56 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
               if (error instanceof Error && error.message.startsWith('CONTEXT_TOO_LARGE')) return undefined;
               throw error;
             });
-          let fitted = await fit(request.messages);
+          const visible = modelView(request.messages);
+          let fitted = await fit(visible);
+          // Leave room for one more passage before paying for another tool decision.
+          if (
+            fitted &&
+            readIds.size &&
+            stageTools.length &&
+            fitted.measurement.bytes + Math.min(1800, limits.maxContextBytes * 0.3) > limits.maxContextBytes
+          )
+            fitted = undefined;
           // After the model has chosen a result, keep the index and title but
           // free the discovery snippets. They were never citable evidence.
-          if(!fitted&&web&&request.messages.some(m=>m.role==='tool'&&m.name==='read_webpage')){
-            const reduced=request.messages.map(m=>{
-              if(m.role!=='tool'||m.name!=='web_search')return m;
-              const value=JSON.parse(m.content);
-              if(!Array.isArray(value.matches))return m;
-              const matches=value.matches.map(({index,host,title}:{index:number;host:string;title:string})=>
-                ({index,host,title:title.slice(0,20)}));
-              return {...m,content:JSON.stringify({...value,matches})};
+          if (!fitted && web && request.messages.some((m) => m.role === 'tool' && m.name === 'read_webpage')) {
+            const reduced = visible.map((m) => {
+              if (m.role !== 'tool' || m.name !== 'web_search') return m;
+              const value = JSON.parse(m.content);
+              if (!Array.isArray(value.matches)) return m;
+              const matches = value.matches.map(
+                ({ index, host, title }: { index: number; host: string; title: string }) => ({
+                  index,
+                  host,
+                  title: title.slice(0, 20),
+                }),
+              );
+              return { ...m, content: JSON.stringify({ ...value, matches }) };
             });
-            fitted=await fit(reduced);
+            fitted = await fit(reduced);
           }
-          const shorter = fitted ? undefined : shorterHistory(request.messages);
+          const shorter = fitted ? undefined : shorterHistory(visible);
           if (!fitted && shorter) fitted = await fit(shorter.reduced);
           if (!fitted && shorter) {
             fitted = await fit(shorter.omitted);
             const warning = '上下文容量有限，部分请求未带入历史对话。';
             if (fitted && !result.warnings.includes(warning)) result.warnings.push(warning);
+          }
+          if (!fitted && readIds.size) {
+            const rows = material.evidence.filter((e) => readIds.has(e.id));
+            // A whole context of identical passages carries no new information.
+            if (task.depth === 'deep' || new Set(rows.map((e) => e.text)).size > 1) {
+              for (const cap of [500, 200, 90, 42, 20]) {
+                const compact = rollingView(visible, rows, cap);
+                if (!compact) break;
+                fitted = await fit(compact);
+                if (fitted) {
+                  if (task.progress) task.progress.compactions++;
+                  record('context_compacted', { name: String(rows.length) });
+                  break;
+                }
+              }
+            }
           }
           if (!fitted && readIds.size) {
             // Keep original tool records in the checkpoint. The final call sees only
@@ -413,7 +457,8 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
             await raceSignal(
               options.request({
                 ...request,
-                ...(compacted ? { tools: [], finalOnly: true } : {}),
+                tools: compacted ? [] : stageTools,
+                finalOnly: compacted || request.finalOnly,
                 messages: fitted.messages,
                 signal: callSignal,
                 maxOutputTokens: limits.reservedOutputTokens,
@@ -438,11 +483,46 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
             cp.tokenUsage.unknownRequests--;
           }
           if (compacted) reply.toolCalls = [];
+          const review = task.steps.find((s) => s.name === 'challenge');
+          if (review && !reply.toolCalls?.length && !reply.truncated) {
+            const targets = reviewTargets(task, material.sources, material.evidence, readIds);
+            review.status = !targets ? 'skipped' : targets.length ? 'pending' : 'completed';
+            if (
+              targets?.length &&
+              !request.finalOnly &&
+              !compacted &&
+              !finalize &&
+              stageTools.some((tool) => tool.name === 'research_read_evidence')
+            ) {
+              const remaining = limits.maxToolCalls - budget.snapshot().tools;
+              // A failed supplementary read must not trigger a retry loop.
+              const attempts = cp.messages
+                .flatMap((m) => m.toolCalls ?? [])
+                .filter((c) => c.id.startsWith('plan_'));
+              const batch = targets
+                .filter(
+                  (a) =>
+                    !attempts.some(
+                      (c) => c.arguments.sourceId === a.sourceId && c.arguments.fragment === a.fragment,
+                    ),
+                )
+                .slice(0, Math.min(4, remaining));
+              if (batch.length) {
+                reply.content = '';
+                reply.toolCalls = batch.map((args) => ({
+                  id: 'plan_' + randomUUID(),
+                  name: 'research_read_evidence',
+                  arguments: args,
+                }));
+                record('research_review', { name: String(batch.length) });
+              }
+            }
+          }
           const calls = reply.toolCalls ?? [];
           if (
             !request.finalOnly &&
             (calls.length > limits.maxToolCalls ||
-              calls.some((c) => !wrapped.some((t) => t.name === c.name) || completed.has(c.id)))
+              calls.some((c) => !stageTools.some((t) => t.name === c.name) || completed.has(c.id)))
           )
             throw Error('Unknown or repeated tool call');
           cp.messages.push({
@@ -458,9 +538,10 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       });
       cp.messages = response.messages;
       exhausted ||= response.exhausted;
-      for (const step of task.steps) step.status = step.name === 'report' ? 'running' : 'completed';
+      updateProgress(task, material.evidence, material.sources, readIds, 'verify');
       const draft = readReport(response.content, readIds, material.evidence);
       if (draft) {
+        updateProgress(task, material.evidence, material.sources, readIds, 'report');
         Object.assign(result, draft.report);
         const cited = new Set(result.citedEvidenceIds);
         const citedSources = new Set(material.evidence.filter((e) => cited.has(e.id)).map((e) => e.sourceId));
@@ -516,6 +597,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
   if (!result.answer)
     result.answer = `${task.status === 'cancelled' ? '研究已取消。' : '研究尚未完成。'}已保留${material.sources.length}份材料，已读取${readIds.size}个证据片段；未形成完整结论。`;
   for (const step of task.steps) {
+    if (step.status === 'running') step.status = 'pending';
     if (step.name === 'report') step.status = task.status === 'completed' ? 'completed' : 'pending';
   }
   task.budget = budget.snapshot();

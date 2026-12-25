@@ -10,6 +10,7 @@ import {
   FileText,
 } from "@phosphor-icons/react";
 import { Composer, Drawer, CopyAddress, useNarrow } from "./App.jsx";
+import { ActivePlan, ResearchDepth } from "./ResearchDepth.jsx";
 import { ResearchMaterials, encodeUpload } from "./ResearchMaterials.jsx";
 import { ResearchResult, ResearchEvidence } from "./ResearchResult.jsx";
 import { SessionBrowser } from "./SessionBrowser.jsx";
@@ -170,7 +171,8 @@ function LiveAnswer({ turn, open, resume, busy }) {
       <div className="run-message" role="status">
         <div className="loading-indicator" />
         <div>
-          <strong>正在查询真实数据</strong>
+          <strong>{turn.kind === "research" ? "正在研究材料" : "正在查询真实数据"}</strong>
+          <ActivePlan progress={turn.progress} />
           <p>
             {turn.progress?.some((p) => p.type === "tool_started")
               ? "正在调用只读数据工具并保存证据"
@@ -291,6 +293,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
 export function LiveApp({ onEquity, initialKind="ethereum" }) {
   const [active, setActive] = useState(null),
     [question, setQuestion] = useState(""),
+    [depth,setDepth]=useState("standard"),
     [draftKind,setDraftKind]=useState(initialKind),
     [files,setFiles]=useState([]),
     [materials,setMaterials]=useState([{title:"材料1",text:""}]),
@@ -352,6 +355,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
   }, [panel, narrow]);
   function choose(id) {
     setActive(id);
+    setDepth("standard");
     setWeb(null);
     setMaterials([{title:"材料1",text:""}]);
     setFiles([]);
@@ -378,11 +382,13 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
       const next = await startRun({
         question: question.trim(),
         kind,
+        ...(kind==="research"?{depth}:{}),
         ...(attach && web ? {web} : {}),
         ...(attach?{texts,...(files.length?{files:await Promise.all(files.map(encodeUpload))}:{})}:{}),
         ...(active ? { sessionId: active } : {}),
       });
       setActive(next.sessionId);
+      setDepth("standard");
       setWeb(null);
       history.setFilter("all");
       history.setQuery("");
@@ -457,6 +463,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
       notify(e.message);
     }
   }
+  const depthPicker = <ResearchDepth value={depth} onChange={setDepth} disabled={state.busy||sending}/>;
   const materialForm = <>
     <WebSources key={active ?? 'new'} {...{ materials, setMaterials, files, notify, web, setWeb }}
       busy={state.busy||sending} pending={searching} setPending={setSearching}/>
@@ -545,11 +552,12 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
               <h1>{kind==="research"?"从材料中，找到清晰的结论。":"看清链上资金的来龙去脉。"}</h1>
               <p>{kind==="research"?"上传文件或粘贴文本，提出你的研究问题。":"从一个地址、一个问题开始。"}</p>
             </div>
-            <div className="research-mode"><label htmlFor="research-kind">研究类型</label><select id="research-kind" value={draftKind} onChange={e=>{setDraftKind(e.target.value);setWeb(null);}} disabled={state.busy||sending}><option value="ethereum">链上研究</option><option value="research">通用研究</option></select></div>
+            <div className="research-mode"><label htmlFor="research-kind">研究类型</label><select id="research-kind" value={draftKind} onChange={e=>{setDraftKind(e.target.value);setWeb(null);setDepth("standard");}} disabled={state.busy||sending}><option value="ethereum">链上研究</option><option value="research">通用研究</option></select></div>
             {kind==="ethereum" && chain?.ready && !chain.dateWindow &&
               <p className="material-note">{chain.explicitBlocksOnly
                 ? "仅配置了 Etherscan。请指定普通交易的区块范围，例如“区块 100 到 200”。"
                 : "仅配置了 Alchemy。可查余额、ENS 和区块范围内的转账。普通交易与按日期查询需要 Etherscan。"}</p>}
+            {kind==="research"&&depthPicker}
             {kind==="research"&&materialForm}
             <Composer
               research={kind==="research"}
@@ -625,6 +633,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
               </div>
             </div>
             <div className="composer-dock">
+              {kind==="research"&&!loading&&depthPicker}
               {needsMaterials&&materialForm}
               <Composer
                 research={kind==="research"}

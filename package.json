@@ -8,6 +8,8 @@
   "scripts": {
     "test": "tsx --test data-validation/test/*.test.ts packages/*/test/*.test.ts",
     "typecheck": "tsc --noEmit && npm run typecheck --workspace data-validation",
+    "quality:check": "tsx packages/agent-runtime/scripts/quality.ts --check",
+    "quality:live": "tsx packages/agent-runtime/scripts/quality.ts",
     "agent": "tsx packages/agent-runtime/src/cli.ts",
     "agent:config": "tsx packages/agent-runtime/src/cli.ts --config",
     "equity:config": "tsx packages/equity-data/src/cli.ts --config",

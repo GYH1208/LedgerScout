@@ -1,4 +1,5 @@
-import { defaultLimits, type BudgetLimits } from '../limits.js';
+import { ceilings, type Depth } from './planning.js';
+import { type BudgetLimits } from '../limits.js';
 import type { BudgetState } from './contracts.js';
 export class BudgetError extends Error {}
 export class BudgetController {
@@ -7,8 +8,9 @@ export class BudgetController {
   constructor(
     readonly limits: BudgetLimits,
     saved?: BudgetState,
+    depth?: Depth,
   ) {
-    for (const [k, max] of Object.entries(defaultLimits)) {
+    for (const [k, max] of Object.entries(ceilings(depth))) {
       const n = limits[k as keyof BudgetLimits];
       if (!Number.isSafeInteger(n) || n < 1 || n > max) throw Error(`Invalid research limit: ${k}`);
     }

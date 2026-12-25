@@ -36,9 +36,16 @@ test('research needs only model configuration and preserves real history and sco
     assert.equal(available.body.capabilities.research.ready, true);
     assert.equal(available.body.capabilities.ethereum.ready, false);
     assert.equal((await post(app.base, '/api/runs', { question: '链上' })).status, 503);
+    for (const invalid of [
+      { kind: 'research', depth: 'unbounded' },
+      { kind: 'research', depth: null },
+      { kind: 'ethereum', depth: 'deep' },
+      { kind: 'research', depth: 'deep', resumeRunId: 'r_invalid' },
+    ]) assert.equal((await post(app.base, '/api/runs', { ...invalid, question: '测试' })).status, 400);
     const response = await post(app.base, '/api/runs', {
       kind: 'research',
       question: '比较价格',
+      depth: 'quick',
       texts: [
         { title: '甲', text: '甲方案10元。' },
         { title: '乙', text: '乙方案20元。' },
@@ -50,6 +57,10 @@ test('research needs only model configuration and preserves real history and sco
     const turn = final.sessions[0].turns[0];
     assert.equal(turn.status, 'completed');
     assert.equal(turn.run.kind, 'research');
+    assert.ok(turn.progress.length <= 12);
+    assert.ok(turn.progress.some((e: {type:string}) => e.type === 'research_plan'));
+    assert.equal(turn.run.task.depth, 'quick');
+    assert.equal(turn.run.task.limits.maxToolCalls, 6);
     assert.equal('queries' in turn.run, false);
     assert.equal('address' in turn.run, false);
     const citation = turn.run.citedEvidenceIds[0];
@@ -72,6 +83,7 @@ test('research needs only model configuration and preserves real history and sco
     );
     const follow = await done(app.base);
     assert.equal(follow.sessions[0].turns[1].run.sources[0].id, turn.run.sources[0].id);
+    assert.equal(follow.sessions[0].turns[1].run.task.depth, 'standard');
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

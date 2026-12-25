@@ -123,7 +123,10 @@ export class WebStore {
   }
   progress(id: string, entry: { type: string; name?: string }) {
     const job = this.get(id); if (!job) throw Error('Unknown task');
-    this.db.prepare('UPDATE jobs SET progress_json=? WHERE id=?').run(JSON.stringify([...job.progress, entry].slice(-12)), id);
+    const events = [...job.progress, entry];
+    const plan = events.find(e => e.type === 'research_plan');
+    const recent = plan ? [plan, ...events.filter(e => e.type !== 'research_plan').slice(-11)] : events.slice(-12);
+    this.db.prepare('UPDATE jobs SET progress_json=? WHERE id=?').run(JSON.stringify(recent), id);
   }
   finish(id: string, result: RunResult) {
     const job = this.get(id);

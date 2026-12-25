@@ -2,7 +2,7 @@ import { mkdir, lstat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { atomicText } from '../atomic-file.js';
-import { defaultLimits } from '../limits.js';
+import { ceilings, modes } from './planning.js';
 import {
   fileKinds,
   object,
@@ -26,8 +26,8 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
     !Array.isArray(sources) ||
     sources.filter(s=>!s.pageSnapshot).length > 4 || sources.filter(s=>s.pageSnapshot).length > 3 ||
     !Array.isArray(evidence) ||
-    evidence.length > maxChunks+60 ||
-    evidence.filter(e=>e.calculation).length>12 ||
+    evidence.length > maxChunks+48+modes.deep.maxToolCalls ||
+    evidence.filter(e=>e.calculation).length>modes.deep.maxToolCalls ||
     evidence.filter(e=>!e.calculation&&!sources.find(s=>s.id===e.sourceId)?.pageSnapshot).length>maxChunks ||
     new Set(sources.map((s) => s.id)).size !== sources.length ||
     new Set(evidence.map((e) => e.id)).size !== evidence.length
@@ -195,8 +195,8 @@ function validateGrants(task: ResearchCheckpoint['task'], sources: Source[]) {
     throw unavailable();
 }
 function validateLimits(task: ResearchCheckpoint['task']) {
-  for (const [key, ceiling] of Object.entries(defaultLimits)) {
-    const n = task.limits[key as keyof typeof defaultLimits];
+  for (const [key, ceiling] of Object.entries(ceilings(task.depth))) {
+    const n = task.limits[key as keyof typeof task.limits];
     if (!integer(n) || n < 1 || n > ceiling) throw unavailable();
   }
   if (
@@ -376,6 +376,7 @@ export class ResearchStore {
         parent.runId !== id ||
         parent.resumedBy !== child.runId ||
         parent.task.id !== cp.task.id ||
+        parent.task.depth !== cp.task.depth ||
         parent.task.sessionId !== this.sessionId ||
         JSON.stringify(parent.lineage) !== JSON.stringify(cp.lineage.slice(0, i + 1))
       )
@@ -401,7 +402,7 @@ export class ResearchStore {
         if (child.task.budget[k] < parent.task.budget[k]) throw unavailable();
       if (child.task.budget.elapsedMs < parent.task.budget.elapsedMs + parent.task.budget.reservedMs)
         throw unavailable();
-      for (const k of Object.keys(defaultLimits) as (keyof typeof defaultLimits)[])
+      for (const k of Object.keys(ceilings(parent.task.depth)) as (keyof typeof parent.task.limits)[])
         if (child.task.limits[k] > parent.task.limits[k]) throw unavailable();
       for (const k of [
         'inputTokens',

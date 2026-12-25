@@ -1,3 +1,4 @@
+import { isDepth } from './planning.js';
 import type { Sheet } from './amount.js';
 import type { RunStatus, ChatMessage } from '../types.js';
 import type { RunResult } from '../runtime.js';
@@ -66,6 +67,8 @@ export type BudgetState = {
 export type WebGrant = {provider:'wiki'|'brave';query:string};
 export type WebHit = {title:string;url:string;excerpt:string};
 export type Task = {
+  depth?: import('./planning.js').Depth;
+  progress?: { read: number; total: number; computed: number; covered: number; compactions: number };
   web?: WebGrant;
   version: 1;
   id: string;
@@ -148,7 +151,13 @@ export function validateTask(value: unknown): Task {
     !validResearchId(value.id, 't') ||
     !validResearchId(value.sessionId, 's') ||
     typeof value.goal !== 'string' ||
+    (value.depth !== undefined && !isDepth(value.depth)) ||
+    (value.progress !== undefined &&
+      (!object(value.progress) ||
+        !['read', 'total', 'computed', 'covered', 'compactions'].every((key) => integer(value.progress[key])) ||
+        value.progress.read > value.progress.total)) ||
     !strings(value.sourceIds) ||
+    (value.progress && value.progress.covered > value.sourceIds.length) ||
     !strings(value.allowedCapabilities) ||
     !strings(value.resourceIds) ||
     !strings(value.expectedOutputs) ||

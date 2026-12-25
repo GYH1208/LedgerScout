@@ -16,6 +16,8 @@ const root = fileURLToPath(new URL('../', import.meta.url)),
 await mkdir(output, { recursive: true });
 let api, base;
 const errors = [];
+let releasePlan;
+const planReady = new Promise(resolve => { releasePlan = resolve; });
 let releaseSearch;
 const searchReady = new Promise(resolve => { releaseSearch = resolve; });
 async function start() {
@@ -41,6 +43,7 @@ async function start() {
           if (JSON.parse(r.messages.find((m) => m.role === 'user').content).goal.includes('取消'))
             await new Promise((r) => setTimeout(r, 700));
           if (JSON.parse(r.messages.find(m => m.role==='user').content).web) {
+            await planReady;
             const results=r.messages.filter(m=>m.role==='tool');
             if(!results.length)return {content:'',toolCalls:[{id:'search',name:'web_search',arguments:{}}]};
             if(results.length===1)return {content:'',toolCalls:[{id:'page',name:'read_webpage',arguments:{index:1}}]};
@@ -102,6 +105,11 @@ await page.route('**/api/**', async (route) => {
 try {
   await page.goto('http://127.0.0.1:4317/?mode=live');
   await page.getByLabel('研究类型').selectOption('research');
+  const depth = page.getByLabel('研究深度',{exact:true});
+  assert.equal(await depth.count(),1);
+  assert.equal(await depth.inputValue(),'standard');
+  await depth.selectOption('deep');
+  assert.match(await page.locator('.research-depth').innerText(),/40.*50/);
   await page.getByLabel('研究问题', { exact: true }).fill('核验网页内容');
   await page.getByText('搜索网上资料', { exact:true }).click();
   await page.getByLabel('搜索关键词').fill('正文示例');
@@ -110,8 +118,18 @@ try {
   assert.equal(await grant.isChecked(),false);
   await grant.check();
   await page.getByRole('button',{name:'开始研究',exact:true}).click();
+  try {
+    const stages = await page.locator('.research-stages').innerText();
+    assert.match(stages, /核对网页.*核对更正线索.*校验引用/);
+  } finally {
+    releasePlan();
+  }
   await page.locator('.research-result').waitFor();
   assert.match(await page.locator('.research-result').innerText(),/已核验的网页正文/);
+  assert.match(await page.locator('.research-result').innerText(),/深度研究/);
+  await page.locator('.research-plan summary').click();
+  assert.match(await page.locator('.research-plan').innerText(), /工具调用 2\/40.*模型请求 3\/50/);
+  assert.equal(await depth.inputValue(),'standard');
   await page.getByRole('button',{name:'新建研究',exact:true}).click();
   await page.getByLabel('研究类型').selectOption('research');
   await page.getByLabel('研究问题',{exact:true}).fill('比较甲乙价格');
@@ -205,6 +223,7 @@ try {
     JSON.stringify({
       passed: true,
       checks: [
+        'explicit research depth, budget and follow-up reset',
         'scoped automated web search and reset',
         'opt-in search and preview',
         'Markdown, Word and printable HTML downloads',
