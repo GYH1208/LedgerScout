@@ -231,7 +231,12 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
     if(req.method==='GET'&&researchEvidence){
       const job=db.get(researchEvidence[1]!);const ref=db.researchRefs(researchEvidence[1]!).find(e=>e.evidenceId===researchEvidence[2]);
       if(!job||job.kind!=='research'||!job.runId||!ref||!job.research?.citedEvidenceIds.includes(ref.evidenceId))throw new HttpError(404,'该研究未引用此证据');
-      try{const result=await new ResearchStore(base,job.sessionId).loadSummary(job.runId),evidence=result.evidence.find(e=>e.id===ref.evidenceId);if(!evidence||createHash('sha256').update(JSON.stringify(evidence)).digest('hex')!==ref.hash)throw Error();const source=result.sources.find(s=>s.id===evidence.sourceId);return send(res,200,clean({source:{...source,sheets:undefined},evidence}));}
+      try{const result=await new ResearchStore(base,job.sessionId).loadSummary(job.runId),evidence=result.evidence.find(e=>e.id===ref.evidenceId);if(!evidence||createHash('sha256').update(JSON.stringify(evidence)).digest('hex')!==ref.hash)throw Error();const source=result.sources.find(s=>s.id===evidence.sourceId);const origins=evidence.calculation?.inputs?.map(input=>{
+        const original=result.sources.find(s=>s.id===input.id&&s.hash===input.hash);
+        if(!original)throw Error('Missing source');
+        return {id:original.id,title:original.title,hash:original.hash};
+      });
+      return send(res,200,clean({source:{...source,sheets:undefined},evidence,origins}));}
       catch{throw new HttpError(404,'证据缺失或校验失败，请检查本地原始记录');}
     }
     const evidence=/^\/api\/evidence\/(j_[a-zA-Z0-9_-]+)\/(q_[a-zA-Z0-9_-]+)$/.exec(url.pathname);

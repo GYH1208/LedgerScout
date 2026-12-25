@@ -40,4 +40,4 @@
 - [评分脚本](../packages/agent-runtime/scripts/quality.ts)逐题检查允许及必需的工具、成功回执、关键事实和已读证据。计算题还要求命中程序计算结果，答案中出现其他数字也会失败。重复按同一任务内的工具名和排序后参数统计。引用检查针对输出中每条结论的已读证据 ID 和预设事实，无法证明任意自然语言推断都成立。
 - [通过条件](../packages/agent-runtime/scripts/quality-score.ts)使用原始计数比较，缺题、缺少用量或任一门槛未达标都不通过。题集指纹为 `8d20dd78ed2878f6304b9ab26fd2c134c6962fafc71d2c19dfa83467139fbdad`。
 - 这组题用于开发调优和验收。早期版本曾漏读一条更正并在计算题中额外报告行数。优化后两次达标的 Token 降幅分别为 41.86% 和 36.09%，后一次有更多表格读取。模型结果存在波动。本次覆盖通用研究，未评测实时搜索服务、链上或美股业务。
-- `npm run quality:check` 离线复核本机 `runtime-results/quality/research-v03/` 的 `baseline.json` 和 `candidate.json`。目录由 Git 忽略。按 [README](../README.md#通用研究质量评测) 运行付费命令可重新生成报告。脚本只在显式运行时调用模型，执行基线需本机 Git 能访问固定提交。
+- `npm run quality:check` 离线复核本机 `runtime-results/quality/research-v03/` 的 `baseline.json` 和 `candidate.json`。目录由 Git 忽略。按 [README](../README.md#v03-通用研究质量评测) 运行付费命令可重新生成报告。脚本只在显式运行时调用模型，执行基线需本机 Git 能访问固定提交。

@@ -12,6 +12,8 @@ const stages = {
   collect: '读取材料',
   table: '计算表格',
   compare: '对比来源',
+  extract: '分析文档',
+  corroborate: '交叉核验',
   challenge: '核对更正线索',
   verify: '校验引用',
   report: '生成报告',
@@ -71,7 +73,7 @@ export function ResearchPlan({ task }) {
           <>
             {' '}
             · 已读 {progress.read}/{progress.total} 个片段
-            {progress.computed > 0 && <> · {progress.computed} 次表格处理</>}
+            {progress.computed > 0 && <> · {progress.computed} 次分析</>}
           </>
         )}
       </summary>

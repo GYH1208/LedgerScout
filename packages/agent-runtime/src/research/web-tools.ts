@@ -42,8 +42,9 @@ export function webTools(
     {
       name: 'web_search',
       description: '仅搜索本轮用户预先指定的关键词。摘要用来选取页面，不可引用。返回序号从1开始。',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-      execute: async (_args, _id, signal) => {
+      parameters: { type: 'object', properties: { query:{type:'string',enum:[grant.query]} }, additionalProperties: false },
+      execute: async (args, _id, signal) => {
+        if(args.query!==undefined&&args.query!==grant.query)throw Error('Unapproved query');
         if (!cp.webHits) {
           await reserve();
           const hits = await reader.search(grant, signal!);

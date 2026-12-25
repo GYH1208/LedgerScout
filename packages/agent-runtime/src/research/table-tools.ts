@@ -72,7 +72,7 @@ function cellText(row: Row, i: number) {
   const cell = row.cells[i];
   return cell && !cell.skipped && cell.value.trim() ? cell.value : null;
 }
-function resultPage(label: object, rows: unknown[], offset: number) {
+export function resultPage(label: object, rows: unknown[], offset: number) {
   const page: unknown[] = [];
   const format = () =>
     JSON.stringify({

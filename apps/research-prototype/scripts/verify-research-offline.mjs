@@ -50,6 +50,12 @@ async function start() {
             const record=JSON.parse(results[1].content).records[0];
             return {content:JSON.stringify({claims:[{text:record.text,evidenceIds:[record.id]}],gaps:[]})};
           }
+          if(JSON.parse(r.messages.find(m=>m.role==='user').content).goal.includes('核对质保矛盾')){
+            const res=r.messages.filter(m=>m.role==='tool').at(-1);
+            if(!res)return {content:'',toolCalls:[{name:'find_contradictions',id:'review',arguments:{fields:['质保']}}]};
+            const row=JSON.parse(res.content).records[0];
+            return {content:JSON.stringify({claims:[{text:'冲突',evidenceIds:[row.id]}],gaps:[]})};
+          }
           const response = await textModel(r);
           if (!response.content || JSON.parse(r.messages.find(m=>m.role==='user').content).goal !== '比较甲乙价格')
             return response;
@@ -218,11 +224,31 @@ try {
   await page.getByRole('button', { name: /甲方案.md · 段落1/ }).click();
   await page.locator('.research-evidence-text').waitFor();
   assert.equal(await page.locator('.research-evidence-text').textContent(), '甲方案10元。');
+  await page.getByRole('button',{name:'关闭真实证据'}).click();
+  await page.setViewportSize({width:1440,height:1024});
+  await page.getByRole('button',{name:'新建研究',exact:true}).click();
+  await page.getByLabel('研究类型').selectOption('research');
+  await page.getByLabel('研究问题',{exact:true}).fill('核对质保矛盾，列出双方原值');
+  await page.getByLabel('材料1正文').fill('质保：24个月。');
+  await page.getByRole('button',{name:'添加材料'}).click();
+  await page.getByLabel('材料2正文').fill('质保：30个月。');
+  await page.getByRole('button',{name:'开始研究',exact:true}).click();
+  assert.match(await page.locator('.research-assessment').innerText(),/问题已解决[\s\S]*原文 0\/2[\s\S]*冲突/);
+  assert.match(await page.locator('.research-result').innerText(),/24个月[\s\S]*30个月/);
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:/查看引用 1，材料1、材料2，矛盾核对/}).first().click();
+  assert.match(await page.locator('.analysis-rows').innerText(),/24个月[\s\S]*30个月/);
+  const rowWidths=await page.locator('.analysis-rows > div').evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().width));
+  assert.equal(rowWidths.length,2);
+  assert.ok(rowWidths.every(width=>width>=260));
+  await page.screenshot({path:join(output,'review-mobile.png')});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({
       passed: true,
       checks: [
+        'cross-source evidence, field values, coverage and mobile review',
         'explicit research depth, budget and follow-up reset',
         'scoped automated web search and reset',
         'opt-in search and preview',

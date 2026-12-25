@@ -19,6 +19,7 @@ import {
 import { contentHash, maxMaterialBytes, maxChunks } from './evidence.js';
 import { validGrant, validHits } from './web-tools.js';
 import { calculateTable, validSheets } from './table-tools.js';
+import { replayAnalysis, operation } from './analysis.js';
 import { reportFields } from './report.js';
 const unavailable = () => Error('Invalid or unavailable research snapshot');
 export function validateMaterials(sources: Source[], evidence: Evidence[], sessionId: string): void {
@@ -62,8 +63,11 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
     const pages: number[] = [];
     const rows = evidence.filter((e) => e.sourceId === s.id&&!e.calculation);
     for(const e of evidence.filter(e=>e.sourceId===s.id&&e.calculation)){
-      if(!s.sheets||!validResearchId(e.id,'e')||e.sourceHash!==s.hash||e.version!==1||
-        e.text!==calculateTable(s,e.calculation!.name,e.calculation!.args))throw unavailable();
+      const calc=e.calculation!;
+      const derived=operation(calc.name);
+      if(derived?calc.inputs?.[0]?.id!==s.id:(!s.sheets||calc.inputs!==undefined))throw unavailable();
+      if(!validResearchId(e.id,'e')||e.sourceHash!==s.hash||e.version!==1||
+        e.text!==(derived?replayAnalysis(sources,evidence,calc):calculateTable(s,calc.name,calc.args)))throw unavailable();
     }
     if (!rows.length) throw unavailable();
     let paragraph = 1,
@@ -187,7 +191,7 @@ function validateGrants(task: ResearchCheckpoint['task'], sources: Source[]) {
     JSON.stringify([...task.resourceIds].sort()) !== JSON.stringify(ids) ||
     task.allowedCapabilities[0] !== 'text' ||
     new Set(task.allowedCapabilities).size!==task.allowedCapabilities.length ||
-    task.allowedCapabilities.some(id=>!['text','documents','tables','web'].includes(id)) ||
+    task.allowedCapabilities.some(id=>!['text','documents','tables','web','analysis'].includes(id)) ||
     task.allowedCapabilities.includes('tables')!==sources.some(s=>!!s.sheets) ||
     task.allowedCapabilities.includes('web')!==(task.web!==undefined) ||
     (task.web!==undefined&&!validGrant(task.web))

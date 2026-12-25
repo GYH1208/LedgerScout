@@ -9,7 +9,12 @@ export function reportFields(claims: ResearchClaim[]) {
   };
 }
 
-export function readReport(content: string, readIds: Set<string>, evidence: ResearchResult['evidence']) {
+export function readReport(
+  content: string,
+  readIds: Set<string>,
+  evidence: ResearchResult['evidence'],
+  aliases?: ReadonlyMap<string, string>,
+) {
   let draft: unknown;
   try {
     draft = JSON.parse(content);
@@ -23,7 +28,12 @@ export function readReport(content: string, readIds: Set<string>, evidence: Rese
   const check = (ids: unknown, number: number) => {
     const supplied: unknown[] = Array.isArray(ids) ? ids : [];
     const checked = [
-      ...new Set(supplied.filter((id): id is string => typeof id === 'string' && available.has(id))),
+      ...new Set(
+        supplied
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => aliases?.get(id) ?? id)
+          .filter((id) => available.has(id)),
+      ),
     ];
     if (!checked.length || checked.length !== supplied.length) invalid.push(number);
     return checked;

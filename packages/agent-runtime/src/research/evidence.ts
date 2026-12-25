@@ -1,3 +1,4 @@
+import { createLookup } from './retrieval.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { compile } from '@earendil-works/pi-schema';
 import type { RuntimeTool } from '../types.js';
@@ -166,6 +167,7 @@ export function matchingFragments(rows: Evidence[], query: string): Evidence[] {
 }
 
 export function searchDocuments(task:Task,evidence:Evidence[]): RuntimeTool {
+  const lookup=createLookup(evidence);
   return {
     name:'search_documents',description:'跨授权材料按原文关键词检索，交错返回各来源命中片段，用nextCursor继续。仅引用返回的id。',
     parameters:{type:'object',properties:{query:evidenceInputSchema.properties.query,cursor:evidenceInputSchema.properties.cursor},
@@ -173,8 +175,11 @@ export function searchDocuments(task:Task,evidence:Evidence[]): RuntimeTool {
     execute:async args=>{
       const term=String(args.query).trim().toLowerCase();
       if(!term)throw Error('Empty term');
-      const lists=task.sourceIds.filter(id=>task.resourceIds.includes(id)).map(id=>
-        matchingFragments(evidence.filter(e=>!e.calculation&&e.sourceId===id),term));
+      const lists=task.sourceIds.filter(id=>task.resourceIds.includes(id)).map(id=>{
+        const raw=evidence.filter(e=>!e.calculation&&e.sourceId===id);
+        const hits=matchingFragments(raw,term);
+        return hits.length?hits:lookup(raw,term);
+      });
       const rows:Evidence[]=[];
       for(let i=0;lists.some(list=>list.length>i);i++)for(const list of lists)if(list[i])rows.push(list[i]!);
       const cursor=(n:number)=>n+'.'+hashText(JSON.stringify([task.sessionId,term,rows.map(e=>e.id),n])).slice(0,24);
@@ -194,6 +199,7 @@ export function searchDocuments(task:Task,evidence:Evidence[]): RuntimeTool {
 }
 
 export function createEvidenceTools(task: Task, evidence: Evidence[]): RuntimeTool[] {
+  const lookup=createLookup(evidence);
   const validate = compile(evidenceInputSchema);
   return [
     {
@@ -212,10 +218,11 @@ export function createEvidenceTools(task: Task, evidence: Evidence[]): RuntimeTo
           .toLowerCase();
         if (args.fragment && (args.query !== undefined || args.page || args.cursor !== undefined))
           throw Error('Invalid fragment selector');
-        const scoped = evidence.filter((e) => e.sourceId === sourceId && (!args.page || e.locator.page === args.page));
-        const rows = args.fragment
+        const scoped = evidence.filter((e) => !e.calculation && e.sourceId === sourceId && (!args.page || e.locator.page === args.page));
+        let rows = args.fragment
           ? scoped.slice(Number(args.fragment) - 1, Number(args.fragment))
           : matchingFragments(scoped, query);
+        if (!rows.length && query) rows=lookup(scoped,query);
         if (!rows.length) {
           if (args.cursor) throw Error('Invalid cursor');
           return { records: [], hasMore: false, nextCursor: null };

@@ -1,3 +1,36 @@
+.research-assessment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 12px 0 6px;
+  line-height: 1.6;
+  color: #46566b;
+  font-size: 13px;
+}
+.research-assessment span:first-child {
+  font-weight: 600;
+  color: #263649;
+}
+.evidence-content dl.analysis-rows {
+  display: block;
+  margin: 14px 0 18px;
+}
+.evidence-content .analysis-rows > div {
+  padding: 10px 0;
+  border-bottom: 1px solid #e2e7ef;
+  overflow-wrap: anywhere;
+}
+.analysis-rows dt {
+  font-size: 13px;
+  color: #505d6d;
+}
+.evidence-content .analysis-rows dd {
+  margin: 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+.analysis-rows .muted {
+  font-size: 12px;
+}
 .research-depth {
   display: flex;
   align-items: center;

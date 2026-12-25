@@ -1,3 +1,4 @@
+import { assessmentLabels, analysisRows, operationLabel, citedSources } from './research-analysis.mjs';
 import { strToU8, zipSync } from 'fflate';
 
 const statusLabels = {
@@ -23,6 +24,8 @@ function reportBlocks(run, status) {
   const refs = new Map(cited.map((e, i) => [e.id, '[' + (i + 1) + ']']));
   add('title', 'LedgerScout 研究报告');
   add('status', statusLabels[status]);
+  const checks=assessmentLabels(run.task);
+  if(checks.length)add('note',checks.join(' · '));
   add('heading', '研究问题');
   add('body', run.task.goal);
   add('heading', '研究结论');
@@ -45,8 +48,14 @@ function reportBlocks(run, status) {
   for (const e of cited) {
     const source = run.sources.find((s) => s.id === e.sourceId);
     const { page, start, charStart, charEnd } = e.locator;
-    const location = e.calculation ? '表格计算' : page ? '第 ' + page + ' 页' : '段落 ' + start;
+    const location = e.calculation ? operationLabel(e) : page ? '第 ' + page + ' 页' : '段落 ' + start;
     add('source', refs.get(e.id) + ' ' + source.title + ' · ' + location + ' · 字符 ' + (charStart + 1) + '–' + charEnd);
+    for(const input of citedSources(run,e)){
+      if(input.id===source.id)continue;
+      add('note','关联来源 '+input.title+' · 快照 SHA-256 '+input.hash);
+      if(input.web)add('note','原始网址 '+input.web.url);
+    }
+    for(const row of analysisRows(e))add('body',row.filter(Boolean).join(' · '));
     add('quote', e.text);
     add('note', '证据 ' + e.id + ' · 快照版本 ' + source.revision + ' · 保存时间 ' + source.fetchedAt);
     if (source.web) {

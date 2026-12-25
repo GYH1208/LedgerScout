@@ -18,6 +18,16 @@ const run = {
   recentResearch: ['PRIVATE HISTORY'],
 };
 
+test('multi-source reports retain review outcomes, coverage and all provenance',async()=>{
+ const sample=structuredClone(run);
+ sample.task.assessment={resolved:true,sufficient:true,checks:['冲突'],scope:'targeted'};
+ sample.task.progress={read:0,total:4};
+ sample.sources.push({...sample.sources[0],title:'复核记录',id:'s2',hash:'hash456'});
+ sample.evidence[1].calculation={name:'find_contradictions',inputs:[{id:'s1',hash:'hash123'},{id:'s2',hash:'hash456'}]};
+ const content=await makeReport(sample,'html').blob.text();
+ for(const term of ['问题已解决','原文 0/4','冲突','复核记录','hash456','矛盾核对'])assert.ok(content.includes(term),term);
+ assert.ok(!content.includes('PRIVATE'));
+});
 test('exports preserve partial status, linked findings, provenance and omissions without active markup', async () => {
   for (const format of ['md', 'html', 'docx']) {
     const { filename, blob } = makeReport(run, format);

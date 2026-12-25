@@ -31,11 +31,15 @@ import {
   evidenceResultSchema,
   hashText,
 } from './evidence.js';
+import { precise } from './intent.js';
+import { analysisTools, isDocumentTool, operation } from './analysis.js';
+import { origins, verifyClaims, includeRequestedValues } from './verification.js';
+import { MetricArgumentError } from './statistics.js';
 import { tableTools } from './table-tools.js';
 import { validGrant, webTools, type WebReader } from './web-tools.js';
 import { createRegistry } from './registry.js';
 import { ResearchStore } from './store.js';
-import { modelView, rollingView, readExcerpts, recentContext, shorterHistory } from './context.js';
+import { analysisReferences, modelView, rollingView, readExcerpts, recentContext, shorterHistory } from './context.js';
 import { readReport } from './report.js';
 import { BudgetController, BudgetError } from './budget.js';
 export type ResearchOptions = {
@@ -123,7 +127,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         depth,
         goal: safe(options.input.trim()),
         sourceIds: material.sources.map((s) => s.id),
-        allowedCapabilities: ['text',...(cross?['documents']:[]),...(tables?['tables']:[]),...(web?['web']:[])],
+        allowedCapabilities: ['text','analysis',...(cross?['documents']:[]),...(tables?['tables']:[]),...(web?['web']:[])],
         ...(web?{web}:{}),
         resourceIds: material.sources.map((s) => s.id),
         expectedOutputs: ['answer'],
@@ -253,6 +257,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       },
       capability('documents',[searchDocuments(task,material.evidence)]),
       capability('tables',tableTools(material.sources,material.evidence)),
+      capability('analysis',analysisTools(task,material.sources,material.evidence)),
       ...(web?[{...capability('web',webTools(cp,options.webReader!,async()=>{
         signal.throwIfAborted();
         budget.reserve('http');await save();signal.throwIfAborted();
@@ -283,7 +288,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         ),
       );
       const signature = hashText(
-        `${tool.name==='search_documents'?material.sources.map(s=>s.hash).join(','):'text'}:1:${material.sources.find((s) => s.id === args.sourceId)?.hash}:${tool.name}:${canonical}`,
+        `${tool.name === 'search_documents' || isDocumentTool(tool.name) ? material.sources.map((s) => s.hash).join(',') : 'text'}:1:${material.sources.find((s) => s.id === args.sourceId)?.hash}:${tool.name}:${canonical}`,
       );
       try {
         if (cache.has(signature)) {
@@ -309,7 +314,10 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       } catch (error) {
         signal.throwIfAborted();
         budget.settle();
-        if(tool.name==='web_search'||tool.name==='read_webpage'){
+        if (error instanceof MetricArgumentError) {
+          value = { error: 'INVALID_METRIC_ARGUMENTS ' + error.message };
+          result.warnings.push(error.message);
+        } else if(tool.name==='web_search'||tool.name==='read_webpage'){
           result.warnings.push('联网获取失败，请核对配置、页面可达性及授权范围。');
           value={error:'WEB_UNAVAILABLE'};
         } else {
@@ -353,7 +361,19 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         }
       const remaining = limits.maxModelRequests - budget.snapshot().models;
       if (remaining < 1) throw new BudgetError('No model requests remain');
+      let aliases: ReadonlyMap<string, string> | undefined;
+      const reviewNote =
+        '复核草稿：如尚未取证，先调用所需分析工具。仅依据工具返回的记录重新核对数值、判定与引用。引用外层记录id。材料已给出的答案写入claims并引用，不能只放在gaps里。仅在问题仍缺少依据时保留gaps，不猜测。已确认的冲突可如实报告，缺少更正声明本身不妨碍报告冲突。仅返回含claims和gaps的有效JSON对象。';
+      let reviewed = cp.messages.some((m) => m.role === 'user' && m.content === reviewNote),
+        retry = false;
       const response = await runPi({
+        followUp: () => {
+          if (!retry) return;
+          retry = false;
+          reviewed = true;
+          record('research_recheck');
+          return reviewNote;
+        },
         messages: cp.messages,
         tools: wrapped,
         maxRequests: remaining,
@@ -374,6 +394,11 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
               throw error;
             });
           const visible = modelView(request.messages);
+          // Do not let history trimming drop the original goal and evidence on a review turn.
+          if (visible.at(-1)?.role === 'user' && visible.at(-1)?.content === reviewNote) {
+            visible.pop();
+            visible[0] = { ...visible[0]!, content: visible[0]!.content + reviewNote };
+          }
           let fitted = await fit(visible);
           // Leave room for one more passage before paying for another tool decision.
           if (
@@ -453,13 +478,15 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
           await save();
           record('model_started');
           const callSignal = AbortSignal.any([signal, AbortSignal.timeout(limits.modelTimeoutMs)]);
+          const view = analysisReferences(fitted.messages, material.evidence, readIds);
+          aliases = view.aliases;
           const reply = safe(
             await raceSignal(
               options.request({
                 ...request,
                 tools: compacted ? [] : stageTools,
                 finalOnly: compacted || request.finalOnly,
-                messages: fitted.messages,
+                messages: view.messages,
                 signal: callSignal,
                 maxOutputTokens: limits.reservedOutputTokens,
               }),
@@ -519,6 +546,24 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
             }
           }
           const calls = reply.toolCalls ?? [];
+          const mayReview = !calls.length && !reviewed && !request.finalOnly && !compacted && !reply.truncated;
+          if (mayReview && !readIds.size && !task.budget.tools && stageTools.length === 1) {
+            const name = stageTools[0]!.name;
+            retry = name === 'query_table' || operation(name);
+          } else if (mayReview && readIds.size) {
+            const draft = readReport(reply.content, readIds, material.evidence, aliases);
+            const analytic = material.evidence.some((e) => e.calculation && readIds.has(e.id));
+            const targeted = analytic || precise(task.goal);
+            if (targeted && !draft) retry = true;
+            else if (targeted && draft) {
+              const audit = verifyClaims({ ...result, ...draft.report }, readIds);
+              retry =
+                !draft.report.answer ||
+                (audit.checks.length > 0 && draft.warnings.length > 0) ||
+                draft.warnings.some((w) => w.includes('引用不完整')) ||
+                audit.gaps.some((g) => g.includes('数字') || g.includes('不符') || g.includes('尚未引用'));
+            }
+          }
           if (
             !request.finalOnly &&
             (calls.length > limits.maxToolCalls ||
@@ -539,12 +584,13 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       cp.messages = response.messages;
       exhausted ||= response.exhausted;
       updateProgress(task, material.evidence, material.sources, readIds, 'verify');
-      const draft = readReport(response.content, readIds, material.evidence);
+      const draft = readReport(response.content, readIds, material.evidence, aliases);
       if (draft) {
         updateProgress(task, material.evidence, material.sources, readIds, 'report');
         Object.assign(result, draft.report);
+        includeRequestedValues(result);
         const cited = new Set(result.citedEvidenceIds);
-        const citedSources = new Set(material.evidence.filter((e) => cited.has(e.id)).map((e) => e.sourceId));
+        const citedSources = new Set(material.evidence.filter((e) => cited.has(e.id)).flatMap(origins));
         const missing = material.sources.filter((s) => !citedSources.has(s.id));
         if (missing.length && cited.size)
           result.warnings.push('以下材料缺少有效引用：' + missing.map((s) => s.title).join('、'));
@@ -576,6 +622,9 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
     result.warnings.push('未读取网页正文，无法核实联网资料。');
     if(task.status==='completed')task.status='partial';
   }
+  const audit = verifyClaims(result, readIds);
+  result.warnings.push(...audit.gaps);
+  if (audit.gaps.length && task.status === 'completed') task.status = 'partial';
   for (const source of material.sources) {
     const rows = material.evidence.filter((e) => e.sourceId === source.id && !e.calculation);
     const unread = rows.flatMap((row, index) => readIds.has(row.id) ? [] : [index + 1]);
@@ -584,7 +633,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       result.warnings.push(
         `${source.title} · 仅阅读 ${rows.length - unread.length}/${rows.length} 个片段，未覆盖全文。未读片段 ${fragmentRanges(unread)}。`,
       );
-    if ((source.warnings?.length || unread.length) && task.status === 'completed')
+    if ((source.warnings?.length || (unread.length && !audit.scoped)) && task.status === 'completed')
       task.status = 'partial';
   }
   try {
@@ -594,6 +643,21 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
     task.status = material.evidence.length ? 'partial' : 'failed';
     result.warnings.push('恢复链或来源依赖校验失败，结果不可标为完成；请保留原文件检查。');
   }
+  const resolved = task.status === 'completed';
+  task.assessment = {
+    resolved,
+    scope: audit.scoped ? 'targeted' : 'full',
+    checks: audit.checks,
+    sufficient:
+      !!result.citedEvidenceIds.length &&
+      !audit.gaps.length &&
+      lineageValid &&
+      !(result.claims ?? []).some((c) => !c.evidenceIds.length) &&
+      !result.warnings.some((w) => /引用不完整|缺少有效引用|未完成：|未读取网页/.test(w)),
+    gaps: result.warnings.filter((w) => !(audit.scoped && w.includes('未覆盖全文'))),
+  };
+  if (resolved && audit.scoped)
+    for (const step of task.steps) if (step.name === 'collect') step.status = 'completed';
   if (!result.answer)
     result.answer = `${task.status === 'cancelled' ? '研究已取消。' : '研究尚未完成。'}已保留${material.sources.length}份材料，已读取${readIds.size}个证据片段；未形成完整结论。`;
   for (const step of task.steps) {

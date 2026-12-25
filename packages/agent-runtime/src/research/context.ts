@@ -91,6 +91,14 @@ export function shorterHistory(messages: ChatMessage[]) {
   return { context, reduced: replace(context), omitted: replace(undefined) };
 }
 
+function visibleText(e: Evidence) {
+  if (!e.calculation) return e.text;
+  // Nested fragment ids locate inputs on disk but are not callable or individually citable.
+  return JSON.stringify(JSON.parse(e.text), (key, value) =>
+    key === 'id' || key === 'sourceId' || key === 'sourceIds' || key === 'otherSourceId' ? undefined : value,
+  );
+}
+
 /** Provider view only. Stored replies retain hashes, exact locations and replay information. */
 export function modelView(messages: ChatMessage[]): ChatMessage[] {
   return messages.map((m) => {
@@ -102,10 +110,38 @@ export function modelView(messages: ChatMessage[]): ChatMessage[] {
       sourceId: e.sourceId,
       paragraph: e.locator.start,
       page: e.locator.page,
-      text: e.text,
+      text: visibleText(e),
     }));
     return { ...m, content: JSON.stringify({ ...result, records }) };
   });
+}
+
+// Only expose aliases for analytical records present in this provider request.
+// Include the evidence index so matching UUID prefixes never alias one another.
+export function analysisReferences(
+  input: ChatMessage[],
+  evidence: { id: string; calculation?: unknown }[],
+  read: Set<string>,
+) {
+  const codes = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  evidence.forEach((e, i) => {
+    if (e.calculation && read.has(e.id)) codes.set(e.id, 'e_r' + e.id.slice(2, 10) + '_' + (i + 1));
+  });
+  if (!codes.size) return { messages: input, aliases };
+  const messages = input.map((m) => {
+    if (m.role !== 'tool') return m;
+    const result = JSON.parse(m.content);
+    if (!Array.isArray(result.records)) return m;
+    for (const row of result.records) {
+      const code = codes.get(row.id);
+      if (!code) continue;
+      aliases.set(code, row.id);
+      row.id = code;
+    }
+    return { ...m, content: JSON.stringify(result) };
+  });
+  return { messages, aliases };
 }
 
 /** Replace only complete, older batches in the provider view. Keep the last
@@ -184,7 +220,7 @@ export function readExcerpts(messages: ChatMessage[], rows: Evidence[], cap: num
       sourceId: e.sourceId,
       page: e.locator.page,
       paragraph: e.locator.start,
-      text: excerpt(e.text, cap, term),
+      text: excerpt(visibleText(e), cap, term),
     };
   });
 }

@@ -29,7 +29,7 @@ export type Evidence = {
   id: string;
   sourceId: string;
   sourceHash: string;
-  calculation?: {name:string; args:Record<string,unknown>};
+  calculation?: {name:string; args:Record<string,unknown>; inputs?:{id:string;hash:string}[]};
   locator: {
     kind: 'paragraph';
     page?: number;
@@ -68,6 +68,7 @@ export type WebGrant = {provider:'wiki'|'brave';query:string};
 export type WebHit = {title:string;url:string;excerpt:string};
 export type Task = {
   depth?: import('./planning.js').Depth;
+  assessment?: {resolved:boolean;sufficient:boolean;scope:'targeted'|'full';checks:string[];gaps:string[]};
   progress?: { read: number; total: number; computed: number; covered: number; compactions: number };
   web?: WebGrant;
   version: 1;
@@ -151,6 +152,7 @@ export function validateTask(value: unknown): Task {
     !validResearchId(value.id, 't') ||
     !validResearchId(value.sessionId, 's') ||
     typeof value.goal !== 'string' ||
+    (value.assessment!==undefined&&(!object(value.assessment)||typeof value.assessment.resolved!=='boolean'||typeof value.assessment.sufficient!=='boolean'||!['targeted','full'].includes(value.assessment.scope)||!strings(value.assessment.gaps)||!strings(value.assessment.checks)))||
     (value.depth !== undefined && !isDepth(value.depth)) ||
     (value.progress !== undefined &&
       (!object(value.progress) ||
