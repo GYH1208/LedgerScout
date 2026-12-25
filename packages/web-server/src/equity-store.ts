@@ -12,7 +12,7 @@ export type EquityQuery = {queryId:string;symbol:string;source:string;fetchedAt:
 export type EquityJob = {
   id:string;sessionId:string;runId:string;researchDomain:'us-equity';symbol:string;question:string;
   status:'loading'|'completed'|'partial'|'awaiting_user'|'failed'|'cancelled'|'exhausted'|'interrupted';
-  createdAt:string;answer?:{facts:string[];analysis:string;dataGaps:string[];sourceRefs:string[]};
+  createdAt:string;answer?:{facts:string[];analysis:string;passages?:import('./equity-passages.js').Passage[];dataGaps:string[];sourceRefs:string[]};
   counts:EquityCounts;tokenUsage:EquityUsage;queries:EquityQuery[];error?:string;resumable?:boolean;
   discoveryContext?:{jobId:string;opportunityId:string;symbol:string};
   resumeOf?:string;screenContext?:{filters:ScreenFilter[];snapshotId?:string};

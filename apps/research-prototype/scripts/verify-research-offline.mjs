@@ -21,8 +21,11 @@ const searchReady = new Promise(resolve => { releaseSearch = resolve; });
 async function start() {
   api = createWebServer({
     search: { fetch: async url => {
-      assert.equal(new URL(url).searchParams.get('srsearch'), '报价示例');
-      await searchReady;
+      if (new URL(url).searchParams.get('pageids') === '123')
+        return Response.json({query:{pages:{123:{pageid:123,extract:'已核验的网页正文'}}}});
+      const keyword=new URL(url).searchParams.get('srsearch');
+      assert.ok(['报价示例','正文示例'].includes(keyword));
+      if(keyword==='报价示例') await searchReady;
       return Response.json({ query: { search: [{ pageid: 123, title: '示例来源', snippet: '甲方案10元。' }] } });
     } },
     config: () => ({
@@ -37,6 +40,13 @@ async function start() {
         request: async (r) => {
           if (JSON.parse(r.messages.find((m) => m.role === 'user').content).goal.includes('取消'))
             await new Promise((r) => setTimeout(r, 700));
+          if (JSON.parse(r.messages.find(m => m.role==='user').content).web) {
+            const results=r.messages.filter(m=>m.role==='tool');
+            if(!results.length)return {content:'',toolCalls:[{id:'search',name:'web_search',arguments:{}}]};
+            if(results.length===1)return {content:'',toolCalls:[{id:'page',name:'read_webpage',arguments:{index:1}}]};
+            const record=JSON.parse(results[1].content).records[0];
+            return {content:JSON.stringify({claims:[{text:record.text,evidenceIds:[record.id]}],gaps:[]})};
+          }
           const response = await textModel(r);
           if (!response.content || JSON.parse(r.messages.find(m=>m.role==='user').content).goal !== '比较甲乙价格')
             return response;
@@ -92,9 +102,22 @@ await page.route('**/api/**', async (route) => {
 try {
   await page.goto('http://127.0.0.1:4317/?mode=live');
   await page.getByLabel('研究类型').selectOption('research');
-  await page.getByLabel('研究问题', { exact: true }).fill('比较甲乙价格');
+  await page.getByLabel('研究问题', { exact: true }).fill('核验网页内容');
   await page.getByText('搜索网上资料', { exact:true }).click();
+  await page.getByLabel('搜索关键词').fill('正文示例');
+  const grant = page.getByRole('checkbox',{name:/允许本轮自动搜索/});
+  assert.equal(await grant.count(),1);
+  assert.equal(await grant.isChecked(),false);
+  await grant.check();
+  await page.getByRole('button',{name:'开始研究',exact:true}).click();
+  await page.locator('.research-result').waitFor();
+  assert.match(await page.locator('.research-result').innerText(),/已核验的网页正文/);
+  await page.getByRole('button',{name:'新建研究',exact:true}).click();
+  await page.getByLabel('研究类型').selectOption('research');
+  await page.getByLabel('研究问题',{exact:true}).fill('比较甲乙价格');
+  await page.getByText('搜索网上资料',{exact:true}).click();
   await page.getByLabel('搜索关键词').fill('报价示例');
+  assert.equal(await grant.isChecked(),false);
   await page.getByRole('button',{name:'联网搜索',exact:true}).click();
   await page.getByRole('button',{name:'取消搜索'}).waitFor();
   const blocked = await page.getByRole('button',{name:'开始研究',exact:true}).isDisabled();
@@ -182,6 +205,7 @@ try {
     JSON.stringify({
       passed: true,
       checks: [
+        'scoped automated web search and reset',
         'opt-in search and preview',
         'Markdown, Word and printable HTML downloads',
         'file uploads',

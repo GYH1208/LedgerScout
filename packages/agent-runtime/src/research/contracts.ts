@@ -1,10 +1,11 @@
+import type { Sheet } from './amount.js';
 import type { RunStatus, ChatMessage } from '../types.js';
 import type { RunResult } from '../runtime.js';
 import type { BudgetLimits } from '../limits.js';
 export type { BudgetLimits } from '../limits.js';
 export type TaskKind = 'research' | 'ethereum';
 export const fileKinds = ['txt', 'markdown', 'pdf', 'docx', 'csv', 'xlsx'] as const;
-export type FileInfo = { kind: (typeof fileKinds)[number]; fileHash: string; warnings: string[] };
+export type FileInfo = { kind: (typeof fileKinds)[number]; fileHash: string; warnings: string[]; sheets?: Sheet[] };
 export type WebOrigin = { url: string; provider: 'wiki' | 'brave'; retrievedAt: string };
 export type TextInput = { title: string; text: string; web?: WebOrigin; file?: FileInfo & { pages?: string[] } };
 export type Source = {
@@ -14,6 +15,8 @@ export type Source = {
   kind: 'user_text' | FileInfo['kind'];
   title: string;
   fileHash?: string;
+  sheets?: Sheet[];
+  pageSnapshot?: true;
   web?: WebOrigin;
   warnings?: string[];
   fetchedAt: string;
@@ -25,6 +28,7 @@ export type Evidence = {
   id: string;
   sourceId: string;
   sourceHash: string;
+  calculation?: {name:string; args:Record<string,unknown>};
   locator: {
     kind: 'paragraph';
     page?: number;
@@ -59,7 +63,10 @@ export type BudgetState = {
   elapsedMs: number;
   reservedMs: number;
 };
+export type WebGrant = {provider:'wiki'|'brave';query:string};
+export type WebHit = {title:string;url:string;excerpt:string};
 export type Task = {
+  web?: WebGrant;
   version: 1;
   id: string;
   sessionId: string;
@@ -108,6 +115,7 @@ export type ResearchCheckpoint = {
   evidence: Evidence[];
   messages: ChatMessage[];
   capabilityVersions: Record<string, number>;
+  webHits?: WebHit[];
   cache: [string, unknown][];
   noProgress: [string, number][];
   completedCalls: [string, unknown][];

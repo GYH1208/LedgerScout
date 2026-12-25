@@ -143,7 +143,7 @@ export class WebStore {
     // Keep the immutable full snapshot on disk. History polling only needs cited passages.
     const cited=new Set(result.citedEvidenceIds);
     const evidence = result.evidence.filter(e=>cited.has(e.id));
-    const json=JSON.stringify({...result,recentResearch:undefined,evidence});if(Buffer.byteLength(json)>2_000_000)throw Error('Research result too large');
+    const json=JSON.stringify({...result,sources:result.sources.map(({sheets,...source})=>source),recentResearch:undefined,evidence});if(Buffer.byteLength(json)>2_000_000)throw Error('Research result too large');
     this.transaction(()=>{
       this.db.prepare('UPDATE jobs SET status=?,run_id=?,error=NULL,result_json=?,updated_at=? WHERE id=?').run(result.task.status,result.runId,json,new Date().toISOString(),id);
       for(const source of result.sources){const existing=this.db.prepare('SELECT hash FROM research_sources WHERE session_id=? AND source_id=?').get(result.sessionId,source.id);if(existing&&existing.hash!==source.hash)throw Error('Immutable source changed');this.db.prepare('INSERT OR IGNORE INTO research_sources VALUES(?,?,?)').run(result.sessionId,source.id,source.hash);}

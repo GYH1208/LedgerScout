@@ -20,7 +20,7 @@ function plain(value: unknown) {
       .replaceAll('&amp;', '&').replace(/\s+/g, ' ').trim() : '';
 }
 
-async function boundedJson(response: Response, signal: AbortSignal) {
+export async function boundedJson(response: Response, signal: AbortSignal) {
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(()=>{});
     if (response.status === 429) throw new SearchError(429, '搜索额度用尽或请求过快，请稍后再试');

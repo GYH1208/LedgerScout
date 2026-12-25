@@ -39,7 +39,7 @@ function excerpt(text: string, cap: number, query?: string) {
 function turnContext(run: ResearchResult, latest: boolean) {
   const cited = new Set(run.citedEvidenceIds);
   const fragments = run.sources.flatMap(({ id }) =>
-    run.evidence.filter((e) => e.sourceId === id)
+    run.evidence.filter((e) => e.sourceId === id && !e.calculation)
       .flatMap((e, i) => cited.has(e.id) ? [{ sourceId: id, fragment: i + 1 }] : []),
   );
   return {

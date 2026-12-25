@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
 import { redact } from '@ledgerscout/chain-data';
+import { researchWeb } from './research-web.js';
+import { validGrant } from '../../agent-runtime/src/research/web-tools.js';
 import { importMaterials, MaterialError } from './research-files.js';
-import { searchSources, SearchError, type SearchOptions } from './research-search.js';
+import { searchKey, searchSources, SearchError, type SearchOptions } from './research-search.js';
 import { providerSecrets } from './provider-secrets.js';
 import { WebStore } from './storage.js';
 import type { HistoryFilter, SessionAction } from './history-index.js';
@@ -147,8 +149,10 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       const hasOrigins = kind === 'research' && Array.isArray(body.texts) && body.texts.some(t=>t?.web);
       const metaBytes=attachments?Buffer.byteLength(JSON.stringify({...body,files:undefined})):bytes;
       if(metaBytes>(kind==='research'&&body.texts!==undefined?(hasOrigins?27200:24000):16384))throw new HttpError(413,'请求过大');
-      if(Object.keys(body).some(k=>!['question','sessionId','resumeRunId','kind','texts','files'].includes(k)))throw new HttpError(400,'不支持的请求字段');
+      if(Object.keys(body).some(k=>!['question','sessionId','resumeRunId','kind','texts','files','web'].includes(k)))throw new HttpError(400,'不支持的请求字段');
       const {question,sessionId,resumeRunId}=body,resume=resumeRunId!==undefined;
+      const web=body.web;
+      if(web!==undefined&&(kind!=='research'||resume||!validGrant(web)))throw new HttpError(400,'联网授权需指定搜索服务和独立关键词');
       if(sessionId!==undefined&&!validId(sessionId,'s')||resumeRunId!==undefined&&!validId(resumeRunId,'r'))throw new HttpError(400,'无效的会话或运行 ID');
       if(resume?!sessionId||question!==undefined:typeof question!=='string'||!question.trim()||question.length>4000)throw new HttpError(400,'恢复不能附带新问题；研究问题需为 1–4000 字符');
       if(sessionId&&!db.hasSession(String(sessionId)))throw new HttpError(404,'未找到此 Web 会话');
@@ -166,8 +170,10 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       const direct=kind==='ethereum' && capabilities.configured.alchemy && (directResume||!resume&&isDirectBalanceQuestion(String(question)));
       if(!direct&&!capabilities.capabilities[kind].ready)throw new HttpError(503,kind==='research'?'请先在本地 .env 配置 DeepSeek 密钥':'链上研究需配置 DeepSeek 和至少一个链上数据源（Alchemy 或 Etherscan）');
       const config=load(),secretValues=secrets();
+      if(web?.provider==='brave'&&!(options.search?.key??searchKey)())throw new HttpError(503,'请先配置 BRAVE_SEARCH_API_KEY 或选择中文维基百科');
+      if(web&&redact(web.query,secretValues)!==web.query)throw new HttpError(400,'关键词中含本地密钥，请移除');
       let materials:TextInput[]|undefined;
-      if(attachments||body.texts!==undefined){
+      if(attachments||body.texts!==undefined||web){
         if(sessionId){
           const previous=await new ResearchStore(base,String(sessionId)).loadLatest();
           if(previous?.sources.length)throw new HttpError(409,'请新建研究以更换已有材料。');
@@ -200,7 +206,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
           };
           const common={input:resume?'':String(question).trim(),sessionId:accepted.sessionId,...(resume?{resumeRunId:String(resumeRunId)}:{}),outputDirectory:base,signal:controller.signal,secrets:secretValues,onEvent};
           await dispatchTask<void>(kind,{research:async()=>{
-            const result=await(options.runResearch??runResearch)({...common,...(materials?{texts:materials}:{}),request:options.runResearch?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
+            const result=await(options.runResearch??runResearch)({...common,...(web?{web}:{}),webReader:researchWeb(options.search??{},secretValues),...(materials?{texts:materials}:{}),request:options.runResearch?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
             if(allowWrites)db.finishResearch(accepted.jobId,redact(result,secretValues) as ResearchResult);
           },ethereum:async()=>{
             const result=await(options.run??runAgent)({...common,fastBalance:!options.run||!capabilities.configured.deepseek,config:config.chain,request:options.run||direct?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
@@ -222,7 +228,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
     if(req.method==='GET'&&researchEvidence){
       const job=db.get(researchEvidence[1]!);const ref=db.researchRefs(researchEvidence[1]!).find(e=>e.evidenceId===researchEvidence[2]);
       if(!job||job.kind!=='research'||!job.runId||!ref||!job.research?.citedEvidenceIds.includes(ref.evidenceId))throw new HttpError(404,'该研究未引用此证据');
-      try{const result=await new ResearchStore(base,job.sessionId).loadSummary(job.runId),evidence=result.evidence.find(e=>e.id===ref.evidenceId);if(!evidence||createHash('sha256').update(JSON.stringify(evidence)).digest('hex')!==ref.hash)throw Error();const source=result.sources.find(s=>s.id===evidence.sourceId);return send(res,200,clean({source,evidence}));}
+      try{const result=await new ResearchStore(base,job.sessionId).loadSummary(job.runId),evidence=result.evidence.find(e=>e.id===ref.evidenceId);if(!evidence||createHash('sha256').update(JSON.stringify(evidence)).digest('hex')!==ref.hash)throw Error();const source=result.sources.find(s=>s.id===evidence.sourceId);return send(res,200,clean({source:{...source,sheets:undefined},evidence}));}
       catch{throw new HttpError(404,'证据缺失或校验失败，请检查本地原始记录');}
     }
     const evidence=/^\/api\/evidence\/(j_[a-zA-Z0-9_-]+)\/(q_[a-zA-Z0-9_-]+)$/.exec(url.pathname);

@@ -31,7 +31,7 @@ async function parseOffice(kind: string, bytes: Buffer, signal: AbortSignal) {
       worker.once('exit', () => reject(Error('invalid')));
       if (stop.aborted) onAbort();
     });
-    return { text: parsed.text ?? summarizeTables(parsed.sheets!), warnings: parsed.warnings };
+    return { text: parsed.text ?? summarizeTables(parsed.sheets!), sheets: parsed.sheets, warnings: parsed.warnings };
   } catch (error) {
     signal.throwIfAborted();
     const code = error instanceof Error ? error.message : '';
@@ -89,8 +89,8 @@ export async function importMaterials(
       fileHash = createHash('sha256').update(bytes).digest('hex');
     const kind = title.split('.').at(-1).toLowerCase();
     if (kind === 'docx' || kind === 'csv' || kind === 'xlsx') {
-      const { text, warnings } = await parseOffice(kind, bytes, signal);
-      result.push({ title, text, file: { kind, fileHash, warnings } });
+      const { text, warnings, sheets } = await parseOffice(kind, bytes, signal);
+      result.push({ title, text, file: { kind, fileHash, warnings, ...(sheets ? { sheets } : {}) } });
     } else if (/\.pdf$/i.test(title)) {
       if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new MaterialError('文件缺少 PDF 标识。');
       try {

@@ -6,6 +6,9 @@
 .web-sources form {display:flex; gap:6px; flex-wrap:wrap;}
 .web-sources input,.web-sources select {padding:8px; background:#fff; border:1px solid #d0d6e0; border-radius:8px; min-width:0; font-size:13px;}
 .web-sources input {flex:1 1 135px;}
+.web-sources .web-consent {display:flex;align-items:flex-start;gap:8px;margin-top:10px;line-height:1.6;cursor:pointer;}
+.web-sources .web-consent input {flex:none;margin:4px 0;accent-color:#056bcc;}
+.web-sources strong {font-size:12px;font-weight:500;}
 .web-sources button {background:#056bcc; color:white; font-size:13px; padding:8px 12px; border-radius:8px;}
 .web-sources button:disabled {opacity:.55;}
 .web-sources a {color:#005cb7; overflow-wrap:anywhere;}

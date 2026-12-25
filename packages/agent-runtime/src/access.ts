@@ -1,4 +1,5 @@
 import type { Config } from '@ledgerscout/chain-data';
+import { registerTools } from './research/registry.js';
 import { toolDefinitions } from './tools.js';
 
 /** Configuration only. The provider may still deny a particular endpoint. */
@@ -26,7 +27,7 @@ export function chainAccess(
     range && Number.isSafeInteger(+range[2]!) && +range[1]! <= +range[2]!
       ? { startBlock: +range[1]!, endBlock: +range[2]! }
       : undefined;
-  const tools = toolDefinitions.filter(({ name }) => {
+  const tools = registerTools(toolDefinitions, ({ name }) => {
     if (name === 'read_query_evidence' || name === 'analyze_asset_flows') return true;
     if (historyOnly) return false;
     if (name === 'get_eth_balance') return access.balance;

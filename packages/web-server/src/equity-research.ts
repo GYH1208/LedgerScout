@@ -108,6 +108,7 @@ export function createResearchRunner(
               url: d.url,
               filed: d.publishedAt,
               sourceDocumentId: d.id,
+              document: d,
             }),
           );
           job.queries.push({
@@ -158,7 +159,7 @@ export function createResearchRunner(
         );
         if (existing) {
           const proof = await store.readEvidence(existing.queryId);
-          return { queryId: existing.queryId, text: String(proof.data.text) };
+          return { queryId: existing.queryId, text: String(proof.data.text ?? ''), document: proof.data.document };
         }
         // A fresh transport must re-verify the exact original filing link through
         // the same CIK's current SEC submissions before it is allowed to fetch it.
@@ -205,7 +206,7 @@ export function createResearchRunner(
             url: filing.url,
             filed: filing.filed,
             text,
-            truncated: text.length >= 30_000,
+            document, truncated: document.chunks.length > 3 || !!document.warnings.length,
           }),
         );
         job.queries.push({
@@ -216,7 +217,7 @@ export function createResearchRunner(
           data: { accession: filing.accession, filed: filing.filed },
         });
         store.finish(safe(job));
-        return { queryId: proof.id, text };
+        return { queryId: proof.id, text, document };
       };
       function recoverySourceQuery(queryId: string) {
         const original = store.run(job.sessionId, job.resumeOf!)!.queries.find((q) => q.queryId === queryId);
@@ -242,7 +243,7 @@ export function createResearchRunner(
           )
             throw Error('UNAUTHORIZED_EVIDENCE');
           const q = await store.readEvidence(queryId);
-          return { queryId, text: String(q.data.text), source: q.source };
+          return { queryId, text: String(q.data.text ?? ''), source: q.source, document: q.data.document };
         },
         secrets: secrets(),
         saveCheckpoint: async (cp) => {

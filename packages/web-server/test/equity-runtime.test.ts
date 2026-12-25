@@ -65,7 +65,10 @@ test('a complete disclosure-backed research round can complete without formula n
   value.prices={symbol:'AAPL',bars:[{date:'2026-11-13',close:100}],adjustment:'split-adjusted',source:'verified-test-source',fetchedAt:value.fetchedAt};
   value.financials.annual=[{metric:'revenue',value:100,unit:'USD',start:'2025-01-01',end:'2025-12-31',filed:'2026-01-31',accession:'0000320193-26-000001',form:'10-K'}];
   const source=job();source.queries.push({queryId:'q_disclosure',symbol:'AAPL',source:'SEC disclosure',fetchedAt:value.fetchedAt,data:{}});
-  const result=await runEquityResearch({job:source,snapshot:value,peers:[],saveCheckpoint:async()=>{},request:async()=>({content:JSON.stringify({analysis:'依据已读取的披露说明 [q_disclosure]。',sourceRefs:['q_disclosure']})})});
+  const result=await runEquityResearch({job:source,snapshot:value,peers:[],saveCheckpoint:async()=>{},
+    readSavedDisclosure:async queryId=>({queryId,text:'风险披露原文',source:'SEC disclosure'}),
+    request:async req=>req.messages.some(m=>m.role==='tool')?{content:JSON.stringify({analysis:'依据已读取的披露说明 [q_disclosure]。',sourceRefs:['q_disclosure']})}:
+      {content:'',toolCalls:[{id:'read',name:'read_saved_disclosure',arguments:{queryId:'q_disclosure'}}]}});
   assert.equal(result.status,'completed');assert.deepEqual(result.answer!.dataGaps,[]);
 });
 

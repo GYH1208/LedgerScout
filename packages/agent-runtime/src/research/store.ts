@@ -17,14 +17,18 @@ import {
   type ResearchResult,
 } from './contracts.js';
 import { contentHash, maxMaterialBytes, maxChunks } from './evidence.js';
+import { validGrant, validHits } from './web-tools.js';
+import { calculateTable, validSheets } from './table-tools.js';
 import { reportFields } from './report.js';
 const unavailable = () => Error('Invalid or unavailable research snapshot');
 export function validateMaterials(sources: Source[], evidence: Evidence[], sessionId: string): void {
   if (
     !Array.isArray(sources) ||
-    sources.length > 4 ||
+    sources.filter(s=>!s.pageSnapshot).length > 4 || sources.filter(s=>s.pageSnapshot).length > 3 ||
     !Array.isArray(evidence) ||
-    evidence.length > maxChunks ||
+    evidence.length > maxChunks+60 ||
+    evidence.filter(e=>e.calculation).length>12 ||
+    evidence.filter(e=>!e.calculation&&!sources.find(s=>s.id===e.sourceId)?.pageSnapshot).length>maxChunks ||
     new Set(sources.map((s) => s.id)).size !== sources.length ||
     new Set(evidence.map((e) => e.id)).size !== evidence.length
   )
@@ -39,6 +43,8 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
       s.sessionId !== sessionId ||
       (s.kind !== 'user_text' && !fileKinds.includes(s.kind)) ||
       (s.web !== undefined && (s.kind !== 'user_text' || !validWebOrigin(s.web))) ||
+      (s.sheets!==undefined&&(!['xlsx','csv'].includes(s.kind)||!validSheets(s.sheets))) ||
+      (s.pageSnapshot!==undefined&&(s.pageSnapshot!==true||!s.web)) ||
       s.revision !== 1 ||
       typeof s.title !== 'string' ||
       s.title.length > 100 ||
@@ -54,7 +60,11 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
     )
       throw unavailable();
     const pages: number[] = [];
-    const rows = evidence.filter((e) => e.sourceId === s.id);
+    const rows = evidence.filter((e) => e.sourceId === s.id&&!e.calculation);
+    for(const e of evidence.filter(e=>e.sourceId===s.id&&e.calculation)){
+      if(!s.sheets||!validResearchId(e.id,'e')||e.sourceHash!==s.hash||e.version!==1||
+        e.text!==calculateTable(s,e.calculation!.name,e.calculation!.args))throw unavailable();
+    }
     if (!rows.length) throw unavailable();
     let paragraph = 1,
       offset = 0,
@@ -99,8 +109,9 @@ export function validateMaterials(sources: Source[], evidence: Evidence[], sessi
     }
     parts.push(text);
     const size = Buffer.byteLength(parts.join('\n\n'));
-    if (s.kind === 'user_text' && (parts.length > 64 || (pasted += size) > 16000)) throw unavailable();
-    bytes += size;
+    if(s.pageSnapshot&&(size>16000||parts.length!==1))throw unavailable();
+    if (!s.pageSnapshot&&s.kind === 'user_text' && (parts.length > 64 || (pasted += size) > 16000)) throw unavailable();
+    if(!s.pageSnapshot)bytes += size;
     if (contentHash(s, parts, pages) !== s.hash) throw unavailable();
   }
   if (bytes > maxMaterialBytes || evidence.some((e) => !sources.some((s) => s.id === e.sourceId)))
@@ -174,8 +185,12 @@ function validateGrants(task: ResearchCheckpoint['task'], sources: Source[]) {
   if (
     JSON.stringify([...task.sourceIds].sort()) !== JSON.stringify(ids) ||
     JSON.stringify([...task.resourceIds].sort()) !== JSON.stringify(ids) ||
-    task.allowedCapabilities.length !== 1 ||
-    task.allowedCapabilities[0] !== 'text'
+    task.allowedCapabilities[0] !== 'text' ||
+    new Set(task.allowedCapabilities).size!==task.allowedCapabilities.length ||
+    task.allowedCapabilities.some(id=>!['text','documents','tables','web'].includes(id)) ||
+    task.allowedCapabilities.includes('tables')!==sources.some(s=>!!s.sheets) ||
+    task.allowedCapabilities.includes('web')!==(task.web!==undefined) ||
+    (task.web!==undefined&&!validGrant(task.web))
   )
     throw unavailable();
 }
@@ -208,7 +223,7 @@ async function directory(base: string, parts: string[], create: boolean) {
   }
   return path;
 }
-export async function readResearchJson(base: string, parts: string[], max = 4_000_000): Promise<unknown> {
+export async function readResearchJson(base: string, parts: string[], max = 14_000_000): Promise<unknown> {
   const filename = parts.at(-1)!;
   if (!/^[a-zA-Z0-9_-]+\.json$/.test(filename)) throw unavailable();
   const dir = await directory(base, parts.slice(0, -1), false);
@@ -276,7 +291,8 @@ export class ResearchStore {
     if (
       task.budget.models >= task.limits.maxModelRequests ||
       task.budget.elapsedMs + task.budget.reservedMs >= task.limits.runTimeoutMs ||
-      JSON.stringify(cp.capabilityVersions) !== '{"text":1}' ||
+      JSON.stringify(cp.capabilityVersions)!==JSON.stringify(Object.fromEntries(task.allowedCapabilities.map(id=>[id,1]))) ||
+      (cp.webHits!==undefined&&(!task.web||!validHits(task.web,cp.webHits))) ||
       !Array.isArray(cp.messages) ||
       !cp.messages.every(
         (m: unknown) =>
@@ -370,8 +386,12 @@ export class ResearchStore {
       validateGrants(parent.task, parent.sources);
       validateUsage(parent.tokenUsage, parent.task.budget.models);
       if (
-        JSON.stringify(parent.sources) !== JSON.stringify(cp.sources) ||
-        JSON.stringify(parent.evidence) !== JSON.stringify(cp.evidence) ||
+        JSON.stringify(parent.sources)!==JSON.stringify(child.sources.slice(0,parent.sources.length)) ||
+        JSON.stringify(parent.evidence)!==JSON.stringify(child.evidence.slice(0,parent.evidence.length)) ||
+        child.sources.slice(parent.sources.length).some(s=>!parent.task.web||!s.pageSnapshot) ||
+        child.evidence.slice(parent.evidence.length).some(e=>!e.calculation&&parent.task.sourceIds.includes(e.sourceId)) ||
+        JSON.stringify(parent.task.web)!==JSON.stringify(child.task.web) ||
+        (parent.webHits!==undefined&&JSON.stringify(parent.webHits)!==JSON.stringify(child.webHits)) ||
         JSON.stringify(parent.recentResearch) !== JSON.stringify(cp.recentResearch) ||
         JSON.stringify(parent.capabilityVersions) !== JSON.stringify(cp.capabilityVersions) ||
         parent.task.goal !== cp.task.goal

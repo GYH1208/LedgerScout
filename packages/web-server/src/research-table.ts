@@ -1,23 +1,7 @@
-import { Decimal } from 'decimal.js';
-
-export type Cell = { value: string; numeric?: boolean; skipped?: boolean };
-export type Row = { index: number; cells: Cell[] };
-export type Sheet = { name: string; rows: Row[] };
-export type ParsedUpload = { text?: string; sheets?: Sheet[]; warnings: string[] };
-
-// Bound input magnitude and scale so even 5000 unlike decimals sum exactly.
-// The one inexact operation, division, is explicitly rounded for display.
-const Amount = Decimal.clone({ precision: 100, rounding: Decimal.ROUND_HALF_UP });
-function asAmount(cell: Cell) {
-  const value = cell.value.trim();
-  if (!cell.numeric || value.length > 48 || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d{1,2})?$/i.test(value))
-    return;
-  const number = new Amount(value);
-  if (number.e <= 39 && number.decimalPlaces() <= 40) return number;
-}
-function column(index: number): string {
-  return (index >= 26 ? column(Math.floor(index / 26) - 1) : '') + String.fromCharCode(65 + index % 26);
-}
+import type { Decimal } from 'decimal.js';
+import { Amount, asAmount, column, type Sheet } from '../../agent-runtime/src/research/amount.js';
+export type { Cell, Row, Sheet } from '../../agent-runtime/src/research/amount.js';
+export type ParsedUpload = { text?:string; sheets?:Sheet[]; warnings:string[] };
 
 export function summarizeTables(sheets: Sheet[]) {
   const summaries: string[] = [], records: string[] = [];

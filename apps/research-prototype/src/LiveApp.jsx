@@ -294,6 +294,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
     [draftKind,setDraftKind]=useState(initialKind),
     [files,setFiles]=useState([]),
     [materials,setMaterials]=useState([{title:"材料1",text:""}]),
+    [web,setWeb]=useState(null),
     [searching,setSearching]=useState(false),
     [sending, setSending] = useState(false),
     [nav, setNav] = useState(false),
@@ -351,6 +352,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
   }, [panel, narrow]);
   function choose(id) {
     setActive(id);
+    setWeb(null);
     setMaterials([{title:"材料1",text:""}]);
     setFiles([]);
     setQuestion("");
@@ -376,10 +378,12 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
       const next = await startRun({
         question: question.trim(),
         kind,
+        ...(attach && web ? {web} : {}),
         ...(attach?{texts,...(files.length?{files:await Promise.all(files.map(encodeUpload))}:{})}:{}),
         ...(active ? { sessionId: active } : {}),
       });
       setActive(next.sessionId);
+      setWeb(null);
       history.setFilter("all");
       history.setQuery("");
       setMaterials([{title:"材料1",text:""}]);
@@ -454,7 +458,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
     }
   }
   const materialForm = <>
-    <WebSources key={active ?? 'new'} {...{ materials, setMaterials, files, notify }}
+    <WebSources key={active ?? 'new'} {...{ materials, setMaterials, files, notify, web, setWeb }}
       busy={state.busy||sending} pending={searching} setPending={setSearching}/>
     <ResearchMaterials {...{materials,setMaterials,files,setFiles,notify}} busy={state.busy||sending}/>
   </>;
@@ -541,7 +545,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
               <h1>{kind==="research"?"从材料中，找到清晰的结论。":"看清链上资金的来龙去脉。"}</h1>
               <p>{kind==="research"?"上传文件或粘贴文本，提出你的研究问题。":"从一个地址、一个问题开始。"}</p>
             </div>
-            <div className="research-mode"><label htmlFor="research-kind">研究类型</label><select id="research-kind" value={draftKind} onChange={e=>setDraftKind(e.target.value)} disabled={state.busy||sending}><option value="ethereum">链上研究</option><option value="research">通用研究</option></select></div>
+            <div className="research-mode"><label htmlFor="research-kind">研究类型</label><select id="research-kind" value={draftKind} onChange={e=>{setDraftKind(e.target.value);setWeb(null);}} disabled={state.busy||sending}><option value="ethereum">链上研究</option><option value="research">通用研究</option></select></div>
             {kind==="ethereum" && chain?.ready && !chain.dateWindow &&
               <p className="material-note">{chain.explicitBlocksOnly
                 ? "仅配置了 Etherscan。请指定普通交易的区块范围，例如“区块 100 到 200”。"

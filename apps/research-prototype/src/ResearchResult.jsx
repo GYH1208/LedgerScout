@@ -5,7 +5,7 @@ const label = {
   user_text: '用户提供文本', pdf: 'PDF', txt: 'TXT', markdown: 'Markdown',
   docx: 'DOCX', csv: 'CSV', xlsx: 'XLSX',
 };
-const locationOf = (e) => (e.locator.page ? '第 ' + e.locator.page + ' 页' : '段落' + e.locator.start);
+const locationOf = (e) => e.calculation ? '表格计算' : (e.locator.page ? '第 ' + e.locator.page + ' 页' : '段落' + e.locator.start);
 const statuses = {
   completed: '研究完成',
   partial: '部分研究结果',
@@ -69,7 +69,7 @@ export function ResearchResult({ run, onEvidence, resume, busy }) {
                 <span>
                   [{i + 1}] {source?.title} · {locationOf(e)}
                   <small>
-                    {label[source?.kind]} · 快照版本{source?.revision}
+                    {source?.pageSnapshot ? '网页正文' : label[source?.kind]} · 快照版本{source?.revision}
                   </small>
                 </span>
               </button>
@@ -101,12 +101,12 @@ export function ResearchEvidence({ data }) {
   return (
     <div className="evidence-content live-evidence">
       <div className="evidence-kicker">
-        {data.source.web ? '网页摘录' : label[data.source.kind]} · {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
+        {data.source.pageSnapshot ? '网页正文' : data.source.web ? '网页摘录' : label[data.source.kind]} · {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
       </div>
       <h3>{data.source.title}</h3>
       {data.source.web && <p className="full-address">
         {data.source.web.provider === 'wiki' ? '中文维基百科' : 'Brave'} · 检索时间 {data.source.web.retrievedAt}
-        <br />原始网址 {data.source.web.url}<br />摘录可能经过编辑，请核对原网页。
+        <br />原始网址 {data.source.web.url}<br />{data.source.pageSnapshot ? '正文已提取，请核对原网页。' : '摘录可能经过编辑，请核对原网页。'}
       </p>}
       <p>
         {locationOf(data.evidence)} · 字符 {data.evidence.locator.charStart + 1}–

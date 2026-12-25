@@ -91,14 +91,30 @@ function headingKind(title:string):SectionKind|undefined {
  if(/^item\s*\d+[a-z]?[. :—–-]+\S/.test(s))return'other';
 }
 
+const topics: [RegExp,string[]][] = [
+ [/竞争/,['competition','competitive pressures']], [/毛利/,['gross margin','gross profit']],
+ [/确认收入|收入确认|营收确认/,['revenue recognition','recognize revenue']],
+ [/研发|研究与开发/,['research and development']], [/经营现金流|经营活动/,['operating activities']],
+ [/自由现金流/,['free cash flow']], [/现金流/,['cash flows']], [/风险因素|主要风险/,['risk factors']],
+ [/人工智能|生成式/,['artificial intelligence','generative ai']], [/资本开支|资本支出/,['capital expenditures']],
+ [/营收|营业收入/,['revenue']], [/净利润/,['net income']], [/订阅/,['subscription']],
+ [/续约|留存/,['renewal','retention']], [/管理层讨论/,["management's discussion"]]
+];
 /** Local lexical relevance only; an empty/no-match query returns document-order excerpts. */
-export function retrieveChunks(document:DiscoveryDocument,query:string,options:{offset?:number;limit?:number}={}):{chunks:EvidenceChunk[];total:number;nextOffset:number|null}{
+export function retrieveChunks(document:DiscoveryDocument,query:string,options:{offset?:number;limit?:number;strict?:boolean}={}):{chunks:EvidenceChunk[];total:number;nextOffset:number|null}{
  const offset=options.offset??0,limit=options.limit??6;
  if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>20)throw Error('INVALID_PAGINATION');
  const terms=[...new Set(query.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)??[])].slice(0,40);
- const scored=document.chunks.map((chunk,index)=>({chunk,index,score:terms.reduce((sum,term)=>sum+(chunk.text.toLowerCase().includes(term)?1:0),0)}));
+ const phrases=topics.filter(([pattern])=>pattern.test(query)).flatMap(([,aliases])=>aliases);
+ if(query.trim().length>1)phrases.push(query.trim().toLowerCase());
+ const scored=document.chunks.map((chunk,index)=>{
+  const text=chunk.text.toLowerCase().replace(/\s+/g,' ');
+  const score=terms.reduce((sum,term)=>sum+Number(text.includes(term)),0)
+    +phrases.reduce((sum,term)=>sum+(text.includes(term)?5:0),0);
+  return{chunk,index,score};
+ });
  const matches=scored.filter(x=>x.score>0);
- const ordered=matches.length?matches.sort((a,b)=>b.score-a.score||a.index-b.index):scored;
+ const ordered=matches.length?matches.sort((a,b)=>b.score-a.score||a.index-b.index):options.strict?[]:scored;
  const total=ordered.length;
  return{chunks:ordered.slice(offset,offset+limit).map(x=>x.chunk),total,nextOffset:offset+limit<total?offset+limit:null};
 }

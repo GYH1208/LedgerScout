@@ -175,6 +175,8 @@ export function createEquityService(options: EquityServiceOptions) {
           ? [...company.financials.annual, ...company.financials.quarterly]
           : Array.isArray(proof.data)
           ? proof.data
+          : proof.data?.document && ['SEC disclosure','Issuer disclosure'].includes(proof.source)
+          ? [{...proof.data, document:undefined, passages:job.answer?.passages?.filter(p=>p.queryId===proof.queryId)}]
           : [proof.data];
       return {
         status: 200,

@@ -42,6 +42,13 @@ test('exports preserve partial status, linked findings, provenance and omissions
   }
 });
 
+test('exports distinguish program calculations and fetched pages from typed excerpts', async()=>{
+ const table={...run,evidence:run.evidence.map(e=>({...e,calculation:{name:'query_table',args:{column:'B'}}}))};
+ const page={...run,sources:[{...run.sources[0],pageSnapshot:true,web:{url:'https://example.org/',provider:'brave',retrievedAt:'2026-09-01T10:00:00.000Z'}}]};
+ assert.match(await makeReport(table,'md').blob.text(),/表格计算/);
+ assert.match(await makeReport(page,'md').blob.text(),/网页正文/);
+ assert.doesNotMatch(await makeReport(page,'md').blob.text(),/摘录可能经过编辑/);
+});
 test('a later web citation keeps the original URL and retrieval time across formats', async () => {
   const web = { url:'https://example.org/report', provider:'brave', retrievedAt:'2026-09-01T10:00:00.000Z' };
   const report = {...run,sources:[{...run.sources[0], title:'报告', web}]};

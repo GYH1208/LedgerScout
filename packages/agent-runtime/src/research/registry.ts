@@ -1,6 +1,19 @@
 import { compile } from '@earendil-works/pi-schema';
 import type { RuntimeTool } from '../types.js';
 import type { Task } from './contracts.js';
+/** Apply the same visibility and uniqueness checks before exposing any domain's tools to Pi. */
+export function registerTools<T extends { name: string }>(
+  definitions: T[],
+  enabled: (t: T) => boolean = () => true,
+): T[] {
+  const names = new Set<string>();
+  return definitions.filter((t) => {
+    if (!enabled(t)) return false;
+    if (names.has(t.name)) throw Error('Duplicate capability tool');
+    names.add(t.name);
+    return true;
+  });
+}
 export type Capability = {
   id: string;
   version: number;
@@ -13,7 +26,6 @@ export type Capability = {
   resultSchema: Record<string, unknown>;
 };
 export function createRegistry(capabilities: Capability[], task: Task, configured: string[]): RuntimeTool[] {
-  const names = new Set<string>();
   const tools: RuntimeTool[] = [];
   for (const capability of capabilities) {
     if (
@@ -24,8 +36,6 @@ export function createRegistry(capabilities: Capability[], task: Task, configure
       continue;
     const output = compile(capability.resultSchema);
     for (const tool of capability.tools) {
-      if (names.has(tool.name)) throw Error('Duplicate capability tool');
-      names.add(tool.name);
       const input = compile(tool.parameters),
         capabilityInput = compile(capability.inputSchema);
       tools.push({
@@ -42,5 +52,5 @@ export function createRegistry(capabilities: Capability[], task: Task, configure
       });
     }
   }
-  return tools;
+  return registerTools(tools);
 }

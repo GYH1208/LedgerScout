@@ -1,0 +1,140 @@
+import type { ChatMessage } from '../../agent-runtime/src/types.js';
+import type { DiscoveryDocument } from '../../equity-data/src/discovery-types.js';
+import { retrieveChunks } from '../../equity-data/src/documents.js';
+import type { Filing } from '../../equity-data/src/types.js';
+import type { EquityJob } from './equity-store.js';
+
+export type Disclosure = { queryId: string; text: string; document?: DiscoveryDocument };
+export type Passage = {
+  queryId: string;
+  text: string;
+  start?: number;
+  section?: string;
+  hash?: string;
+  comparison?: string;
+};
+export function filingPassage(proof: Disclosure, filing: Filing, args: Record<string, unknown>) {
+  const doc = proof.document;
+  const offset = Number(args.offset ?? 0);
+  const query = typeof args.query === 'string' ? args.query.trim() : '';
+  if (!doc || !Number.isSafeInteger(offset) || offset < 0 || (!args.section && !query))
+    throw Error('FULL_DISCLOSURE_REQUIRED');
+  let rows, total;
+  if (args.section) {
+    rows = doc.chunks.filter((c) => c.kind === args.section);
+    total = rows.length;
+  } else {
+    const found = retrieveChunks(doc, query, { offset, limit: 1, strict: true });
+    rows = found.chunks;
+    total = found.total;
+  }
+  const row = rows[args.section ? offset : 0];
+  const meta = {
+    accession: filing.accession,
+    form: filing.form,
+    filed: filing.filed,
+    total,
+    nextOffset: offset + 1 < total ? offset + 1 : null,
+    truncated: !!doc.warnings.length,
+  };
+  if (!row) return { ...meta, error: 'NO_MATCH' };
+  return {
+    ...meta,
+    queryId: proof.queryId,
+    start: row.start,
+    section: row.kind,
+    text: row.text,
+    hash: row.hash,
+  };
+}
+
+const readers = new Set([
+  'read_sec_disclosure',
+  'read_saved_disclosure',
+  'search_filing',
+  'read_filing_section',
+  'compare_filings',
+]);
+/** Inspect exactly what reached the model, including compacted or restored turns. */
+export function readPassages(messages: ChatMessage[], job: EquityJob): Passage[] {
+  const calls = new Map<string, string>(),
+    result: Passage[] = [];
+  const disclosures = new Set(
+    job.queries
+      .filter((q) => q.symbol === job.symbol && ['SEC disclosure', 'Issuer disclosure'].includes(q.source))
+      .map((q) => q.queryId),
+  );
+  for (const m of messages) {
+    if (m.role === 'assistant') for (const call of m.toolCalls ?? []) calls.set(call.id, call.name);
+    if (m.role !== 'tool' || !m.name || !m.callId || !readers.has(m.name) || calls.get(m.callId) !== m.name)
+      continue;
+    try {
+      const data = JSON.parse(m.content);
+      for (const p of m.name === 'compare_filings' ? (data.filings ?? []) : [data]) {
+        if (p.error || !disclosures.has(p.queryId) || typeof p.text !== 'string' || !p.text.trim()) continue;
+        result.push({
+          queryId: p.queryId,
+          text: p.text,
+          start: p.start,
+          section: p.section,
+          hash: p.hash,
+          comparison: m.name === 'compare_filings' ? m.callId : undefined,
+        });
+      }
+    } catch {
+      /* no readable proof */
+    }
+  }
+  return result;
+}
+
+export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[], gaps: Set<string>) {
+  const allowed = new Set(job.queries.map((q) => q.queryId));
+  const read = new Set(passages.map((p) => p.queryId));
+  const known = new Set(
+    job.queries.filter((q) => ['SEC disclosure', 'Issuer disclosure'].includes(q.source)).map((q) => q.queryId),
+  );
+  const draft = raw as { claims?: unknown; analysis?: unknown; sourceRefs?: unknown } | null;
+  const claims = Array.isArray(draft?.claims)
+    ? draft.claims
+    : [{ text: draft?.analysis, sourceRefs: draft?.sourceRefs }];
+  const refs = new Set<string>(),
+    lines: string[] = [];
+  for (const claim of claims) {
+    const ids: unknown[] = Array.isArray(claim?.sourceRefs) ? claim.sourceRefs : [];
+    const text = typeof claim?.text === 'string' ? claim.text.trim() : '';
+    const inline = text.match(/q_[A-Za-z0-9_-]+/g) ?? [];
+    if (
+      ids.some((id) => typeof id !== 'string' || !allowed.has(id) || (known.has(id) && !read.has(id))) ||
+      inline.some((id: string) => !ids.includes(id))
+    ) {
+      gaps.add('模型引用了未经授权或未读取的证据，相关解释未采用。');
+      continue;
+    }
+    if (!text || !ids.some((id) => read.has(String(id)))) {
+      gaps.add('部分论点缺少已读取的披露依据。');
+      continue;
+    }
+    const missing = ids.filter((id) => !inline.includes(id));
+    const line = text + missing.map((id) => ' [' + id + ']').join('');
+    if (lines.join('\n').length + line.length > 8000) {
+      gaps.add('部分解释超过长度限制。');
+      break;
+    }
+    lines.push(line);
+    for (const id of ids) refs.add(String(id));
+  }
+  const pairs = new Map<string, Set<string>>();
+  for (const passage of passages) {
+    if (!passage.comparison) continue;
+    if (!pairs.has(passage.comparison)) pairs.set(passage.comparison, new Set());
+    pairs.get(passage.comparison)!.add(passage.queryId);
+  }
+  for (const pair of pairs.values()) {
+    if (pair.size !== 2 || ![...pair].every((id) => refs.has(id))) {
+      gaps.add('两期对照缺少双方已读原文引用，未采用本次对照分析。');
+      return { analysis: '', refs: [] };
+    }
+  }
+  return { analysis: lines.join('\n\n'), refs: [...refs] };
+}

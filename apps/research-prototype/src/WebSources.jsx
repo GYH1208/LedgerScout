@@ -3,7 +3,7 @@ import { ArrowSquareOut, GlobeHemisphereWest } from '@phosphor-icons/react';
 import { searchWeb } from './live-api.js';
 import './web-sources.css';
 
-export function WebSources({ materials, setMaterials, files, busy, notify, pending, setPending }) {
+export function WebSources({ materials, setMaterials, files, busy, notify, pending, setPending, web, setWeb }) {
   const [provider,setProvider] = useState('wiki');
   const [query,setQuery] = useState('');
   const [preview,setPreview] = useState(null);
@@ -46,19 +46,24 @@ export function WebSources({ materials, setMaterials, files, busy, notify, pendi
     notify('已加入网页摘录，请核对后提交');
   }
   return <details className="web-sources" ref={details}>
-    <summary><GlobeHemisphereWest size={18}/><span>搜索网上资料</span></summary>
+    <summary><GlobeHemisphereWest size={18}/><span>搜索网上资料</span>{web && <strong>本轮已授权</strong>}</summary>
     <p>仅将搜索关键词发给所选服务。预览后可将摘录加入材料，提交研究时随材料发送给模型。请核对来源和日期。</p>
     <form onSubmit={submit}>
       <select aria-label="搜索服务" value={provider} disabled={pending||busy}
-        onChange={e=>{setProvider(e.target.value);setPreview(null);setError('');}}>
+        onChange={e=>{setWeb(null);setProvider(e.target.value);setPreview(null);setError('');}}>
         <option value="wiki">中文维基百科</option>
         <option value="brave">Brave 全网</option>
       </select>
       <input aria-label="搜索关键词" placeholder="输入独立关键词" maxLength={200} value={query} disabled={pending||busy}
-        onChange={e=>{setQuery(e.target.value);setPreview(null);}}/>
+        onChange={e=>{setWeb(null);setQuery(e.target.value);setPreview(null);}}/>
       {pending ? <button key="abort" type="button" onClick={()=>request.current?.abort()}>取消搜索</button> :
         <button key="query" type="submit" disabled={!query.trim()||busy}>联网搜索</button>}
     </form>
+    <label className="web-consent">
+      <input type="checkbox" disabled={pending || busy || !query.trim()} checked={!!web}
+        onChange={e=>setWeb(e.target.checked?{provider,query:query.trim()}:null)}/>
+      <span>允许本轮自动搜索以上关键词，并读取最多 3 个结果页。网页正文片段将发送给模型。更换关键词或服务后需重新勾选。</span>
+    </label>
     {provider==='brave' && <p>使用本机 BRAVE_SEARCH_API_KEY，可能产生搜索费用。</p>}
     {error && <p role="alert">{error}</p>}
     {preview && !preview.results.length && <p role="status">未找到可用摘录，可尝试其他关键词。</p>}
