@@ -5,6 +5,7 @@ import {
   parseExplore,
   type Passage,
   type ExploreInput,
+  type ExploreState,
 } from '../../equity-data/src/observation-types.js';
 import type { DiscoveryStore } from './discovery-store.js';
 import type { EquityStore } from './equity-store.js';
@@ -65,10 +66,19 @@ export function observationRoutes(o: Options) {
   function requireClean(value: unknown) {
     if (!isDeepStrictEqual(value, safe(value))) o.fail(400, '请移除密钥或敏感参数后重试');
   }
-  function checkRun(input: ExploreInput) {
-    if (!o.ready()) o.fail(503, '请先配置 DeepSeek，原话已保存在本机');
+  function checkRun(input: ExploreInput, progress?: ExploreState) {
+    if (progress?.stage !== 'done' && !o.ready()) o.fail(503, '请先配置 DeepSeek，原话已保存在本机');
     if (input.web && /(?:[a-z]+:\/\/|www\.)/i.test(input.web.query)) o.fail(400, '搜索只接受独立关键词');
-    if (input.web?.provider === 'brave' && !(o.search?.key ?? searchKey)())
+    // A saved search attempt consumes the grant even if no response arrived.
+    // Reading saved hits or completing analysis never dispatches a second search.
+    const receipt = progress?.collection;
+    const needsSearch =
+      (!progress || progress.stage === 'collect') &&
+      !receipt?.frozen &&
+      !receipt?.hits &&
+      !receipt?.attempts?.includes(-1) &&
+      !receipt?.failed.includes(-1);
+    if (input.web?.provider === 'brave' && needsSearch && !(o.search?.key ?? searchKey)())
       o.fail(503, '请配置 Brave Search 或选用中文维基百科');
     if (db.get(input.observationId)?.version !== input.expectedVersion)
       o.fail(409, '原判断已有新版本，请重新打开');

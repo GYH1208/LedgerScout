@@ -122,11 +122,37 @@ function RunningJob({ job, selected, choose, cancel, pending }) {
   );
 }
 
+const runErrors = {
+  INVALID_FRAME: '模型生成的拆解未通过校验，观察原话已保存在本机。',
+  INVALID_REFERENCE: '模型返回的引文与本轮原文不符，相关判断未被采用。',
+  INVALID_MODEL_JSON: '模型没有按要求返回可读取的结果，本阶段未完成。',
+  INVALID_ROLE_RESULT: '本阶段的分析未通过校验，已保留之前完成的分析。',
+  INVALID_SYNTHESIS: '综合判断未通过校验，已保留各方分析供核对。',
+  INVALID_PRIOR: '上次确认的判断与本轮记录不符，请重新打开观察。',
+  INVALID_PASSAGES: '原文片段未通过校验，请检查材料后重新验证。',
+  INVALID_PRIVATE_INPUT: '输入含有敏感信息，请移除后重新提交。',
+  INVALID_PRIVATE_OUTPUT: '模型回复含有敏感信息，已拦截本次结果。',
+  DOCUMENT_UNAVAILABLE: '无法读取原始公司披露，请检查本机缓存。',
+  REQUEST_TIMEOUT: '请求超时，已保留完成的阶段。',
+  RATE_LIMIT: '服务暂时限制了请求次数，请稍后再试。',
+  PERMISSION_DENIED: '服务拒绝访问，请检查密钥和访问权限。',
+};
+
+function runError(job) {
+  if (job.status === 'cancelled') return '本轮已取消，观察原话和已完成的阶段仍保留在本机。';
+  if (job.status === 'interrupted') return '本机服务重启后任务中断，已保存的进度仍然保留。';
+  if (job.status === 'exhausted') return '本轮已达到请求次数或时长上限，已保留完成的阶段。';
+  if (runErrors[job.error]) return runErrors[job.error];
+  if (job.error?.startsWith('INVALID_')) return '本阶段的材料或结果未通过校验，请检查原文和授权范围。';
+  return '本阶段未能完成，已保留观察原话和现有进度。请检查服务连接后重试。';
+}
+
 function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan }) {
   const { brief, change, outcome } = job.explore;
   const previous = detail.versions.find((v) => v.version === job.expectedVersion);
   const recorded = detail.decisions.find((d) => d.jobId === job.id);
   const canResume = job.resumable && !job.resumedBy;
+  const stopped = ['cancelled', 'interrupted', 'failed', 'exhausted'].includes(job.status);
   return (
     <section className="ob-result" aria-label="本轮观察研究">
       {recorded && (
@@ -147,10 +173,12 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
           <DraftDecision detail={detail} job={job} busy={busy} decide={decide} />
         </>
       )}
-      {!brief && (
+      {(!brief || stopped) && (
         <div role="status" className="ob-outcome">
           <h2>
-            {outcome === 'unchanged'
+            {stopped
+              ? `观察研究 · ${JOB_STATUS[job.status]}`
+              : outcome === 'unchanged'
               ? '没有新增证据'
               : outcome === 'insufficient'
               ? '可用证据不足'
@@ -161,9 +189,9 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
           {(outcome === 'unchanged' || outcome === 'insufficient') && job.counts.modelRequests === 0 && (
             <p>本轮未调用模型。</p>
           )}
-          {job.error && (
+          {stopped && (
             <p role="alert" className="eq-error">
-              {job.error}
+              {runError(job)}
             </p>
           )}
           <Gaps items={job.gaps} />
@@ -172,7 +200,11 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
               <button className="eq-button" disabled={busy} onClick={resume}>
                 显式恢复此任务
               </button>
-              <span className="ob-muted">沿用原授权、材料和剩余预算。</span>
+              <span className="ob-muted">
+                {job.explore.stage === 'done'
+                  ? '仅完成本机保存，不会再次调用模型或检索。'
+                  : '沿用原授权、材料和剩余预算，可能产生费用。'}
+              </span>
             </div>
           )}
         </div>
@@ -252,12 +284,12 @@ export default function ObservationWorkspace({
   const original = current?.observation;
   const jobs = current?.jobs ?? [];
   const job = jobs.find((j) => j.id === past) ?? jobs[0];
-  const value = draft ?? original?.question ?? '';
+  const compose = !job || editing || (job.mode === 'frame' && !job.explore.brief && job.status !== 'loading');
+  const value = (compose ? draft : null) ?? original?.question ?? '';
   const question = value.trim();
   const saved = original && question === original.question;
   const expectedVersion = saved ? original.version : 0;
   const configured = Boolean(state.configured?.deepseek);
-  const compose = !job || editing || (job.mode === 'frame' && !job.explore.brief && job.status !== 'loading');
   const canRun = Boolean(question) && configured && !busy;
   const initialized = !observationId || current;
 
@@ -294,6 +326,7 @@ export default function ObservationWorkspace({
       return body ? api.runObservation(record.id, body) : record;
     });
     if (ok && alive.current) {
+      setDraft(null);
       setEditing(false);
       setMaterials(false);
       setPast(null);
@@ -320,8 +353,12 @@ export default function ObservationWorkspace({
     if (data && alive.current) onPrefill(data);
   }
   async function resume() {
+    if (!saved || busy) return;
     const result = await action(() => api.resume(job.id));
     if (result && alive.current) {
+      setDraft(null);
+      setEditing(false);
+      setMaterials(false);
       setPast(null);
       onSelect(observationId);
       reload();
@@ -464,7 +501,7 @@ export default function ObservationWorkspace({
               verify={submit}
             />
           )}
-          {job && !editing && (
+          {job && saved && !editing && (
             <>
               {jobs.length > 1 && (
                 <div className="ob-job-choice">

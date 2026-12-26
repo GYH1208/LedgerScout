@@ -401,8 +401,21 @@ export function checkRefs(refs: Ref[], sent: Passage[]): Ref[] {
   });
 }
 
+function textKey(p: Passage, text: string) {
+  return hash(JSON.stringify([p.kind, p.symbol, p.url, hash(text)]));
+}
+
+// Compare complete statements within the selected lines. Substrings could
+// drop a negation or qualification. The frozen passage hash stays unchanged.
+export function materialSentences(p: Passage) {
+  return Array.from(sentences.segment(p.text), ({ segment }) => {
+    const text = segment.trim();
+    return { text, key: textKey(p, text) };
+  });
+}
+
 export function materialKeys(passages: Passage[]): string[] {
-  const keys = passages.map((p) => hash(JSON.stringify([p.kind, p.symbol, p.url, hash(p.text)])));
+  const keys = passages.map((p) => textKey(p, p.text));
   return [...new Set(keys)].sort();
 }
 export function materialKey(passages: Passage[]): string {

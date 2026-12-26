@@ -116,3 +116,64 @@ test('upgrade v1 backs up a readable database and rolls back conflicts', (t) => 
     after.close();
   }
 });
+
+test('Beijing midnight surfaces a due observation beyond the first page without starting work', (t) => {
+  let now = Date.parse('2026-12-26T15:59:59Z');
+  t.mock.method(Date, 'now', () => now);
+  const store = new DiscoveryStore(directory(t));
+  try {
+    const { id, question } = store.observations.create('续费合同有什么变化？');
+    const job = newDiscoveryJob('explore', {
+      question,
+      universeVersion: 0,
+      members: [],
+      companies: [],
+      explore: { observationId: id, mode: 'frame', expectedVersion: 0, notes: [] },
+    });
+    const signal = {
+      subject: '同一客户',
+      basis: '同一合同',
+      period: '本季度',
+      supports: '续费',
+      weakens: '取消',
+      ifMissing: '等下一份披露',
+    };
+    job.explore = {
+      stage: 'done',
+      outcome: 'draft',
+      passages: [],
+      roles: {},
+      brief: {
+        decision: 'hypothesis',
+        focus: '核对续费',
+        alternative: '核查赠送期限',
+        rationale: '先看合同',
+        pro: [],
+        contra: [],
+        signal,
+        gaps: [],
+      },
+    };
+    job.status = 'completed';
+    store.saveJob(job);
+    store.observations.decide(id, {
+      jobId: job.id,
+      decision: 'accept',
+      expectedVersion: 0,
+      edit: { view: '继续检查', signal, horizonMonths: 12, nextCheck: '2026-12-27' },
+    });
+    for (let n = 0; n < 22; n++) store.observations.create('新记录' + n);
+    assert.equal(store.observations.list().due.length, 0);
+    now += 1000;
+    const page = store.observations.list();
+    assert.ok(!page.items.some((i) => i.id === id));
+    assert.deepEqual(
+      page.due.map((i) => i.id),
+      [id]
+    );
+    assert.deepEqual(store.observations.jobsFor(id), [job.id]);
+    assert.equal(store.observations.get(id)?.version, 1);
+  } finally {
+    store.close();
+  }
+});

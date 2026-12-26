@@ -23,8 +23,8 @@ export const JOB_STATUS = {
 };
 export const CHANGES = {
   new: '新增材料',
-  restated: '同期间重列',
-  'not-comparable': '口径不可比',
+  restated: '可能涉及同期间重列，请核对原文',
+  'not-comparable': '口径可能不可比，请核对范围',
   missing: '材料缺失',
   unchanged: '原文未变化',
 };
@@ -238,6 +238,7 @@ export function JobDetails({ job }) {
       <p className="ob-muted">
         {observationTime(job.createdAt)} 北京时间 · {job.id}
       </p>
+      {job.error && /^[A-Z_]+$/.test(job.error) && <p className="ob-muted">错误代码 {job.error}</p>}
       {job.symbols?.length > 0 && <p>已选缓存公司 {job.symbols.join('、')}</p>}
       {job.checks?.map((check, i) => (
         <p key={i}>

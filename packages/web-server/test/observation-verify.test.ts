@@ -10,6 +10,103 @@ import { createWebServer } from '../src/server.js';
 import { cfg, done, post } from './support.js';
 import { createDiscoveryService } from '../src/discovery-service.js';
 import { EquityStore } from '../src/equity-store.js';
+import { DiscoveryStore } from '../src/discovery-store.js';
+import { buildDocument } from '../../equity-data/src/documents.js';
+
+test('missing company documents do not block local observations or misstate coverage', async (t) => {
+  const server = await observationServer(t, offlineObservationModel, async (dir) => {
+    const store = new DiscoveryStore(dir);
+    try {
+      const members = ['AAA', 'BBB'].map((symbol, i) => ({
+        symbol,
+        cik: '000000000' + (i + 1),
+        themes: ['workflow' as const],
+        verification: 'verified' as const,
+        sources: [],
+      }));
+      store.setUniverse(members, 0);
+      for (const { symbol, cik } of members)
+        await store.saveDocument(
+          buildDocument({
+            id: 'd_' + symbol,
+            symbol,
+            cik,
+            sourceKind: 'sec',
+            url: 'https://example.org/' + symbol,
+            html: '<p>AI customers paid additional fees for testing.</p>',
+          })
+        );
+    } finally {
+      store.close();
+    }
+    rmSync(join(dir, 'discovery', 'documents', 'd_AAA.json'));
+  });
+  const p = await server.create('本季测试服务费用变化');
+  const state = await server.get('/state');
+  assert.equal(state.configured.deepseek, true);
+  assert.equal(state.coverage.prepared, false);
+  assert.match(state.coverage.warning, /AAA/);
+  assert.deepEqual(state.companies.find((c: any) => c.symbol === 'AAA').documents, []);
+  assert.equal(state.companies.find((c: any) => c.symbol === 'BBB').documents.length, 1);
+  const job = await server.run(p, {
+    mode: 'verify',
+    expectedVersion: 0,
+    notes: observationCases[2]!.notes,
+  });
+  assert.equal(job.explore.brief.decision, 'investigate');
+  assert.equal((await server.get('/state')).busy, false);
+  assert.equal((await server.get('/observations')).items[0].latestJobId, job.id);
+});
+
+test('a frozen Brave search survives loss of the key without allowing another search', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'obs-brave-'));
+  const equity = new EquityStore(directory);
+  let key = 'offline-brave-key';
+  let searches = 0;
+  const roles: string[] = [];
+  const service = createDiscoveryService({
+    directory,
+    equity,
+    search: {
+      key: () => key,
+      fetch: async () => {
+        searches++;
+        return Response.json({ grounding: { generic: [] } });
+      },
+    },
+    request: async (r) => {
+      const { role } = JSON.parse(r.messages[1]!.content);
+      roles.push(role);
+      if (role === 'synthesis' && roles.length === 4) throw Error('interrupted');
+      return offlineObservationModel(r);
+    },
+  });
+  t.after(async () => {
+    await service.close();
+    equity.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const send = async (path: string, body: Record<string, unknown>) =>
+    (await service.route('POST', path, body, new URLSearchParams())).value as any;
+  const item = await send('/observations', { question: '本季测试服务费用变化' });
+  const path = '/observations/' + item.id;
+  const body = {
+    mode: 'verify',
+    expectedVersion: 0,
+    notes: observationCases[2]!.notes,
+    web: { provider: 'brave', query: '测试服务价格' },
+  };
+  const { jobId } = await send(path + '/run', body);
+  await service.wait();
+  key = '';
+  await assert.rejects(send(path + '/run', body), { status: 503 });
+  await send('/resume', { jobId });
+  await service.wait();
+  const detail = (await service.route('GET', path, {}, new URLSearchParams())).value as any;
+  assert.equal(detail.jobs[0].explore.brief.decision, 'investigate');
+  assert.equal(searches, 1);
+  assert.deepEqual(roles, ['industry', 'business', 'challenge', 'synthesis', 'synthesis']);
+});
 
 test('one changed customer receipt reverses the offline replay, only exact cited passages can be opened', async (t) => {
   let calls = 0;

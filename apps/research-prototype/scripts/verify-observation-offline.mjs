@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 import { createServer as createVite } from 'vite';
 import { parseConfig } from '../../../packages/chain-data/src/index.ts';
 import { buildDocument } from '../../../packages/equity-data/src/documents.ts';
+import { newDiscoveryJob } from '../../../packages/web-server/src/discovery-runtime.ts';
 import { DiscoveryStore } from '../../../packages/web-server/src/discovery-store.ts';
 import { EquityStore } from '../../../packages/web-server/src/equity-store.ts';
 import { createWebServer } from '../../../packages/web-server/src/server.ts';
@@ -23,6 +24,7 @@ const screenshots = await mkdtemp(join(tmpdir(), 'ledgerscout-observation-browse
 const desktop = { width: 1440, height: 1024 },
   mobile = { width: 390, height: 844 };
 const question = '一个人可以同时指挥好几个 AI';
+const interruptedQuestion = '刚保存的拆解能恢复吗？';
 const fixture = (id) => observationCases.find((c) => c.id === id);
 const paid = fixture('testing-paid'),
   idle = fixture('testing-idle'),
@@ -33,7 +35,8 @@ const models = [],
   wiki = [],
   writes = [],
   errors = [];
-let holdSynthesis = false,
+let failFrame = false,
+  holdSynthesis = false,
   api,
   base,
   browser,
@@ -49,7 +52,11 @@ async function rejectExternal() {
 async function model(request) {
   const { role } = JSON.parse(request.messages[1].content);
   models.push(role);
-  if (role === 'frame') return { content: JSON.stringify(frame) };
+  if (role === 'frame') {
+    const content = JSON.stringify(failFrame ? {} : frame);
+    failFrame = false;
+    return { content };
+  }
   if (holdSynthesis && role === 'synthesis') {
     holdSynthesis = false;
     request.signal.throwIfAborted();
@@ -156,6 +163,21 @@ async function seedCompany() {
         fetchedAt,
       }),
     );
+    // Simulate a restart after the brief checkpoint, before final status was persisted.
+    const observation = store.observations.create(interruptedQuestion);
+    const job = newDiscoveryJob('explore', {
+      question: observation.question,
+      universeVersion: store.universe().version,
+      members: [],
+      companies: [],
+      explore: { mode: 'frame', observationId: observation.id, expectedVersion: 0, notes: [] },
+    });
+    job.counts.modelRequests = 1;
+    job.tokenUsage.unknownRequests = 1;
+    job.explore.stage = 'done';
+    job.explore.outcome = 'draft';
+    job.explore.brief = { ...frame, decision: 'hypothesis', pro: [], contra: [] };
+    store.saveJob(job);
   } finally {
     store.close();
     equity.close();
@@ -197,11 +219,11 @@ const historyRow = (text) =>
   page.getByRole('navigation', { name: '观察历史' }).getByRole('button').filter({ hasText: text });
 const brief = (text) => page.locator('.ob-brief .ob-label').filter({ hasText: text }).waitFor();
 const go = () => page.goto(origin + '/?mode=live&domain=us-equity&tab=discover');
-async function restart(seed = false) {
+async function restart(seed = false, configured = true) {
   await page.goto('about:blank');
   await stop();
   if (seed) await seedCompany();
-  await start(true);
+  await start(configured);
   await go();
 }
 async function capture(name) {
@@ -342,6 +364,7 @@ async function compareReceipts() {
   await page.getByText('观察研究 · 综合取舍', { exact: true }).waitFor();
   await button('取消本轮').click();
   await button('显式恢复此任务').waitFor();
+  assert.match(await page.locator('.ob-outcome [role="alert"]').innerText(), /已取消.*保留/);
   assert.deepEqual(models.slice(start), ['industry', 'business', 'challenge', 'synthesis']);
   await restart();
   await historyRow(paid.question).click();
@@ -425,6 +448,47 @@ async function checkPrefill() {
   assert.equal(models.length, count);
 }
 
+async function checkFrameRecovery() {
+  const start = models.length;
+  // Remove a fixture from the temporary catalog. History and runs must still work.
+  await rm(join(dir, 'discovery', 'documents', 'd_browser.json'));
+  await restart(false, false);
+  await page.getByText(/TEST 的本机缓存缺失/).waitFor();
+  await historyRow(interruptedQuestion).click();
+  await brief('待验证假设');
+  assert.equal(await button('编辑并确认').count(), 0);
+  await button('显式恢复此任务').click();
+  await button('编辑并确认').waitFor();
+  assert.equal(models.length, start);
+
+  await restart();
+  const original = '谁支付额外的测试费用？';
+  const draft = '另一个未提交的问题';
+  await button('新建观察').click();
+  await label('我的观察').fill(original);
+  failFrame = true;
+  await button('先拆解').click();
+  await button('显式恢复此任务').waitFor();
+  const originalPath = writes.at(-1).path;
+  assert.match(await page.locator('.ob-outcome [role="alert"]').innerText(), /拆解.*未通过校验/);
+  await page.locator('.ob-result .ob-disclosure summary').click();
+  await page.getByText(/错误代码.*INVALID_FRAME/).waitFor();
+
+  await label('我的观察').fill(draft);
+  assert.equal(await page.locator('.ob-result').count(), 0);
+  assert.equal(await button('显式恢复此任务').count(), 0);
+  await label('我的观察').fill(original);
+  await button('显式恢复此任务').click();
+  await brief('待验证假设');
+  await heading(original).waitFor();
+  const before = writes.length;
+  await verify(paid.notes);
+  await brief('优先调查');
+  assert.deepEqual(writes.slice(before).map((w) => w.path), [originalPath]);
+  assert.equal(await historyRow(draft).count(), 0);
+  assert.deepEqual(models.slice(start), ['frame', 'frame', 'industry', 'business', 'challenge', 'synthesis']);
+}
+
 async function otherEntrances() {
   await page.goto(origin + '/?mode=live&domain=us-equity');
   await heading('市场与板块').waitFor();
@@ -456,6 +520,7 @@ try {
   await saveAndFrame();
   await compareReceipts();
   await checkPrefill();
+  await checkFrameRecovery();
   await otherEntrances();
   assert.deepEqual(wiki, ['query', 'article']);
   assert.deepEqual(errors, []);
@@ -467,6 +532,7 @@ try {
         'explicit Wiki consent and article-only evidence',
         'paid vs included terms, keyboard citations, unchanged material',
         'cancel before synthesis, restart, explicit resume',
+        'interrupted brief and failed frame recovery, draft isolation, unavailable company cache',
         'reject, revise, compare versions and reopen historical evidence',
         'cached company prefill without starting research or editing the pool',
         'market, scan, general research and Ethereum entry points',

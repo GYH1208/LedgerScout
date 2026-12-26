@@ -142,6 +142,51 @@ test('no new evidence, removing the sole objection, scope change and restated qu
   assert.ok(v1.gaps.every((gap: string) => a.version.gaps.includes(gap)));
 });
 
+test('omitting a complete sentence is missing evidence, while edits and additions still trigger review', async (t) => {
+  let calls = 0;
+  const server = await observationServer(t, (r) => {
+    calls++;
+    return offlineObservationModel(r);
+  });
+  const p = await server.create('测试服务商收到额外付款了吗？');
+  const paid = '本季同一团队为额外测试分钟实际付费。';
+  const refund = '该费用已全额退款。';
+  const run = (text: string, expectedVersion = 1) =>
+    server.run(p, { mode: 'verify', notes: [{ title: '客户结算', text }], expectedVersion });
+  const first = await run(paid + refund, 0);
+  await server.send(
+    p + '/decisions',
+    {
+      jobId: first.id,
+      expectedVersion: 0,
+      decision: 'accept',
+      edit: { view: '继续核对退款情况', signal, nextCheck: '2099-06-30', horizonMonths: 12 },
+    },
+    200
+  );
+  for (const text of [paid, refund]) {
+    const reduced = await run(text);
+    assert.equal(reduced.explore.outcome, 'insufficient');
+    assert.equal(reduced.explore.change, 'missing');
+    assert.equal(reduced.counts.modelRequests, 0);
+    assert.equal(reduced.explore.brief, undefined);
+  }
+  const reflow = await run(paid + '\n' + refund);
+  assert.equal(reflow.explore.outcome, 'unchanged');
+  assert.equal(calls, 4);
+  for (const [text, change] of [
+    [paid.replace('实际付费', '未实际付费'), 'new'],
+    [paid.replace('。', '，仅限试点。'), 'new'],
+    [paid + '次季团队续约。', 'new'],
+    [paid + '本季重列了实收费用。', 'restated'],
+  ] as const) {
+    const revised = await run(text);
+    assert.equal(revised.explore.change, change);
+    assert.equal(revised.counts.modelRequests, 4);
+  }
+  assert.equal(calls, 20);
+});
+
 test('reordering or removing a full source cannot promote previously unseen lines into new evidence', async (t) => {
   let calls = 0;
   const server = await observationServer(t, (r) => {

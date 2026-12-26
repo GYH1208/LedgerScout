@@ -90,6 +90,7 @@ export default function DiscoveryApp({ onCompany, observationProps, view='discov
     {view==='theses'&&<div className="eq-section-heading"><div><p className="eq-eyebrow">有限覆盖 · 本机长期研究</p><h1>研究观点</h1><p className="eq-subtitle">主题 → 候选公司 → 用户确认的观点 → 显式复核</p></div><button className="eq-button" disabled={pending} onClick={()=>action(()=>Promise.resolve(),'已读取本机状态。')}>读取本机状态</button></div>}
     {error&&<p className="eq-error eq-banner" role="alert">{error}</p>}{notice&&<div className="eq-notice" role="status">{notice}<button aria-label="关闭发现提示" onClick={()=>setNotice('')}>×</button></div>}{!state&&!error&&<div className="eq-empty">正在读取本机发现记录…</div>}
     {state&&<>
+      {coverage?.warning&&<p className="eq-warning" role="status">{coverage.warning}</p>}
       {active && (active.kind!=='explore' || view!=='discover') && <JobDetails job={active} busy={pending} cancel={id=>action(()=>discoveryApi.cancel(id),'取消请求已提交，已完成资料保留。')} resume={id=>action(()=>discoveryApi.resume(id),'已显式恢复该任务。')}/>}
       {view==='discover' && <>
         <ObservationWorkspace

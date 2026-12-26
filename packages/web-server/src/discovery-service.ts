@@ -80,9 +80,13 @@ export function createDiscoveryService(options:Options){
       if(job.kind==='refresh')await refreshDiscoverySources({job,store,equity,config:config(),fetch:options.fetch,signal:controller.signal,secrets:secrets(),save:()=>store.saveJob(safe(job))});
       else if(job.kind==='explore'){
         const input=job.input.explore!;
+        // A restart can fall between persisting the final brief and the terminal status.
+        const request:RequestModel=job.explore?.stage==='done'
+          ?async()=>{throw Error('INVALID_STAGE');}
+          :options.request??createDeepSeekRequest(modelConfig());
         await runObservation({
           job,signal:controller.signal,secrets:privateValues!,save:persist,
-          request:options.request??createDeepSeekRequest(modelConfig()),reader:researchWeb(options.search??{},privateValues!),
+          request,reader:researchWeb(options.search??{},privateValues!),
           prior:store.observations.version(input.observationId,input.expectedVersion),
           previous:input.priorJobId?store.job(input.priorJobId):undefined,
           documents:async()=>{
@@ -128,18 +132,31 @@ export function createDiscoveryService(options:Options){
     const support=validateCitations(input.support,chunks),opposing=validateCitations(input.opposing,chunks);if(!support.length||support.length!==input.support.length||opposing.length!==input.opposing.length)fail(400,'观点必须引用本轮有效的原文片段及逐字引文');input.support=support;input.opposing=opposing;
   }
   async function state(){
-    const universe=store.universe(),docs=latestDocuments(await store.documents(universe.members.map(m=>m.symbol)));
+    const universe=store.universe(),unavailable:string[]=[];
+    // Only the read-only catalog may degrade. Retry per symbol if the bulk
+    // read failed, keeping every affected company out of the evidence picker.
+    const catalog=await store.documents(universe.members.map(m=>m.symbol)).then(latestDocuments).catch(()=>undefined);
     const companies=[];const themes=new Set<string>();let verified=0,withEvidence=0;
     for(const m of universe.members){
-      const c=await equity.company(m.symbol),valid=m.verification==='verified'&&c?.security.cik===m.cik;
-      const available=docs.filter(d=>d.symbol===m.symbol&&d.cik===m.cik);
+      let c,available:DiscoveryDocument[];
+      try{
+        c=await equity.company(m.symbol);
+        const docs=catalog??latestDocuments(await store.documents([m.symbol]));
+        available=docs.filter(d=>d.symbol===m.symbol&&d.cik===m.cik);
+      }catch{
+        unavailable.push(m.symbol);
+        companies.push({symbol:m.symbol,name:m.name,themes:m.themes,verification:'pending',documents:[]});
+        continue;
+      }
+      const valid=m.verification==='verified'&&c?.security.cik===m.cik;
       const hasAI=available.some(d=>d.chunks.some(ch=>/\b(?:artificial intelligence|generative|copilot|AI)\b/i.test(ch.text)));
       if(valid)verified++;if(valid&&hasAI){withEvidence++;m.themes.forEach(t=>themes.add(t));}
       companies.push({symbol:m.symbol,name:c?.security.name??m.name,themes:m.themes,verification:valid?'verified':'pending',snapshotId:equity.companyRef(m.symbol),fetchedAt:c?.fetchedAt,documents:available.map(({text,sections,chunks,...metadata})=>metadata)});
     }
     const jobs=store.jobs({companiesOnly:true}).map(j=>({...projection(j),resumable:canResume(j)}));
     const lightThesis=(t:ReturnType<DiscoveryStore['thesis']>)=>t?{...t,companies:t.companies.map(({snapshot,...c})=>c)}:undefined;
-    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
+    const warning=unavailable.length?`${unavailable.join('、')} 的本机缓存缺失或未通过校验，已从可用材料中移除。请检查公司缓存。仍可查看观察和使用其他材料。`:undefined;
+    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2,warning},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
   }
   async function route(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams):Promise<{status:number;value:unknown}>{
     if(closed)fail(503,'发现研究服务正在关闭');
@@ -213,7 +230,7 @@ export function createDiscoveryService(options:Options){
     }
     if(path==='/resume'){
       only(body,['jobId']);const parent=typeof body.jobId==='string'?store.job(body.jobId):undefined;if(!parent||!canResume(parent))fail(409,'该任务不可恢复或原预算已用尽');
-      if(parent.input.explore)observations.checkRun(parent.input.explore);
+      if(parent.input.explore)observations.checkRun(parent.input.explore,parent.explore);
       for(const c of parent.input.companies){const p=await equity.readEvidence(c.snapshotId);if(!isDeepStrictEqual(p.data,c.snapshot))fail(409,'原证券快照已改变');}await chunksFor(parent.input.companies);
       const protectedValues=parent.input.explore?secrets():undefined;
       if(protectedValues&&!isDeepStrictEqual(parent,redact(parent,protectedValues)))fail(409,'原材料包含当前受保护的字段，请移除敏感信息后重新验证');
