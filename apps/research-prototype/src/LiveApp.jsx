@@ -290,7 +290,7 @@ function LiveAnswer({ turn, open, resume, busy }) {
     </div>
   );
 }
-export function LiveApp({ onEquity, initialKind="ethereum" }) {
+export function LiveApp({ onEquity, onDiscover, initialKind="ethereum" }) {
   const [active, setActive] = useState(null),
     [question, setQuestion] = useState(""),
     [depth,setDepth]=useState("standard"),
@@ -484,6 +484,7 @@ export function LiveApp({ onEquity, initialKind="ethereum" }) {
       </a>
       <p className="sidebar-caption">通用研究 · Ethereum Mainnet</p>
       {onEquity && <button className="text-action" onClick={onEquity}>美股研究 →</button>}
+      {onDiscover && <button className="text-action" onClick={onDiscover}>AI 应用发现<ArrowRight size={13}/></button>}
       <button className="primary new-research" onClick={newResearch}>
         <Plus size={17} />
         新建研究

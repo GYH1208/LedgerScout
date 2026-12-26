@@ -32,6 +32,45 @@ export function citationDocumentId(chunkId) {
 }
 export const isDiscoveryRunning = state => Boolean(state?.busy || state?.activeJob?.status === 'loading');
 
+export function quoteLocation(text, { quote, offset }) {
+  if (!quote) return -1;
+  if (offset === undefined) return text.indexOf(quote);
+  return Number.isSafeInteger(offset) && offset >= 0 && text.slice(offset, offset + quote.length) === quote
+    ? offset : -1;
+}
+
+export function noteBytes(notes) {
+  const encoder = new TextEncoder();
+  return notes.reduce((total, note) => total + (note.text.trim() ? encoder.encode(note.text).length : 0), 0);
+}
+
+export function observationRun({ mode, expectedVersion, notes = [], symbols = [], webGranted = false, provider, query = '' }) {
+  const body = { mode, expectedVersion };
+  if (mode === 'frame') return body;
+  if (mode !== 'verify') throw Error('请选择拆解或验证。');
+
+  const materials = notes.map(({ title, text }, index) => ({
+    title: title.trim() || `材料 ${index + 1}`, text,
+  })).filter(note => note.text.trim());
+  if (materials.length > 2) throw Error('本轮最多可粘贴 2 份材料。');
+  if (noteBytes(materials) > 16000)
+    throw Error('两份材料合计最多 16000 字节，请精简后再验证。');
+  if (materials.some(m => m.text.trim().replace(/\r\n?/g, '\n').split(/\n[\t ]*\n+/).length > 64))
+    throw Error('每份材料最多 64 段，请精简后再验证。');
+  if (materials.length) body.notes = materials;
+  if (symbols.length) body.symbols = selectedDiscoverySymbols(symbols, 3);
+  if (webGranted) {
+    const value = query.trim();
+    if (!value || value.length > 200 || value.split(/\s+/).length > 75 || /(?:[a-z]+:\/\/|www\.)/i.test(value))
+      throw Error('请填写独立关键词，最多 200 个字符、75 个词。');
+    if (!['wiki', 'brave'].includes(provider)) throw Error('请选择检索服务。');
+    body.web = { provider, query: value };
+  }
+  if (!body.notes && !body.symbols && !body.web)
+    throw Error('请粘贴材料、选择缓存公司或授权一次检索。');
+  return body;
+}
+
 export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
   async function request(path, body, signal) {
     const response = await fetcher(`/api/equity/discovery/${path}`, {signal, ...(body === undefined ? {} : {method:'POST',headers:{'content-type':'application/json','x-ledgerscout-client':'web'},body:JSON.stringify(body)})});
@@ -39,7 +78,18 @@ export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
     if (!response.ok) throw Error(typeof value?.error === 'string' ? value.error : `本地服务请求失败（${response.status}）`);
     return value;
   }
-  return {state:signal=>request('state',undefined,signal),document:(id,query='',offset=0)=>request(`documents/${encodeURIComponent(id)}?query=${encodeURIComponent(query)}&offset=${offset}`),thesis:id=>request(`theses/${encodeURIComponent(id)}`),
+  const observationPath = id => `observations/${encodeURIComponent(id)}`;
+  return {
+    createObservation: question => request('observations', { question }),
+    observations: (before, signal) => request('observations' + (before == null ? '' : '?' + new URLSearchParams({before})), undefined, signal),
+    observation: (id, signal) => request(observationPath(id), undefined, signal),
+    runObservation: (id, body) => request(`${observationPath(id)}/run`, body),
+    observationPassage: (id, jobId, passageId, signal) => request(
+      `${observationPath(id)}/jobs/${encodeURIComponent(jobId)}/passages/${encodeURIComponent(passageId)}`, undefined, signal,
+    ),
+    decideObservation: (id, body) => request(`${observationPath(id)}/decisions`, body),
+    prefillObservation: (id, jobId, symbol) => request(`${observationPath(id)}/prefill`, { jobId, symbol }),
+    state:signal=>request('state',undefined,signal),document:(id,query='',offset=0)=>request(`documents/${encodeURIComponent(id)}?query=${encodeURIComponent(query)}&offset=${offset}`),thesis:id=>request(`theses/${encodeURIComponent(id)}`),
     universe:body=>request('universe',body),refresh:body=>request('refresh',body),scan:body=>request('scan',body),handoff:body=>request('handoff',body),saveThesis:body=>request('theses',body),review:body=>request('review',body),proposal:(id,body)=>request(`proposals/${encodeURIComponent(id)}`,body),cancel:jobId=>request('cancel',{jobId}),resume:jobId=>request('resume',{jobId})};
 }
 export const discoveryApi = createDiscoveryApi();
