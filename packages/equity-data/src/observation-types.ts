@@ -110,9 +110,11 @@ export function parseNotes(value: unknown): TextNote[] {
   return value.map((raw) => {
     const note = fields(raw, ['title', 'text']);
     const title = requiredText(note.title, 100);
-    const text = requiredText(note.text, 16000).replace(/\r\n?/g, '\n');
-    bytes += Buffer.byteLength(note.text as string, 'utf8');
-    if (bytes > 16000 || text.split(/\n[\t ]*\n+/).length > 64)
+    // Excerpt locations refer to the submitted string, including CRLF and leading space.
+    const normalized = requiredText(note.text, 16000).replace(/\r\n?/g, '\n');
+    const text = note.text as string;
+    bytes += Buffer.byteLength(text, 'utf8');
+    if (bytes > 16000 || normalized.split(/\n[\t ]*\n+/).length > 64)
       throw Error('Invalid observation note length');
     return { title, text };
   });

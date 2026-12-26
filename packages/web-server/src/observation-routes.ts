@@ -9,7 +9,7 @@ import {
 import type { DiscoveryStore } from './discovery-store.js';
 import type { EquityStore } from './equity-store.js';
 import { newDiscoveryJob } from './discovery-runtime.js';
-import { checkRefs } from './observation-evidence.js';
+import { checkRefs, locateQuote } from './observation-evidence.js';
 import { searchKey, type SearchOptions } from './research-search.js';
 
 type Options = {
@@ -28,9 +28,26 @@ type Options = {
 export function projection(job: DiscoveryJob) {
   const { input, explore, ...rest } = job;
   if (!explore || !input.explore) return rest;
-  const { passages, collection, ...result } = explore;
+  const { passages, collection, roles, ...result } = explore;
+  const located = Object.fromEntries(
+    Object.entries(roles).map(([role, response]) => [
+      role,
+      {
+        ...response,
+        findings: response.findings.map((finding) => ({
+          ...finding,
+          refs: finding.refs.map((ref) => {
+            const passage = passages.find((p) => p.id === ref.passageId);
+            if (!passage) throw Error('Invalid observation reference');
+            const { index } = locateQuote(ref.quote, passage.text);
+            return { ...ref, offset: index };
+          }),
+        })),
+      },
+    ])
+  );
   const { mode, expectedVersion, observationId } = input.explore;
-  return { ...rest, mode, expectedVersion, observationId, explore: result };
+  return { ...rest, mode, expectedVersion, observationId, explore: { ...result, roles: located } };
 }
 
 function cited(job: DiscoveryJob) {
@@ -159,6 +176,8 @@ export function observationRoutes(o: Options) {
           ? ['mode', 'expectedVersion']
           : ['mode', 'expectedVersion', 'symbols', 'notes', 'web']
       );
+      if (Number.isSafeInteger(body.expectedVersion) && body.expectedVersion !== version)
+        return fail(409, '原判断已有新版本，请重新打开');
       const prior = db.version(id, version);
       const input = parseExplore({
         mode: body.mode,

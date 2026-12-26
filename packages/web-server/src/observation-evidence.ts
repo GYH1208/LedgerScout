@@ -129,8 +129,7 @@ async function readWeb(
       blocks: [{ text: page.text, start: 0 }],
     });
   }
-  // A reordered search must choose the same representative for duplicate bodies.
-  return sources.sort((a, b) => a.url!.localeCompare(b.url!));
+  return sources;
 }
 
 function filingSources(job: DiscoveryJob, docs: DiscoveryDocument[]): Source[] {
@@ -185,7 +184,8 @@ function filingSources(job: DiscoveryJob, docs: DiscoveryDocument[]): Source[] {
 
 const alternative =
   /免费|打包|套餐|包年|赠额|赠送|包含|限额|上限|封顶|折扣|折让|额度|闲置|替代|自建|取消|\b(?:free|bundl\w*|includ\w*|prepaid|limits?|caps?|capped|allowance|quota|discount\w*|substitut\w*|cancel\w*|alternative\w*)\b/i;
-const negative = /不|没有|未|无|\b(?:no|not|never|without|none|neither)\b|n['’]t\b/i;
+const negative =
+  /不|没|未|无|否认|并非|\b(?:no|not|never|without|none|neither|unpaid|unbilled|unreported|undisclosed)\b|n['’]t\b/i;
 const payment =
   /付费|付款|支付|收费|收款|实收|计费|账单|结算|价格|支出|开支|费用|成本|收入|营收|利润|续约|续费|留存|\b(?:paid|pay\w*|charg\w*|expens\w*|costs?|fees?|bill\w*|pric\w*|spend\w*|spent|revenue\w*|profit\w*|margin\w*|renew\w*|retention)\b/i;
 const usage = /调用量|用量|使用量|采用率|\b(?:usage|adoption|utilization)\b/i;
@@ -224,6 +224,16 @@ function select(job: DiscoveryJob, sources: Source[]): Passage[] {
   const chosen = new Set<Candidate>();
   const bodies = new Set<string>(),
     origins = new Set<string>();
+  // Tie-breaking must not depend on upload order or a provider's ranking. Prefer
+  // a verified filing when a note or a web page repeats its exact body.
+  const rank = { filing: 0, web: 1, note: 2 };
+  sources.sort(
+    (a, b) =>
+      rank[a.kind] - rank[b.kind] ||
+      (a.symbol ?? '').localeCompare(b.symbol ?? '') ||
+      (a.url ?? '').localeCompare(b.url ?? '') ||
+      a.hash.localeCompare(b.hash),
+  );
   let count = 0;
   let partial = false;
   for (const { blocks, ...source } of sources) {
@@ -279,7 +289,11 @@ function select(job: DiscoveryJob, sources: Source[]): Passage[] {
         }
       }
     if (best) chosen.add(best);
-    else gap(job, `“${source.title}”未找到可定位的相关原文。`);
+    else {
+      const label =
+        source.kind === 'note' ? '一份粘贴材料' : source.kind === 'web' ? '一份网页正文' : source.symbol;
+      gap(job, `${label}未找到可定位的相关原文。`);
+    }
   }
   // Every matching source is represented. Rotate counterevidence, question
   // terms and economics when assigning the remaining slots.
@@ -331,22 +345,59 @@ export async function collectPassages(
   return state.passages;
 }
 
+const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+const restriction =
+  /只|仅|限于|受限|部分|试点|试用|暂时|除外|除非|如果|假设|可能|预计|有待|但|然而|而非|尽管|虽然|可是|反而|退款|撤回|冲销|重列|\b(?:only|solely|limited|pilot|trial|temporary|partly|except|unless|if|may|might|could|would|subject to|but|however|though|although|yet|despite|instead|rather than|reversed|refunded|restated)\b/i;
+const financialScope =
+  /集团|合并|总计|总体|整体|全公司|总$|分部|业务线|产品|口径|\b(?:consolidated|group|company[- ]wide|total|overall|combined|aggregate|segment|division|product|gross|net)\b/i;
+
+function qualified(text: string) {
+  return negative.test(text) || alternative.test(text) || restriction.test(text) || financialScope.test(text);
+}
+
+export function locateQuote(quote: string, text: string): { index: number; quote: string } {
+  const value = typeof quote === 'string' ? quote.trim() : '';
+  if (!value || value.length > text.length) throw Error('INVALID_REFERENCE');
+  const literal = value
+    .split(/\s+/u)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('\\s+');
+  // A numeric edge cannot start or end inside a signed, grouped or decimal
+  // number. Latin words such as "unpaid" must also remain intact.
+  const left = /^\p{Nd}/u.test(value)
+    ? '(?<![\\p{Nd}+−-])(?<!\\p{Nd}[.,])'
+    : /^\p{Script=Latin}/u.test(value)
+    ? '(?<!\\p{Script=Latin})'
+    : '';
+  const right = /\p{Nd}$/u.test(value)
+    ? '(?!\\p{Nd}|[.,]\\p{Nd})'
+    : /\p{Script=Latin}$/u.test(value)
+    ? '(?!\\p{Script=Latin})'
+    : '';
+  const match = new RegExp(left + literal + right, 'u').exec(text);
+  if (!match) throw Error('INVALID_REFERENCE');
+
+  // A literal substring can still reverse a claim. Inspect just the omitted
+  // parts of the first and last quoted sentences, never unrelated statements.
+  const { index } = match,
+    end = index + match[0].length;
+  const spans = sentences.segment(text);
+  const first = spans.containing(index)!,
+    last = spans.containing(end - 1)!;
+  if (
+    qualified(text.slice(first.index, index)) ||
+    qualified(text.slice(end, last.index + last.segment.length))
+  )
+    throw Error('INVALID_REFERENCE');
+  return { index, quote: match[0] };
+}
+
 export function checkRefs(refs: Ref[], sent: Passage[]): Ref[] {
   if (!Array.isArray(refs) || !refs.length) throw Error('INVALID_REFERENCE');
   return refs.map((ref) => {
     const passage = sent.find((p) => p.id === ref?.passageId);
-    const quote = typeof ref?.quote === 'string' ? ref.quote.trim() : '';
-    if (!passage || !quote || quote.length > passage.text.length) throw Error('INVALID_REFERENCE');
-    const literal = quote
-      .split(/\s+/u)
-      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('\\s+');
-    // A numeric edge cannot start or end inside a signed, grouped or decimal number.
-    const left = /^\p{Nd}/u.test(quote) ? '(?<![\\p{Nd}+−-])(?<!\\p{Nd}[.,])' : '';
-    const right = /\p{Nd}$/u.test(quote) ? '(?!\\p{Nd}|[.,]\\p{Nd})' : '';
-    const exact = new RegExp(left + literal + right, 'u').exec(passage.text)?.[0];
-    if (!exact) throw Error('INVALID_REFERENCE');
-    return { passageId: passage.id, quote: exact };
+    if (!passage) throw Error('INVALID_REFERENCE');
+    return { passageId: passage.id, quote: locateQuote(ref.quote, passage.text).quote };
   });
 }
 

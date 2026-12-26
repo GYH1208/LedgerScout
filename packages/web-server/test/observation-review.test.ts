@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DiscoveryStore } from '../src/discovery-store.js';
 import { newDiscoveryJob } from '../src/discovery-runtime.js';
+import { observationServer } from './observation-support.js';
+import { observationCases, offlineObservationModel } from './fixtures/observations.js';
 
 const signal = {
   subject: '团队',
@@ -83,8 +85,6 @@ test('duplicate decision is idempotent, stale edits and wrong observations fail,
   assert.deepEqual(store.observations.versions(id), [v]);
 });
 
-import { observationServer } from './observation-support.js';
-import { observationCases, offlineObservationModel } from './fixtures/observations.js';
 test('no new evidence, removing the sole objection, scope change and restated quarter are separate review outcomes', async (t) => {
   const calls: string[] = [];
   const server = await observationServer(t, async (r) => {
@@ -109,6 +109,7 @@ test('no new evidence, removing the sole objection, scope change and restated qu
   const first = { jobId: initial.id, expectedVersion: 0, decision: 'accept', edit };
   const v1 = (await server.send(p + '/decisions', first, 200)).version;
   assert.equal(v1.version, 1);
+  await server.send(p + '/run', { mode: 'frame', expectedVersion: 0 }, 409);
   const repeat = await run([...item.notes].reverse());
   assert.equal(repeat.explore.outcome, 'unchanged');
   const missing = await run([item.notes[1]!]);
@@ -139,4 +140,42 @@ test('no new evidence, removing the sole objection, scope change and restated qu
   assert.equal(decisions.length, 2);
   assert.equal(calls.length, 12);
   assert.ok(v1.gaps.every((gap: string) => a.version.gaps.includes(gap)));
+});
+
+test('reordering or removing a full source cannot promote previously unseen lines into new evidence', async (t) => {
+  let calls = 0;
+  const server = await observationServer(t, (r) => {
+    calls++;
+    return offlineObservationModel(r);
+  });
+  const p = await server.create('哪些客户新增付费？');
+  const [a, b] = ['甲', '乙'].map((title) => ({
+    title,
+    text: Array.from({ length: 16 }, (_, i) => title + '客户付费' + i).join('\n'),
+  }));
+  const run = (notes: unknown[], expectedVersion = 1) =>
+    server.run(p, { mode: 'verify', notes, expectedVersion });
+  const first = await run([a, b], 0);
+  assert.equal(first.counts.modelRequests, 4);
+  await server.send(
+    p + '/decisions',
+    {
+      jobId: first.id,
+      expectedVersion: 0,
+      decision: 'accept',
+      edit: {
+        view: '继续核对',
+        signal: first.explore.brief.signal,
+        horizonMonths: 12,
+        nextCheck: '2099-06-30',
+      },
+    },
+    200
+  );
+  for (const notes of [[a], [b], [b, a]]) {
+    const current = await run(notes);
+    assert.equal(current.counts.modelRequests, 0);
+    assert.equal(current.explore.outcome, notes.length === 2 ? 'unchanged' : 'insufficient');
+  }
+  assert.equal(calls, 4);
 });

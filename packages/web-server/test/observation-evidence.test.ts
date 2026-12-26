@@ -11,7 +11,13 @@ import type {
 import type { TextNote } from '../../equity-data/src/observation-types.js';
 import { buildDocument } from '../../equity-data/src/documents.js';
 import { DiscoveryBudget, newDiscoveryJob } from '../src/discovery-runtime.js';
-import { checkRefs, collectPassages, materialKey, materialKeys } from '../src/observation-evidence.js';
+import {
+  checkRefs,
+  collectPassages,
+  locateQuote,
+  materialKey,
+  materialKeys,
+} from '../src/observation-evidence.js';
 import { researchWeb } from '../src/research-web.js';
 
 const fetchedAt = '2026-12-25T01:02:03.000Z';
@@ -542,4 +548,82 @@ test('ineligible origins never spend one of the three authorized page reads', as
     ['a', 'b', 'c'].map((path) => hit(path).url),
   );
   assert.equal(sent.length, 3);
+});
+
+test('quotes cannot remove a negation, qualifier, financial scope or reversal from the same sentence', async () => {
+  for (const [text, quote] of [
+    ['该公司没有利润增长。', '利润增长。'],
+    ['该公司未实际付费。', '实际付费。'],
+    ['客户实际付费，但已全额退款。', '客户实际付费'],
+    ['仅有部分试点客户付费。', '客户付费。'],
+    ['集团营收增长 12%。', '营收增长 12%。'],
+    ['新增收入只适用于一个客户。', '新增收入'],
+    ['The customers have not actually paid.', 'actually paid.'],
+    ["The invoices weren't paid.", 'paid.'],
+    ['Reported orders were unpaid.', 'paid.'],
+    ['Only trial customers paid a fee.', 'customers paid a fee.'],
+    ['Revenue grew, but the increase was reversed.', 'Revenue grew'],
+    ['Consolidated revenue rose 12%.', 'revenue rose 12%.'],
+  ] as const) {
+    const sent = await collect(explore([{ title: '账单', text }]));
+    assert.equal(sent.length, 1, text);
+    const passageId = sent[0]!.id;
+    assert.throws(() => checkRefs([{ passageId, quote }], sent), /INVALID_REFERENCE/, text);
+    assert.deepEqual(checkRefs([{ passageId, quote: text }], sent), [{ passageId, quote: text }]);
+  }
+});
+
+test('unrelated restrictions in another sentence do not invalidate a neutral partial quote', async () => {
+  for (const [text, quote] of [
+    ['首次购买不收费。次季账单写明测试费用为 12.50 元。集团成本未披露。', '测试费用为 12.50 元'],
+    [
+      'No fee at signup. The invoice listed costs of 12.50 units. No refund was requested.',
+      'costs of 12.50 units',
+    ],
+  ] as const) {
+    const sent = await collect(explore([{ title: '条款', text }]));
+    const refs = [{ passageId: sent[0]!.id, quote }];
+    assert.deepEqual(checkRefs(refs, sent), refs);
+  }
+});
+
+test('reversing two long notes keeps the same selected evidence and the correct original note labels', async () => {
+  const notes = ['甲', '乙'].map((title) => ({
+    title,
+    text: Array.from({ length: 12 }, (_, i) => title + '客户付费' + i).join('\n'),
+  }));
+  const a = await collect(explore(notes)),
+    reverse = [...notes].reverse(),
+    b = await collect(explore(reverse));
+  assert.equal(a.length, 12);
+  assert.equal(materialKey(a), materialKey(b));
+  for (const p of b) {
+    const n = reverse.findIndex((note) => note.title === p.title);
+    assert.equal(p.sourceId, 'note_' + (n + 1));
+    assert.equal(reverse[n]!.text.slice(p.start, p.start + p.text.length), p.text);
+  }
+});
+
+test('public gaps cannot reveal unreferenced note or website titles and excerpts', async () => {
+  const job = explore([{ title: 'private-note-title', text: 'private-note-body' }], grant);
+  assert.deepEqual(
+    await collect(job, {
+      async search() {
+        return [{ ...hit('one'), title: 'private-web-title' }];
+      },
+      async read() {
+        return page('private-web-body');
+      },
+    }),
+    [],
+  );
+  assert.ok(job.gaps.length);
+  assert.doesNotMatch(job.gaps.join('\n'), /private-|仅摘要/);
+});
+
+test('quote location identifies the full number and returns the exact contiguous source span', () => {
+  assert.deepEqual(locateQuote('12 元', '费用原为 112 元，现为 12 元。'), { index: 14, quote: '12 元' });
+  assert.deepEqual(locateQuote('成本 12.50', '📄 成本   12.50 元'), { index: 3, quote: '成本   12.50' });
+  assert.throws(() => locateQuote('12 元', '合计 112 元。'), /INVALID_REFERENCE/);
+  assert.throws(() => locateQuote('实际付费', '该公司未实际付费。'), /INVALID_REFERENCE/);
 });

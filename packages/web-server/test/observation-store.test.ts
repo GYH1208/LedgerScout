@@ -34,6 +34,13 @@ test('empty library, no invented securities, full history past 20 jobs and immut
       { expectedVersion: -1 },
     ])
       assert.throws(() => parseExplore({ ...input.explore, ...extra }));
+    const scan = newDiscoveryJob('scan', {
+      question: '既有公司扫描',
+      universeVersion: 0,
+      members: [],
+      companies: [],
+    });
+    store.saveJob({ ...scan, status: 'completed' });
     const job = newDiscoveryJob('explore', input);
     assert.deepEqual(job.symbols, []);
     for (let i = 0; i < 22; i++) store.saveJob({ ...job, id: 'j_' + i, status: 'completed' });
@@ -47,6 +54,7 @@ test('empty library, no invented securities, full history past 20 jobs and immut
     store = new DiscoveryStore(dir);
     assert.deepEqual(store.observations.get(item.id), item);
     assert.equal(store.observations.jobsFor(item.id).at(-1), 'j_0');
+    assert.equal(store.jobs({ companiesOnly: true })[0]?.id, scan.id);
     const page = store.observations.list();
     assert.equal(page.items.length, 20);
     assert.equal(store.observations.list(page.next).items[0]?.id, item.id);
@@ -60,6 +68,24 @@ test('upgrade v1 backs up a readable database and rolls back conflicts', (t) => 
     const path = join(dir, 'discovery.sqlite');
     const initial = new DiscoveryStore(dir);
     initial.setUniverse([], 0);
+    const thesis = initial.confirmThesis(
+      {
+        title: '旧公司观点',
+        statement: '等待下次披露',
+        theme: 'workflow',
+        symbols: ['MSFT'],
+        sourceJobId: 'j_original',
+        support: [],
+        opposing: [],
+        gaps: ['缺少收入分项'],
+        conditions: [],
+        invalidation: '停止续费',
+        nextCheck: '2099-01-01',
+        horizonMonths: 12,
+      },
+      0,
+      []
+    );
     initial.close();
     const db = new DatabaseSync(path);
     db.exec(
@@ -71,12 +97,19 @@ test('upgrade v1 backs up a readable database and rolls back conflicts', (t) => 
     else {
       const upgraded = new DiscoveryStore(dir);
       assert.equal(upgraded.universe().version, 1);
+      assert.deepEqual(upgraded.thesis(thesis.id), thesis);
       upgraded.close();
     }
     const backup = readdirSync(dir).find((p) => /^discovery-before-v2-.*\.sqlite$/.test(p));
     assert.ok(backup);
     const restored = new DatabaseSync(join(dir, backup), { readOnly: true });
     assert.equal(restored.prepare('SELECT version FROM discovery_universes').get()?.version, 1);
+    assert.deepEqual(
+      JSON.parse(
+        String(restored.prepare('SELECT body FROM discovery_theses WHERE id=?').get(thesis.id)?.body)
+      ),
+      thesis
+    );
     restored.close();
     const after = new DatabaseSync(path, { readOnly: true });
     assert.equal(after.prepare('PRAGMA user_version').get()?.user_version, conflict ? 1 : 2);

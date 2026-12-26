@@ -114,7 +114,10 @@ export class DiscoveryStore {
     const docs:DiscoveryDocument[]=[];for(const row of rows)if(selected.has(String(row.symbol)))docs.push((await this.document(String(row.id)))!);return docs;
   }
   job(id:string):DiscoveryJob|undefined{if(!identity(id))return;const row=this.db.prepare('SELECT * FROM discovery_jobs WHERE id=?').get(id);if(!row)return;const job=this.read<DiscoveryJob>(row);if(job.id!==id||job.resumedBy!==(row.resumed_by??undefined))throw Error('Discovery job identity mismatch');return job;}
-  jobs():DiscoveryJob[]{return this.db.prepare('SELECT id FROM discovery_jobs ORDER BY created_at DESC,rowid DESC LIMIT 20').all().map(row=>this.job(String(row.id))!);}
+  jobs(options:{companiesOnly?:boolean}={}):DiscoveryJob[]{
+    const scope=options.companiesOnly?'WHERE NOT EXISTS (SELECT 1 FROM observation_jobs WHERE job_id=j.id)':'';
+    return this.db.prepare(`SELECT id FROM discovery_jobs j ${scope} ORDER BY created_at DESC,rowid DESC LIMIT 20`).all().map(row=>this.job(String(row.id))!);
+  }
   private writeJob(job:DiscoveryJob){
     if(!identity(job.id)||!['refresh','scan','review','explore'].includes(job.kind)||!['loading','completed','partial','failed','cancelled','interrupted','exhausted'].includes(job.status)||!date(job.createdAt)||!Array.isArray(job.symbols)||job.symbols.length>(job.kind==='refresh'?5:10)||job.symbols.some(s=>!symbol(s))||new Set(job.symbols).size!==job.symbols.length)throw Error('Invalid discovery job identity');
     for(const list of [job.completed,job.remaining])if(!Array.isArray(list)||new Set(list).size!==list.length||list.some(s=>!job.symbols.includes(s)))throw Error('Invalid discovery progress');

@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { observationServer } from './observation-support.js';
+import { observationServer, root } from './observation-support.js';
 import { observationCases, offlineObservationModel } from './fixtures/observations.js';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createWebServer } from '../src/server.js';
+import { cfg, done, post } from './support.js';
+import { createDiscoveryService } from '../src/discovery-service.js';
+import { EquityStore } from '../src/equity-store.js';
 
 test('one changed customer receipt reverses the offline replay, only exact cited passages can be opened', async (t) => {
   let calls = 0;
@@ -34,14 +42,6 @@ test('one changed customer receipt reverses the offline replay, only exact cited
   ])
     await s.send(p + '/run', { mode: 'verify', expectedVersion: 0, ...extra }, 400);
 });
-
-import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createWebServer } from '../src/server.js';
-import { cfg, done, post } from './support.js';
-import { root } from './observation-support.js';
 
 test('only approved Wiki keywords reach search, interrupted synthesis resumes without new reads and hides private input', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'obs-wiki-'));
@@ -127,4 +127,69 @@ test('only approved Wiki keywords reach search, interrupted synthesis resumes wi
   assert.equal(missing.status, 'partial');
   assert.equal(missing.counts.modelRequests, 0);
   assert.equal(missing.explore.outcome, 'insufficient');
+});
+
+test('newly protected frozen input blocks recovery before consuming a parent', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'obs-key-change-')),
+    equity = new EquityStore(directory);
+  const marker = 'local-secret-added-after-interruption';
+  let secrets: string[] = [];
+  const options = {
+    directory,
+    equity,
+    secrets: () => secrets,
+    request: async () => {
+      throw Error('offline');
+    },
+  };
+  let service = createDiscoveryService(options);
+  const send = async (path: string, body: Record<string, unknown>) =>
+    (await service.route('POST', path, body, new URLSearchParams())).value as any;
+  t.after(async () => {
+    try {
+      await service.close();
+    } finally {
+      equity.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  const item = await send('/observations', { question: '测试费用' });
+  const { jobId } = await send('/observations/' + item.id + '/run', {
+    mode: 'verify',
+    expectedVersion: 0,
+    notes: [{ title: '客户', text: '测试费用 ' + marker }],
+  });
+  await service.wait();
+  await service.close();
+  secrets = [marker];
+  service = createDiscoveryService(options);
+  await assert.rejects(send('/resume', { jobId }), { status: 409 });
+  const detail = (await service.route('GET', '/observations/' + item.id, {}, new URLSearchParams()))
+    .value as any;
+  assert.equal(detail.jobs.length, 1);
+  assert.equal(detail.jobs[0].resumedBy, undefined);
+  assert.doesNotMatch(JSON.stringify(detail), new RegExp(marker));
+});
+test('a shorter number only highlights the standalone match at its exact original position', async (t) => {
+  const text = '  无关\r\n费用原为 112 元，现为 12 元。';
+  const s = await observationServer(t, async (request) => {
+    const reply = await offlineObservationModel(request);
+    const input = JSON.parse(request.messages[1]!.content),
+      data = JSON.parse(reply.content);
+    if (input.role === 'business')
+      data.findings = [
+        {
+          attribution: 'unknown',
+          inference: '核实费用口径',
+          refs: [{ passageId: input.passages.find((p: any) => p.text.includes('费用')).id, quote: '12 元' }],
+        },
+      ];
+    return { content: JSON.stringify(data) };
+  });
+  const p = await s.create('费用是否增加？');
+  const job = await s.run(p, { mode: 'verify', expectedVersion: 0, notes: [{ title: '报价', text }] });
+  const ref = job.explore.roles.business.findings[0].refs[0];
+  const passage = await s.get(p + '/jobs/' + job.id + '/passages/' + ref.passageId);
+  assert.equal(passage.start, text.indexOf('费用'));
+  assert.equal(ref.offset + passage.start, text.lastIndexOf('12 元'));
 });

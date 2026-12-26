@@ -8,6 +8,7 @@ import {
   requiredText,
   type Brief,
   type ObservationVersion,
+  type Passage,
 } from '../../equity-data/src/observation-types.js';
 import { DiscoveryBudget, discoveryCode } from './discovery-runtime.js';
 import { checkRefs, collectPassages, materialKey, materialKeys } from './observation-evidence.js';
@@ -64,16 +65,27 @@ export type ObservationOptions = {
   previous?: DiscoveryJob;
 };
 
+const bodyIdentity = (p: Passage) => JSON.stringify([p.kind, p.symbol, p.url, p.hash]);
 function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
   const state = job.explore!,
     prior = previous?.explore;
-  const keys = new Set(materialKeys(prior?.passages ?? []));
-  const fresh = state.passages.filter((p) => !keys.has(materialKeys([p])[0]!));
+  // Dropping a source frees up slots in the twelve-passage window. Lines that
+  // now fit from an unchanged document are not newly supplied evidence.
+  const earlier = prior?.passages ?? [];
+  const keys = new Set(materialKeys(earlier));
+  const oldBodies = new Set(earlier.map(bodyIdentity));
+  const currentBodies = new Set(state.passages.map(bodyIdentity));
+  const fresh = state.passages.filter(
+    (p) => !oldBodies.has(bodyIdentity(p)) && !keys.has(materialKeys([p])[0]!)
+  );
   if (!fresh.length) {
-    const same = state.passages.length && state.materialKey === prior?.materialKey;
+    const sameBodies =
+      oldBodies.size === currentBodies.size && [...currentBodies].every((id) => oldBodies.has(id));
+    const same = state.passages.length && (sameBodies || state.materialKey === prior?.materialKey);
     if (
       same &&
       !state.collection?.failed.length &&
+      job.input.companies.every((c) => c.documentIds.length) &&
       (!job.input.explore?.web || state.collection?.pages.length)
     ) {
       state.outcome = 'unchanged';

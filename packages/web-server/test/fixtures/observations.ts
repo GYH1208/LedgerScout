@@ -139,9 +139,16 @@ export const offlineObservationModel: RequestModel = async ({ messages, tools })
         refs: [{ passageId: p.id, quote: p.text }],
       }));
   }
-  const supporting = () => extract(/已实收|实际付费|产品收入增加/, '值得核对新增收费和服务成本。');
+  const denied = /(?:未|没有|并非|不曾)(?:实际付费|实收|支付)/;
+  const supporting = () =>
+    extract(/已实收|实际付费|产品收入增加/, '值得核对新增收费和服务成本。').filter(
+      (f) => !f.refs.some((r) => denied.test(r.quote))
+    );
   const opposing = () =>
-    extract(/不另收费|闲置|未披露|成本吞掉|取消额外付费|重列/, '需要核对计费覆盖范围和成本。');
+    extract(
+      /不另收费|闲置|未披露|成本吞掉|取消额外付费|重列|(?:未|没有|并非|不曾)(?:实际付费|实收|支付)/,
+      '需要核对计费覆盖范围和成本。'
+    );
   const reply = (value: unknown) => ({ content: JSON.stringify(value) });
   if (role === 'industry') return reply({ findings: [], hypothesis: '需求可能转移到配套服务。', gaps: [] });
   if (role === 'business')

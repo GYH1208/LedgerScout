@@ -46,11 +46,16 @@ export function createDiscoveryService(options:Options){
       return {symbol,themes,sources:[...transcripts,...sources]};
     })),0);
   }
-  const configured=()=>{try{const c=config();return{fmp:Boolean(c.fmpKey),sec:Boolean(c.secUserAgent),deepseek:Boolean(options.request||modelConfig().key),alphaVantage:Boolean(c.alphaVantageKey)};}catch{return{fmp:false,sec:false,deepseek:false,alphaVantage:false};}};
+  const configured=()=>{
+    let deepseek=false;
+    try{deepseek=Boolean(options.request||modelConfig().key);}catch{/* Local notes remain available. */}
+    try{const c=config();return{fmp:Boolean(c.fmpKey),sec:Boolean(c.secUserAgent),deepseek,alphaVantage:Boolean(c.alphaVantageKey)};}
+    catch{return{fmp:false,sec:false,deepseek,alphaVantage:false};}
+  };
   function canResume(job:DiscoveryJob):boolean{return (!job.input.explore||store.observations.get(job.input.explore.observationId)?.version===job.input.explore.expectedVersion)&&['failed','cancelled','interrupted'].includes(job.status)&&!job.resumedBy&&job.counts.modelRequests<15&&job.counts.toolCalls<12&&job.counts.dataHttpRequests<32&&job.counts.elapsedMs+job.reservedMs<300000;}
   const observations=observationRoutes({store,equity,search:options.search,safe,fail,symbols,freeze,start,canResume,ready:()=>configured().deepseek});
   function attachCoverage(job:DiscoveryJob){
-    const refreshes=store.jobs().filter(j=>j.kind==='refresh');
+    const refreshes=store.jobs({companiesOnly:true}).filter(j=>j.kind==='refresh');
     for(const member of job.input.members){
       const source=refreshes.find(j=>j.input.members.some(m=>m.symbol===member.symbol&&signature(m)===signature(member)));
       const checks=source?.checks.filter(c=>c.symbol===member.symbol)??[];
@@ -59,18 +64,25 @@ export function createDiscoveryService(options:Options){
       for(const c of checks)if(['partial','unavailable','not-checked'].includes(c.status))job.gaps.push(`${member.symbol} / ${c.sourceId}：${c.reason??'本轮来源覆盖不完整。'}`);
     }
   }
-  function start(job:DiscoveryJob,alreadyStored=false){
+  function start(job:DiscoveryJob,alreadyStored=false,protectedValues?:string[]){
     if(active)fail(409,'已有发现任务执行中');
     if(!alreadyStored&&job.kind!=='refresh')attachCoverage(job);
-    if(!alreadyStored)store.saveJob(safe(job));
+    // Use one credential snapshot for every checkpoint of this run. A rotation
+    // must never alter a frozen job or consume its only allowed recovery.
+    const privateValues=protectedValues??(job.kind==='explore'?secrets():undefined);
+    const persist=(j:DiscoveryJob)=>store.saveJob(privateValues?redact(j,privateValues) as DiscoveryJob:safe(j));
+    if(!alreadyStored){
+      if(privateValues&&!isDeepStrictEqual(job,redact(job,privateValues)))fail(400,'原材料含敏感字段，请移除后再提交');
+      persist(job);
+    }
     const controller=new AbortController(),item={job,controller,task:Promise.resolve()};active=item;
     item.task=Promise.resolve().then(async()=>{
       if(job.kind==='refresh')await refreshDiscoverySources({job,store,equity,config:config(),fetch:options.fetch,signal:controller.signal,secrets:secrets(),save:()=>store.saveJob(safe(job))});
       else if(job.kind==='explore'){
         const input=job.input.explore!;
         await runObservation({
-          job,signal:controller.signal,secrets:secrets(),save:j=>store.saveJob(safe(j)),
-          request:options.request??createDeepSeekRequest(modelConfig()),reader:researchWeb(options.search??{},secrets()),
+          job,signal:controller.signal,secrets:privateValues!,save:persist,
+          request:options.request??createDeepSeekRequest(modelConfig()),reader:researchWeb(options.search??{},privateValues!),
           prior:store.observations.version(input.observationId,input.expectedVersion),
           previous:input.priorJobId?store.job(input.priorJobId):undefined,
           documents:async()=>{
@@ -89,7 +101,7 @@ export function createDiscoveryService(options:Options){
         for(const id of ids){const doc=await store.document(id);if(!doc)throw Error('DOCUMENT_UNAVAILABLE');out.push(doc);}return out;
       },request:options.request??createDeepSeekRequest(modelConfig()),signal:controller.signal,secrets:secrets(),save:j=>store.saveJob(safe(j)),...(job.kind==='review'?{thesis:store.thesis(job.input.thesisId!,job.input.thesisVersion),onProposal:(p:Parameters<DiscoveryStore['saveProposal']>[0])=>store.saveProposal(safe(p))}:{})});
     }).catch(error=>{
-      job.status=controller.signal.aborted?'cancelled':'failed';job.error=discoveryCode(error);job.gaps.push('本轮未完成，现有证据和进度已保留。');job.resumable=canResume(job);store.saveJob(safe(job));
+      job.status=controller.signal.aborted?'cancelled':'failed';job.error=discoveryCode(error);job.gaps.push('本轮未完成，现有证据和进度已保留。');job.resumable=canResume(job);persist(job);
     }).finally(()=>{if(active===item)active=undefined;});
   }
   async function freeze(selected:string[],question?:string):Promise<FrozenCompany[]>{
@@ -125,7 +137,7 @@ export function createDiscoveryService(options:Options){
       if(valid)verified++;if(valid&&hasAI){withEvidence++;m.themes.forEach(t=>themes.add(t));}
       companies.push({symbol:m.symbol,name:c?.security.name??m.name,themes:m.themes,verification:valid?'verified':'pending',snapshotId:equity.companyRef(m.symbol),fetchedAt:c?.fetchedAt,documents:available.map(({text,sections,chunks,...metadata})=>metadata)});
     }
-    const jobs=store.jobs().map(j=>({...projection(j),resumable:canResume(j)}));
+    const jobs=store.jobs({companiesOnly:true}).map(j=>({...projection(j),resumable:canResume(j)}));
     const lightThesis=(t:ReturnType<DiscoveryStore['thesis']>)=>t?{...t,companies:t.companies.map(({snapshot,...c})=>c)}:undefined;
     return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
   }
@@ -203,8 +215,10 @@ export function createDiscoveryService(options:Options){
       only(body,['jobId']);const parent=typeof body.jobId==='string'?store.job(body.jobId):undefined;if(!parent||!canResume(parent))fail(409,'该任务不可恢复或原预算已用尽');
       if(parent.input.explore)observations.checkRun(parent.input.explore);
       for(const c of parent.input.companies){const p=await equity.readEvidence(c.snapshotId);if(!isDeepStrictEqual(p.data,c.snapshot))fail(409,'原证券快照已改变');}await chunksFor(parent.input.companies);
+      const protectedValues=parent.input.explore?secrets():undefined;
+      if(protectedValues&&!isDeepStrictEqual(parent,redact(parent,protectedValues)))fail(409,'原材料包含当前受保护的字段，请移除敏感信息后重新验证');
       const child=structuredClone(parent);child.id=`j_${randomUUID()}`;child.resumeOf=parent.id;delete child.resumedBy;child.createdAt=new Date().toISOString();child.status='loading';child.counts.elapsedMs+=child.reservedMs;child.reservedMs=0;child.error=undefined;child.resumable=false;
-      parent.resumable=true;store.saveJob(parent);store.claimResume(parent.id,child);start(child,true);return{status:202,value:{jobId:child.id}};
+      parent.resumable=true;store.saveJob(parent);store.claimResume(parent.id,child);start(child,true,protectedValues);return{status:202,value:{jobId:child.id}};
     }
     fail(404,'发现接口不存在');
   }
