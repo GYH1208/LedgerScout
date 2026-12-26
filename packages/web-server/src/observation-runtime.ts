@@ -65,30 +65,70 @@ export type ObservationOptions = {
   previous?: DiscoveryJob;
 };
 
-const bodyIdentity = (p: Passage) => JSON.stringify([p.kind, p.symbol, p.url, p.hash]);
-function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
-  const state = job.explore!,
-    prior = previous?.explore;
-  // Dropping a source frees up slots in the twelve-passage window. Lines that
-  // now fit from an unchanged document are not newly supplied evidence.
-  const earlier = prior?.passages ?? [];
-  const oldKeys = new Set(earlier.flatMap(materialSentences).map((s) => s.key));
-  const oldBodies = new Set(earlier.map(bodyIdentity));
-  const currentBodies = new Set(state.passages.map(bodyIdentity));
-  const currentKeys = new Set<string>();
-  const fresh: string[] = [];
-  for (const passage of state.passages) {
-    const knownBody = oldBodies.has(bodyIdentity(passage));
-    for (const { key, text } of materialSentences(passage)) {
-      currentKeys.add(key);
-      if (!knownBody && !oldKeys.has(key)) fresh.push(text);
-    }
+type SourceText = {
+  origin: string;
+  hash: string;
+  visible: string[];
+  complete?: string[];
+};
+
+// Only local comparison sees the complete note or authorized web receipt.
+// Readers and roles continue to use the bounded, frozen excerpts.
+function sourceTexts(job?: DiscoveryJob): SourceText[] {
+  const state = job?.explore;
+  if (!state) return [];
+  const groups = new Map<string, Passage[]>();
+  for (const p of state.passages) {
+    const id = p.kind + '|' + p.sourceId;
+    const group = groups.get(id) ?? [];
+    group.push(p);
+    groups.set(id, group);
   }
-  const missing = [...oldKeys].some((key) => !currentKeys.has(key));
+  return [...groups.values()].map((group) => {
+    const p = group[0]!;
+    let raw: string | undefined;
+    if (p.kind === 'note')
+      raw = job?.input.explore?.notes[Number(p.sourceId.slice('note_'.length)) - 1]?.text;
+    if (p.kind === 'web') {
+      const index = state.collection?.hits?.findIndex((hit) => hit.url === p.url);
+      raw = state.collection?.pages.find((page) => page.index === index)?.text;
+    }
+    return {
+      origin: JSON.stringify([p.kind, p.symbol, p.url]),
+      hash: p.hash,
+      visible: group.sort((a, b) => a.start - b.start).flatMap((part) => materialSentences(part.text)),
+      complete: raw === undefined ? undefined : materialSentences(raw),
+    };
+  });
+}
+
+function subsequence(parts: string[], whole: string[]) {
+  let i = 0;
+  for (const sentence of whole) if (parts[i] === sentence) i++;
+  return i === parts.length;
+}
+
+function covered(source: SourceText, pool: SourceText[]) {
+  return pool.some(
+    (other) =>
+      source.origin === other.origin &&
+      (source.hash === other.hash ||
+        subsequence(source.visible, other.visible) ||
+        (source.complete && other.complete && subsequence(source.complete, other.complete)))
+  );
+}
+
+function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
+  const state = job.explore!;
+  // Deleting a line can expose an old thirteenth excerpt in the selection.
+  // Compare each source independently so rearranging notes is free, while
+  // moving a payment statement from one customer to another remains a change.
+  const earlier = sourceTexts(previous),
+    current = sourceTexts(job);
+  const fresh = current.filter((source) => !covered(source, earlier));
+  const missing = earlier.some((source) => !covered(source, current));
   if (!fresh.length) {
-    const sameBodies =
-      oldBodies.size === currentBodies.size && [...currentBodies].every((id) => oldBodies.has(id));
-    const same = state.passages.length && (sameBodies || (!missing && oldKeys.size === currentKeys.size));
+    const same = state.passages.length && !missing;
     if (
       same &&
       !state.collection?.failed.length &&
@@ -110,7 +150,14 @@ function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
     return;
   }
   // Textual hints concern the selected passages only. They do not infer a financial revision.
-  const text = fresh.join('\n');
+  const text = fresh
+    .flatMap((source) => {
+      const known = new Set(
+        earlier.filter((old) => old.origin === source.origin).flatMap((old) => old.visible)
+      );
+      return source.visible.filter((sentence) => !known.has(sentence));
+    })
+    .join('\n');
   state.change =
     /口径(?:已)?(?:不同|变化|变更|调整|改变|切换)|不可比|not comparable|change in (?:scope|basis|methodology)/i.test(
       text
@@ -119,8 +166,7 @@ function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
       : /重列|重述|更正披露|restat(?:ed|ement)/i.test(text)
       ? 'restated'
       : 'new';
-  if (missing)
-    job.gaps.push('本轮仅分析这次选定的材料。上次的原文未全部重读，仍可在上版查看。');
+  if (missing) job.gaps.push('本轮仅分析这次选定的材料。上次的原文未全部重读，仍可在上版查看。');
   state.stage = 'industry';
 }
 

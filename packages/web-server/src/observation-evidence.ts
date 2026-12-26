@@ -31,7 +31,7 @@ async function readWeb(
   grant: WebGrant,
   receipt: Receipt,
   reader: WebReader,
-  budget: DiscoveryBudget,
+  budget: DiscoveryBudget
 ): Promise<Source[]> {
   if (!validGrant(grant) || /(?:[a-z]+:\/\/|www\.)/i.test(grant.query) || credential.test(grant.query))
     throw Error('INVALID_WEB_GRANT');
@@ -39,7 +39,7 @@ async function readWeb(
   async function request<T>(
     index: number,
     read: (signal: AbortSignal) => Promise<T>,
-    record: (value: T) => void,
+    record: (value: T) => void
   ) {
     if (receipt.failed.includes(index)) return;
     const fail = () => {
@@ -48,7 +48,7 @@ async function readWeb(
         job,
         index === -1
           ? '未取得搜索结果，本轮未读取网页。'
-          : `第 ${index + 1} 个搜索结果未取得正文，摘要不可作为依据。`,
+          : `第 ${index + 1} 个搜索结果未取得正文，摘要不可作为依据。`
       );
     };
     if (attempts.includes(index)) {
@@ -98,7 +98,7 @@ async function readWeb(
         receipt.hits = accepted;
         if (accepted.length < hits.length) gap(job, '部分搜索结果重复或不符合读取条件，已跳过。');
         if (!accepted.length) gap(job, '未找到可读取的搜索结果。');
-      },
+      }
     );
   const hits = receipt.hits ?? [];
   if (!validHits(grant, hits)) throw Error('INVALID_WEB_RESULTS');
@@ -113,7 +113,7 @@ async function readWeb(
           if (!text.trim() || Buffer.byteLength(text) > 15000 || !Number.isFinite(Date.parse(fetchedAt)))
             throw Error('INVALID_WEB_PAGE');
           receipt.pages.push({ index, text, fetchedAt, truncated });
-        },
+        }
       );
     }
     const page = receipt.pages.find((p) => p.index === index);
@@ -159,7 +159,7 @@ function filingSources(job: DiscoveryJob, docs: DiscoveryDocument[]): Source[] {
             c.end <= c.start ||
             c.end > doc.text.length ||
             c.text !== doc.text.slice(c.start, c.end) ||
-            c.hash !== hash(c.text),
+            c.hash !== hash(c.text)
         )
       ) {
         gap(job, `${symbol} 的缓存正文缺失或身份、原文校验未通过。`);
@@ -232,7 +232,7 @@ function select(job: DiscoveryJob, sources: Source[]): Passage[] {
       rank[a.kind] - rank[b.kind] ||
       (a.symbol ?? '').localeCompare(b.symbol ?? '') ||
       (a.url ?? '').localeCompare(b.url ?? '') ||
-      a.hash.localeCompare(b.hash),
+      a.hash.localeCompare(b.hash)
   );
   let count = 0;
   let partial = false;
@@ -314,7 +314,7 @@ export async function collectPassages(
   job: DiscoveryJob,
   docs: DiscoveryDocument[],
   reader: WebReader,
-  budget: DiscoveryBudget,
+  budget: DiscoveryBudget
 ): Promise<Passage[]> {
   budget.check();
   const { explore: input, companies } = job.input,
@@ -405,13 +405,9 @@ function textKey(p: Passage, text: string) {
   return hash(JSON.stringify([p.kind, p.symbol, p.url, hash(text)]));
 }
 
-// Compare complete statements within the selected lines. Substrings could
-// drop a negation or qualification. The frozen passage hash stays unchanged.
-export function materialSentences(p: Passage) {
-  return Array.from(sentences.segment(p.text), ({ segment }) => {
-    const text = segment.trim();
-    return { text, key: textKey(p, text) };
-  });
+// Keep whole sentences in source order. A substring can drop a negation.
+export function materialSentences(body: string) {
+  return Array.from(sentences.segment(body), ({ segment }) => segment.trim()).filter(Boolean);
 }
 
 export function materialKeys(passages: Passage[]): string[] {

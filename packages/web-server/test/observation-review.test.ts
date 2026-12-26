@@ -224,3 +224,42 @@ test('reordering or removing a full source cannot promote previously unseen line
   }
   assert.equal(calls, 4);
 });
+
+const paymentLines = Array.from({ length: 12 }, (_, i) => '客户' + i + '支付测试费用。').join('\n');
+for (const example of [
+  {
+    id: 'omitted objection frees a slot in a capped note',
+    before: '本季测试服务全部免费，未实际付费。\n' + paymentLines,
+    after: paymentLines,
+    outcome: 'insufficient',
+    calls: 0,
+  },
+  {
+    id: 'swapped customer payment attribution changes the evidence',
+    before: '甲客户。已付费。乙客户。未付费。',
+    after: '甲客户。未付费。乙客户。已付费。',
+    outcome: 'draft',
+    calls: 4,
+  },
+]) {
+  test(example.id, async (t) => {
+    const server = await observationServer(t, offlineObservationModel);
+    const p = await server.create('客户支付的测试费用');
+    const run = (text: string, expectedVersion: number) =>
+      server.run(p, { mode: 'verify', notes: [{ title: '结算', text }], expectedVersion });
+    const first = await run(example.before, 0);
+    await server.send(
+      p + '/decisions',
+      {
+        jobId: first.id,
+        expectedVersion: 0,
+        decision: 'accept',
+        edit: { view: '核对已付款客户', signal, nextCheck: '2099-06-30', horizonMonths: 12 },
+      },
+      200
+    );
+    const review = await run(example.after, 1);
+    assert.equal(review.counts.modelRequests, example.calls);
+    assert.equal(review.explore.outcome, example.outcome);
+  });
+}
