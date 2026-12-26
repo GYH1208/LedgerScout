@@ -8,7 +8,7 @@ import {compareSnapshots,evaluateConditions} from './discovery-theses.js';
 
 export function newDiscoveryJob(kind:DiscoveryJob['kind'],input:DiscoveryInput):DiscoveryJob{
   const symbols=(kind==='refresh'?input.members:input.companies).map(c=>c.symbol);
-  return{id:`j_${randomUUID()}`,kind,createdAt:new Date().toISOString(),status:'loading',symbols,completed:[],remaining:[...symbols],errors:[],counts:{modelRequests:0,toolCalls:0,dataHttpRequests:0,elapsedMs:0},tokenUsage:{inputTokens:0,outputTokens:0,totalTokens:0,unknownRequests:0},input:structuredClone(input),extractions:[],opportunities:[],checks:[],gaps:[],reservedMs:0};
+  return{id:`j_${randomUUID()}`,kind,...(kind==='explore'?{explore:{stage:input.explore?.mode==='frame'?'frame' as const:'collect' as const,roles:{},passages:[]}}:{}),createdAt:new Date().toISOString(),status:'loading',symbols,completed:[],remaining:[...symbols],errors:[],counts:{modelRequests:0,toolCalls:0,dataHttpRequests:0,elapsedMs:0},tokenUsage:{inputTokens:0,outputTokens:0,totalTokens:0,unknownRequests:0},input:structuredClone(input),extractions:[],opportunities:[],checks:[],gaps:[],reservedMs:0};
 }
 export function discoveryCode(error:unknown):string{
   const value=error instanceof Error?error.message:'';
@@ -30,7 +30,8 @@ export class DiscoveryBudget{
   async tool(){this.check();if(this.job.counts.toolCalls>=12)throw Error('TOOL_BUDGET');this.job.counts.toolCalls++;await this.save();this.check();}
   async model(messages:ChatMessage[],request:RequestModel):Promise<unknown>{
     this.check();if(this.job.counts.modelRequests>=15)throw Error('MODEL_BUDGET');
-    const fitted=await fitContextAsync(messages,24000,{tools:[],maxTokens:10000,signal:this.signal});
+    const explore=this.job.kind==='explore';
+    const fitted=await fitContextAsync(messages,explore?64000:24000,{tools:[],maxTokens:explore?64000:10000,signal:this.signal});
     this.job.counts.modelRequests++;this.job.tokenUsage.unknownRequests++;this.job.reservedMs=35000;await this.save();this.check();
     const signal=AbortSignal.any([this.signal,AbortSignal.timeout(35000)]);
     const result=await runPi({messages:fitted.messages,tools:[],maxRequests:1,signal,request:async r=>{

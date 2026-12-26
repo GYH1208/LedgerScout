@@ -1,3 +1,4 @@
+import {ObservationStore} from './observation-store.js';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,existsSync} from 'node:fs';
 import {lstat,readFile,realpath,writeFile} from 'node:fs/promises';
@@ -35,6 +36,7 @@ function validateMembers(members:DiscoveryMember[]){
 /** Independent discovery state. Constructors recover metadata only and never contact providers. */
 export class DiscoveryStore {
   private readonly db:DatabaseSync;
+  readonly observations:ObservationStore;
   private readonly documentDirectory:string;
   constructor(readonly base:string){
     mkdirSync(base,{recursive:true,mode:0o700});
@@ -43,7 +45,7 @@ export class DiscoveryStore {
     try{
       this.db.exec('PRAGMA busy_timeout=2500; PRAGMA foreign_keys=ON');
       const schema=this.db.prepare('PRAGMA user_version').get()!.user_version;
-      if(schema!==0&&schema!==1)throw Error('Unsupported discovery database schema');
+      if(schema!==0&&schema!==1&&schema!==2)throw Error('Unsupported discovery database schema');
       if(schema===0){
         if(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").get())throw Error('Unknown discovery database schema');
         if(existed)this.db.exec(`VACUUM INTO '${join(base,`discovery-before-v1-${randomUUID()}.sqlite`).replaceAll("'","''")}'`);
@@ -56,6 +58,8 @@ export class DiscoveryStore {
           PRAGMA user_version=1;
         `));
       }
+      this.observations=new ObservationStore(this.db,fn=>this.transaction(fn),id=>this.job(id));
+      if(schema!==2)this.observations.migrate(base,schema===1);
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
       this.transaction(()=>{
         for(const row of this.db.prepare('SELECT * FROM discovery_jobs').all()){
@@ -112,9 +116,10 @@ export class DiscoveryStore {
   job(id:string):DiscoveryJob|undefined{if(!identity(id))return;const row=this.db.prepare('SELECT * FROM discovery_jobs WHERE id=?').get(id);if(!row)return;const job=this.read<DiscoveryJob>(row);if(job.id!==id||job.resumedBy!==(row.resumed_by??undefined))throw Error('Discovery job identity mismatch');return job;}
   jobs():DiscoveryJob[]{return this.db.prepare('SELECT id FROM discovery_jobs ORDER BY created_at DESC,rowid DESC LIMIT 20').all().map(row=>this.job(String(row.id))!);}
   private writeJob(job:DiscoveryJob){
-    if(!identity(job.id)||!['refresh','scan','review'].includes(job.kind)||!['loading','completed','partial','failed','cancelled','interrupted','exhausted'].includes(job.status)||!date(job.createdAt)||!Array.isArray(job.symbols)||job.symbols.length>(job.kind==='refresh'?5:10)||job.symbols.some(s=>!symbol(s))||new Set(job.symbols).size!==job.symbols.length)throw Error('Invalid discovery job identity');
+    if(!identity(job.id)||!['refresh','scan','review','explore'].includes(job.kind)||!['loading','completed','partial','failed','cancelled','interrupted','exhausted'].includes(job.status)||!date(job.createdAt)||!Array.isArray(job.symbols)||job.symbols.length>(job.kind==='refresh'?5:10)||job.symbols.some(s=>!symbol(s))||new Set(job.symbols).size!==job.symbols.length)throw Error('Invalid discovery job identity');
     for(const list of [job.completed,job.remaining])if(!Array.isArray(list)||new Set(list).size!==list.length||list.some(s=>!job.symbols.includes(s)))throw Error('Invalid discovery progress');
     if(!job.input||!Number.isSafeInteger(job.input.universeVersion)||job.input.universeVersion<0||typeof job.input.question!=='string'||job.input.question.length>4000)throw Error('Invalid frozen input');
+    if(job.kind!=='explore'&&(job.explore||job.input.explore))throw Error('Invalid discovery job scope');
     validateMembers(job.input.members);validateCompanies(job.input.companies,job.symbols);if(job.input.previousCompanies)validateCompanies(job.input.previousCompanies,job.symbols);
     if(job.symbols.some(s=>!job.input.members.some(m=>m.symbol===s)))throw Error('Job symbol outside frozen catalog');
     for(const ledger of [job.counts,job.tokenUsage])if(!ledger||Object.values(ledger).some(v=>!Number.isSafeInteger(v)||v<0))throw Error('Invalid job budget counters');
@@ -129,12 +134,13 @@ export class DiscoveryStore {
       for(const key of ['aggregationRequests','aggregationCompleted'] as const)if((job[key]??0)<(prior[key]??0))throw Error('Aggregation progress cannot decrease');
     }
     const serialized=body(job);this.db.prepare('INSERT INTO discovery_jobs VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,hash=excluded.hash').run(job.id,serialized,hash(serialized),job.createdAt,job.resumedBy??null);
+    if(job.kind==='explore')this.observations.link(job,prior);
   }
   saveJob(job:DiscoveryJob):void{this.transaction(()=>this.writeJob(job));}
   claimResume(parentId:string,child:DiscoveryJob):void{
     this.transaction(()=>{
       const parent=this.job(parentId);if(!parent||!parent.resumable||!['partial','failed','cancelled','interrupted','exhausted'].includes(parent.status)||parent.resumedBy)throw Error('Resume unavailable or already consumed');
-      if(child.id===parent.id||this.job(child.id)||child.resumeOf!==parent.id||child.status!=='loading'||child.resumedBy||canonical(child.input)!==canonical(parent.input)||canonical(child.symbols)!==canonical(parent.symbols)||child.kind!==parent.kind)throw Error('Resume frozen identity mismatch');
+      if(child.id===parent.id||this.job(child.id)||child.resumeOf!==parent.id||child.status!=='loading'||child.resumedBy||canonical(child.input)!==canonical(parent.input)||canonical(child.symbols)!==canonical(parent.symbols)||canonical(child.explore)!==canonical(parent.explore)||child.kind!==parent.kind)throw Error('Resume frozen identity mismatch');
       for(const key of Object.keys(parent.counts) as (keyof DiscoveryJob['counts'])[])if(child.counts[key]<parent.counts[key])throw Error('Resume cannot reset budget');
       for(const key of Object.keys(parent.tokenUsage) as (keyof DiscoveryJob['tokenUsage'])[])if(child.tokenUsage[key]<parent.tokenUsage[key])throw Error('Resume cannot reset usage');
       if(child.counts.elapsedMs+child.reservedMs<parent.counts.elapsedMs+parent.reservedMs)throw Error('Resume cannot reset time');

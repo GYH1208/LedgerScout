@@ -1,0 +1,152 @@
+import type { WebGrant, WebHit } from '../../agent-runtime/src/research/contracts.js';
+import { validGrant } from '../../agent-runtime/src/research/web-tools.js';
+export type Observation = { id: string; question: string; createdAt: string; version: number };
+export type TextNote = { title: string; text: string };
+export type ExploreInput = {
+  observationId: string;
+  expectedVersion: number;
+  mode: 'frame' | 'verify';
+  notes: TextNote[];
+  web?: WebGrant;
+  priorJobId?: string;
+};
+export type Signal = {
+  subject: string;
+  basis: string;
+  period: string;
+  supports: string;
+  weakens: string;
+  ifMissing: string;
+};
+export type Passage = {
+  id: string;
+  sourceId: string;
+  kind: 'note' | 'web' | 'filing';
+  title: string;
+  text: string;
+  hash: string;
+  start: number;
+  fetchedAt: string;
+  publishedAt?: string;
+  url?: string;
+  symbol?: string;
+  chunkId?: string;
+};
+export type Ref = { passageId: string; quote: string };
+export type Finding = {
+  id: string;
+  attribution: 'issuer' | 'customer' | 'other' | 'unknown';
+  inference: string;
+  refs: Ref[];
+};
+export type Role = 'industry' | 'business' | 'challenge';
+export type RoleResult = { role: Role; findings: Finding[]; hypothesis: string; gaps: string[] };
+export type Brief = {
+  decision: 'hypothesis' | 'investigate' | 'defer';
+  focus: string;
+  alternative: string;
+  rationale: string;
+  pro: string[];
+  contra: string[];
+  signal: Signal;
+  gaps: string[];
+  suggestedQueries?: { buyer: string; seller: string };
+};
+export type ExploreState = {
+  stage: 'frame' | 'collect' | Role | 'synthesis' | 'done';
+  passages: Passage[];
+  roles: Partial<Record<Role, RoleResult>>;
+  brief?: Brief;
+  collection?: {
+    hits?: WebHit[];
+    pages: { index: number; text: string; fetchedAt: string; truncated: boolean }[];
+    failed: number[];
+    attempts?: number[];
+    frozen: boolean;
+  };
+  change?: 'new' | 'restated' | 'not-comparable' | 'missing' | 'unchanged';
+  materialKey?: string;
+  outcome?: 'unchanged' | 'insufficient' | 'draft';
+};
+export type ObservationVersion = {
+  observationId: string;
+  version: number;
+  jobId: string;
+  confirmedAt: string;
+  view: string;
+  signal: Signal;
+  nextCheck: string;
+  horizonMonths: 12 | 24;
+  gaps: string[];
+};
+export type DecisionInput = { jobId: string; expectedVersion: number } & (
+  | { decision: 'reject' }
+  | { decision: 'accept'; edit: Pick<ObservationVersion, 'view' | 'signal' | 'nextCheck' | 'horizonMonths'> }
+);
+
+export function fields(value: unknown, keys: string[]): Record<string, unknown> {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).some((k) => !keys.includes(k))
+  )
+    throw Error('Invalid observation fields');
+  return value as Record<string, unknown>;
+}
+export function requiredText(value: unknown, limit = 4000): string {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > limit ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
+  )
+    throw Error('Invalid observation text');
+  return value.trim();
+}
+export function parseNotes(value: unknown): TextNote[] {
+  if (!Array.isArray(value) || value.length > 2) throw Error('Invalid observation notes');
+  let bytes = 0;
+  return value.map((raw) => {
+    const note = fields(raw, ['title', 'text']);
+    const title = requiredText(note.title, 100);
+    const text = requiredText(note.text, 16000).replace(/\r\n?/g, '\n');
+    bytes += Buffer.byteLength(note.text as string, 'utf8');
+    if (bytes > 16000 || text.split(/\n[\t ]*\n+/).length > 64)
+      throw Error('Invalid observation note length');
+    return { title, text };
+  });
+}
+export function parseSignal(raw: unknown): Signal {
+  const keys = ['subject', 'basis', 'period', 'supports', 'weakens', 'ifMissing'];
+  const data = fields(raw, keys);
+  return Object.fromEntries(keys.map((k) => [k, requiredText(data[k], 500)])) as Signal;
+}
+export function parseExplore(value: unknown): ExploreInput {
+  const data = fields(value, ['observationId', 'expectedVersion', 'mode', 'notes', 'web', 'priorJobId']);
+  const { observationId, expectedVersion, mode, web, priorJobId } = data;
+  if (
+    typeof observationId !== 'string' ||
+    !/^obs_[a-zA-Z0-9_-]{1,80}$/.test(observationId) ||
+    typeof expectedVersion !== 'number' ||
+    !Number.isSafeInteger(expectedVersion) ||
+    expectedVersion < 0 ||
+    !['frame', 'verify'].includes(String(mode)) ||
+    typeof mode !== 'string' ||
+    (priorJobId !== undefined &&
+      (typeof priorJobId !== 'string' || !/^j_[a-zA-Z0-9_-]{1,90}$/.test(priorJobId))) ||
+    (web !== undefined && !validGrant(web))
+  )
+    throw Error('Invalid observation input');
+  const notes = parseNotes(data.notes);
+  if (mode === 'frame' && (notes.length || web || expectedVersion || priorJobId))
+    throw Error('Invalid frame inputs');
+  return {
+    observationId,
+    expectedVersion,
+    mode: mode as ExploreInput['mode'],
+    notes,
+    ...(web ? { web } : {}),
+    ...(priorJobId ? { priorJobId } : {}),
+  };
+}
