@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { observationServer } from './observation-support.js';
+import { observationCases, offlineObservationModel } from './fixtures/observations.js';
+
+test('one changed customer receipt reverses the offline replay, only exact cited passages can be opened', async (t) => {
+  let calls = 0;
+  const s = await observationServer(t, (r) => {
+    calls++;
+    return offlineObservationModel(r);
+  });
+  const p = await s.create(observationCases[2]!.question),
+    other = await s.create('另一个问题');
+  for (const fixture of observationCases.slice(2, 4)) {
+    const job = await s.run(p, { mode: 'verify', expectedVersion: 0, notes: fixture.notes });
+    assert.equal(job.counts.modelRequests, 4, JSON.stringify(job));
+    assert.equal(job.explore.brief.decision, fixture.expectedDecision);
+    assert.equal(job.explore.collection, undefined);
+    assert.equal(job.explore.passages, undefined);
+    const refs = Object.values<any>(job.explore.roles).flatMap((r) => r.findings.flatMap((f: any) => f.refs));
+    const ref = refs.find((r) => r.quote.includes(fixture.requiredQuote));
+    assert.ok(ref, JSON.stringify(refs));
+    const url = '/jobs/' + job.id + '/passages/';
+    assert.ok((await s.get(p + url + ref.passageId)).text.includes(ref.quote));
+    await s.get(p + url + 'unread', 404);
+    await s.get(other + url + ref.passageId, 404);
+  }
+  assert.equal(calls, 8);
+  for (const extra of [
+    {},
+    { notes: [{ title: '材料', text: '字'.repeat(5334) }] },
+    { web: { provider: 'wiki', query: 'offline-model-secret' } },
+    { web: { provider: 'wiki', query: '关键词', url: 'https://example.org' } },
+  ])
+    await s.send(p + '/run', { mode: 'verify', expectedVersion: 0, ...extra }, 400);
+});
+
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createWebServer } from '../src/server.js';
+import { cfg, done, post } from './support.js';
+import { root } from './observation-support.js';
+
+test('only approved Wiki keywords reach search, interrupted synthesis resumes without new reads and hides private input', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'obs-wiki-'));
+  const calls: string[] = [],
+    visits: string[] = [];
+  let fail = false;
+  const server = createWebServer({
+    config: () => cfg(dir),
+    search: {
+      key: () => '',
+      fetch: async (url) => {
+        const u = new URL(String(url));
+        visits.push(u.href);
+        if (fail) throw Error('Offline');
+        if (u.searchParams.get('pageids') === '71')
+          return Response.json({
+            query: { pages: { 71: { pageid: 71, extract: '本季同一团队为额外测试分钟实际付费。' } } },
+          });
+        return Response.json({
+          query: { search: [{ pageid: 71, title: '测试费用', snippet: '未读摘要不能当作文字依据。' }] },
+        });
+      },
+    },
+    equity: {
+      request: async (r) => {
+        const payload = JSON.parse(r.messages[1]!.content);
+        calls.push(payload.role);
+        if (payload.role === 'synthesis' && calls.length === 4) throw Error('simulated interruption');
+        assert.ok(!r.messages[1]!.content.includes('未读摘要'));
+        return offlineObservationModel(r);
+      },
+    },
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await server.ready;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.shutdown;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  const send = async (path: string, body: unknown, status = 202) => {
+    const r = await post(base, root + path, body);
+    assert.equal(r.status, status);
+    return (await r.json()) as any;
+  };
+  const p =
+    '/observations/' + (await send('/observations', { question: '自动化测试服务的研究私问' }, 201)).id;
+  const web = { provider: 'wiki', query: '费用口径' };
+  const job = await send(p + '/run', {
+    mode: 'verify',
+    expectedVersion: 0,
+    web,
+    notes: [{ title: '笔记', text: '未公开私人记录' }],
+  });
+  await done(base);
+  assert.equal(visits.length, 2);
+  assert.equal(new URL(visits[0]!).searchParams.get('srsearch'), web.query);
+  for (const v of visits) assert.doesNotMatch(decodeURIComponent(v), /未公开|研究私问/);
+  const read = async (path: string) => (await (await fetch(base + root + path)).json()) as any;
+  for (const path of ['/state', p, '/jobs/' + job.jobId])
+    assert.doesNotMatch(
+      JSON.stringify(await read(path)),
+      /未公开私人记录|未读摘要|"collection"|"passages"|"input"/
+    );
+  const failed = (await read(p)).jobs[0];
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.explore.stage, 'synthesis');
+  await send('/resume', { jobId: job.jobId });
+  await done(base);
+  const child = (await read(p)).jobs[0];
+  assert.equal(child.counts.modelRequests, 5);
+  assert.equal(child.counts.dataHttpRequests, 2);
+  assert.equal(child.explore.brief.decision, 'investigate');
+  assert.deepEqual(calls, ['industry', 'business', 'challenge', 'synthesis', 'synthesis']);
+  assert.equal(visits.length, 2);
+  fail = true;
+  await send(p + '/run', { mode: 'verify', expectedVersion: 0, web });
+  await done(base);
+  const missing = (await read(p)).jobs[0];
+  assert.equal(missing.status, 'partial');
+  assert.equal(missing.counts.modelRequests, 0);
+  assert.equal(missing.explore.outcome, 'insufficient');
+});

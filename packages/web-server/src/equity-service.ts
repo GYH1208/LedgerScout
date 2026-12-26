@@ -1,3 +1,4 @@
+import type { SearchOptions } from './research-search.js';
 import type { loadRuntimeConfig, RequestModel } from '@ledgerscout/agent-runtime';
 import type { EquityConfig } from '../../equity-data/src/config.js';
 import type { CompanySnapshot } from '../../equity-data/src/types.js';
@@ -16,6 +17,7 @@ import { createDiscoveryService, DiscoveryHttpError } from './discovery-service.
 export { EquityHttpError };
 export type EquityServiceOptions = {
   directory: string;
+  search?: SearchOptions;
   config?: () => EquityConfig;
   request?: RequestModel;
   fetch?: typeof fetch;

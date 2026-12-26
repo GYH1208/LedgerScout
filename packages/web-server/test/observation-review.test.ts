@@ -82,3 +82,61 @@ test('duplicate decision is idempotent, stale edits and wrong observations fail,
   store = new DiscoveryStore(dir);
   assert.deepEqual(store.observations.versions(id), [v]);
 });
+
+import { observationServer } from './observation-support.js';
+import { observationCases, offlineObservationModel } from './fixtures/observations.js';
+test('no new evidence, removing the sole objection, scope change and restated quarter are separate review outcomes', async (t) => {
+  const calls: string[] = [];
+  const server = await observationServer(t, async (r) => {
+    const payload = JSON.parse(r.messages[1]!.content);
+    calls.push(payload.role);
+    if (payload.role !== 'synthesis') assert.equal(payload.prior, undefined);
+    else if (calls.length > 4) assert.equal(payload.prior.view, '按原合同跟踪');
+    return offlineObservationModel(r);
+  });
+  const item = observationCases.find((c) => c.id === 'testing-paid')!,
+    restated = observationCases.find((c) => c.id === 'quarter-restated')!;
+  const p = await server.create(item.question);
+  const run = (notes: typeof item.notes, expectedVersion = 1) =>
+    server.run(p, { mode: 'verify', notes, expectedVersion });
+  const initial = await run(item.notes, 0);
+  const edit = {
+    view: '按原合同跟踪',
+    signal: initial.explore.brief.signal,
+    nextCheck: '2099-08-05',
+    horizonMonths: 24,
+  };
+  const first = { jobId: initial.id, expectedVersion: 0, decision: 'accept', edit };
+  const v1 = (await server.send(p + '/decisions', first, 200)).version;
+  assert.equal(v1.version, 1);
+  const repeat = await run([...item.notes].reverse());
+  assert.equal(repeat.explore.outcome, 'unchanged');
+  const missing = await run([item.notes[1]!]);
+  assert.equal(missing.explore.outcome, 'insufficient');
+  assert.equal(missing.explore.change, 'missing');
+  assert.equal(calls.length, 4);
+  await server.send(p + '/decisions', { ...first, jobId: missing.id, expectedVersion: 1 }, 400);
+  const scope = await run([{ title: '最新变动', text: '客户付费统计口径变更，新增客户不可比。' }]);
+  assert.equal(scope.explore.change, 'not-comparable');
+  const revision = await run(restated.notes);
+  assert.equal(revision.explore.change, 'restated');
+  const confirm = {
+    ...first,
+    jobId: revision.id,
+    expectedVersion: 1,
+    edit: { ...edit, view: '先查重新结算的合同' },
+  };
+  const [a, b] = await Promise.all([
+    server.send(p + '/decisions', confirm, 200),
+    server.send(p + '/decisions', confirm, 200),
+  ]);
+  assert.deepEqual(a, b);
+  await server.send(p + '/decisions', { ...confirm, jobId: scope.id }, 409);
+  assert.deepEqual((await server.send(p + '/decisions', first, 200)).version, v1);
+  await server.restart();
+  const { versions, decisions } = await server.get(p);
+  assert.deepEqual(versions, [v1, a.version]);
+  assert.equal(decisions.length, 2);
+  assert.equal(calls.length, 12);
+  assert.ok(v1.gaps.every((gap: string) => a.version.gaps.includes(gap)));
+});

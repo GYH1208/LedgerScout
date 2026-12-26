@@ -54,7 +54,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
   // The SQLite owner lease additionally guards another listener/port.
   server.once('listening',()=>{void(async()=>{
     try {base=load().outputDirectory;store=new WebStore(join(base,'web.sqlite'));await initializeHistory(base,store,secrets());
-      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,secrets,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
+      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,search:options.search,secrets,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
       initialized=true;resolveReady(true);}
     catch {initError='本地会话数据库无法打开或已被其他服务占用。请保留原数据，检查目录权限、数据库与重复服务后重启。';store?.close();store=undefined;resolveReady(false);}
   })();});

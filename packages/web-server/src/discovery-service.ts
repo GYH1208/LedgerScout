@@ -1,3 +1,7 @@
+import {observationRoutes,projection} from './observation-routes.js';
+import {runObservation} from './observation-runtime.js';
+import {researchWeb} from './research-web.js';
+import type {SearchOptions} from './research-search.js';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {redact} from '@ledgerscout/chain-data';
@@ -15,7 +19,7 @@ import {compareSnapshots,validateThesis} from './discovery-theses.js';
 import {providerSecrets} from './provider-secrets.js';
 
 export class DiscoveryHttpError extends Error{constructor(readonly status:number,message:string){super(message);}}
-type Options={directory:string;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean;secrets?:()=>string[]};
+type Options={directory:string;search?:SearchOptions;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean;secrets?:()=>string[]};
 function fail(status:number,message:string):never{throw new DiscoveryHttpError(status,message);}
 const only=(body:Record<string,unknown>,keys:string[])=>{if(Object.keys(body).some(k=>!keys.includes(k)))fail(400,'不支持的发现请求字段');};
 const symbols=(value:unknown,max:number):string[]=>{
@@ -23,14 +27,13 @@ const symbols=(value:unknown,max:number):string[]=>{
   return value as string[];
 };
 const signature=(m:DiscoveryMember)=>JSON.stringify({symbol:m.symbol,sources:m.sources.map(({verification,verifiedAt,...s})=>s)});
-const projection=(job:DiscoveryJob)=>{const {input,...rest}=job;return rest;};
 function latestDocuments(documents:DiscoveryDocument[]):DiscoveryDocument[]{
   const urls=new Set<string>();return documents.filter(d=>{const key=d.symbol+'|'+d.url;if(urls.has(key))return false;urls.add(key);return true;});
 }
 export function createDiscoveryService(options:Options){
   const store=new DiscoveryStore(options.directory),equity=options.equity;
   const config=options.config??loadEquityConfig,modelConfig=options.modelConfig??loadRuntimeConfig;
-  const secrets=options.secrets ?? (()=>providerSecrets([options.modelConfig],options.config));
+  const secrets=options.secrets ?? (()=>providerSecrets([options.modelConfig],options.config,options.search?.key));
   const safe=<T>(v:T)=>redact(v,secrets()) as T;
   let active:{job:DiscoveryJob;controller:AbortController;task:Promise<void>}|undefined,accepting=false,closed=false;
   if(!store.universe().version){
@@ -44,7 +47,8 @@ export function createDiscoveryService(options:Options){
     })),0);
   }
   const configured=()=>{try{const c=config();return{fmp:Boolean(c.fmpKey),sec:Boolean(c.secUserAgent),deepseek:Boolean(options.request||modelConfig().key),alphaVantage:Boolean(c.alphaVantageKey)};}catch{return{fmp:false,sec:false,deepseek:false,alphaVantage:false};}};
-  function canResume(job:DiscoveryJob):boolean{return ['failed','cancelled','interrupted'].includes(job.status)&&!job.resumedBy&&job.counts.modelRequests<15&&job.counts.toolCalls<12&&job.counts.dataHttpRequests<32&&job.counts.elapsedMs+job.reservedMs<300000;}
+  function canResume(job:DiscoveryJob):boolean{return (!job.input.explore||store.observations.get(job.input.explore.observationId)?.version===job.input.explore.expectedVersion)&&['failed','cancelled','interrupted'].includes(job.status)&&!job.resumedBy&&job.counts.modelRequests<15&&job.counts.toolCalls<12&&job.counts.dataHttpRequests<32&&job.counts.elapsedMs+job.reservedMs<300000;}
+  const observations=observationRoutes({store,equity,search:options.search,safe,fail,symbols,freeze,start,canResume,ready:()=>configured().deepseek});
   function attachCoverage(job:DiscoveryJob){
     const refreshes=store.jobs().filter(j=>j.kind==='refresh');
     for(const member of job.input.members){
@@ -62,6 +66,24 @@ export function createDiscoveryService(options:Options){
     const controller=new AbortController(),item={job,controller,task:Promise.resolve()};active=item;
     item.task=Promise.resolve().then(async()=>{
       if(job.kind==='refresh')await refreshDiscoverySources({job,store,equity,config:config(),fetch:options.fetch,signal:controller.signal,secrets:secrets(),save:()=>store.saveJob(safe(job))});
+      else if(job.kind==='explore'){
+        const input=job.input.explore!;
+        await runObservation({
+          job,signal:controller.signal,secrets:secrets(),save:j=>store.saveJob(safe(j)),
+          request:options.request??createDeepSeekRequest(modelConfig()),reader:researchWeb(options.search??{},secrets()),
+          prior:store.observations.version(input.observationId,input.expectedVersion),
+          previous:input.priorJobId?store.job(input.priorJobId):undefined,
+          documents:async()=>{
+            const docs:DiscoveryDocument[]=[];
+            for(const c of job.input.companies)for(const id of c.documentIds){
+              const doc=await store.document(id);
+              if(!doc||doc.symbol!==c.symbol||doc.cik!==c.snapshot.security.cik)throw Error('DOCUMENT_UNAVAILABLE');
+              docs.push(doc);
+            }
+            return docs;
+          }
+        });
+      }
       else await runDiscoveryTask({job,documents:async()=>{
         const ids=job.input.companies.flatMap(c=>c.documentIds),out:DiscoveryDocument[]=[];
         for(const id of ids){const doc=await store.document(id);if(!doc)throw Error('DOCUMENT_UNAVAILABLE');out.push(doc);}return out;
@@ -70,13 +92,18 @@ export function createDiscoveryService(options:Options){
       job.status=controller.signal.aborted?'cancelled':'failed';job.error=discoveryCode(error);job.gaps.push('本轮未完成，现有证据和进度已保留。');job.resumable=canResume(job);store.saveJob(safe(job));
     }).finally(()=>{if(active===item)active=undefined;});
   }
-  async function freeze(selected:string[]):Promise<FrozenCompany[]>{
+  async function freeze(selected:string[],question?:string):Promise<FrozenCompany[]>{
     const universe=store.universe(),docs=latestDocuments(await store.documents(selected));
     const out:FrozenCompany[]=[];
     for(const symbol of selected){
       const member=universe.members.find(m=>m.symbol===symbol),snapshot=await equity.company(symbol),snapshotId=equity.companyRef(symbol);
       if(!member||member.verification!=='verified'||!snapshot||!snapshotId||snapshot.security.cik!==member.cik||snapshot.security.kind!=='common-stock')fail(422,`${symbol}：尚无已核验公司缓存，请先更新数据`);
-      out.push({symbol,snapshotId,snapshot,documentIds:docs.filter(d=>d.symbol===symbol&&d.cik===snapshot.security.cik).slice(0,12).map(d=>d.id)});
+      const available=docs.filter(d=>d.symbol===symbol&&d.cik===snapshot.security.cik);
+      if(question){
+        const scores=new Map(available.map(d=>[d.id,retrieveChunks(d,question,{strict:true,limit:1}).total]));
+        available.sort((a,b)=>scores.get(b.id)!-scores.get(a.id)!);
+      }
+      out.push({symbol,snapshotId,snapshot,documentIds:available.slice(0,question?2:12).map(d=>d.id)});
     }return out;
   }
   async function chunksFor(companies:FrozenCompany[]){
@@ -105,6 +132,7 @@ export function createDiscoveryService(options:Options){
   async function route(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams):Promise<{status:number;value:unknown}>{
     if(closed)fail(503,'发现研究服务正在关闭');
     if(method==='GET'&&path==='/state')return{status:200,value:await state()};
+    if(method==='GET'&&path.startsWith('/observations'))return observations.route(method,path,body,params);
     const docMatch=/^\/documents\/([a-zA-Z0-9_-]{1,100})$/.exec(path);
     if(method==='GET'&&docMatch){
       const doc=await store.document(docMatch[1]!);if(!doc)fail(404,'本机未保存此原文');
@@ -119,6 +147,7 @@ export function createDiscoveryService(options:Options){
     if(method!=='POST')fail(404,'发现接口不存在');
     if(path==='/cancel'){only(body,['jobId']);const requested=Boolean(active&&active.job.id===body.jobId);if(requested)active!.controller.abort();return{status:200,value:{requested}};}
     if(active||options.externalBusy?.())fail(409,'已有研究或更新执行中');
+    if(path.startsWith('/observations'))return observations.route(method,path,body,params);
     if(path==='/universe'){
       only(body,['members','expectedVersion']);if(!Number.isSafeInteger(body.expectedVersion))fail(400,'缺少目录版本');
       const members=validateUniverse(body.members),previous=store.universe();
@@ -172,6 +201,7 @@ export function createDiscoveryService(options:Options){
     }
     if(path==='/resume'){
       only(body,['jobId']);const parent=typeof body.jobId==='string'?store.job(body.jobId):undefined;if(!parent||!canResume(parent))fail(409,'该任务不可恢复或原预算已用尽');
+      if(parent.input.explore)observations.checkRun(parent.input.explore);
       for(const c of parent.input.companies){const p=await equity.readEvidence(c.snapshotId);if(!isDeepStrictEqual(p.data,c.snapshot))fail(409,'原证券快照已改变');}await chunksFor(parent.input.companies);
       const child=structuredClone(parent);child.id=`j_${randomUUID()}`;child.resumeOf=parent.id;delete child.resumedBy;child.createdAt=new Date().toISOString();child.status='loading';child.counts.elapsedMs+=child.reservedMs;child.reservedMs=0;child.error=undefined;child.resumable=false;
       parent.resumable=true;store.saveJob(parent);store.claimResume(parent.id,child);start(child,true);return{status:202,value:{jobId:child.id}};
@@ -190,7 +220,7 @@ export function createDiscoveryService(options:Options){
       fail(500,'发现记录读取或保存未完成，请保留本机原始资料');
     }finally{if(protectedRequest)accepting=false;}
   }
-  return{route:guarded,get busy(){return Boolean(active)||accepting;},get activeJob(){return active?.job;},wait:async()=>{await active?.task;},close:async()=>{closed=true;active?.controller.abort();await active?.task;store.close();},
+  return{route:guarded,get busy(){return Boolean(active)||accepting;},get activeJob(){return active?safe(projection(active.job)):undefined;},wait:async()=>{await active?.task;},close:async()=>{closed=true;active?.controller.abort();await active?.task;store.close();},
     context:async(value:unknown,symbol:string)=>{
       const v=value as {jobId?:string;opportunityId?:string;symbol?:string};if(!v||v.symbol!==symbol||typeof v.jobId!=='string')fail(400,'主题背景与股票不匹配');
       const j=store.job(v.jobId),o=j?.opportunities.find(x=>x.id===v.opportunityId);if(!j||!o||!o.candidates.some(c=>c.symbol===symbol))fail(400,'主题背景未经授权');

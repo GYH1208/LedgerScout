@@ -10,6 +10,7 @@ import { createWebServer } from '../src/server.js';
 import { cfg, done, offlineRun, post, question } from './support.js';
 
 const tasks = [
+  { name: 'observation', path: '/api/equity/discovery/observations/:id/run', input: { mode: 'frame', expectedVersion: 0 } },
   { name: 'discovery', path: '/api/equity/discovery/refresh', input: { symbols: ['MSFT'] } },
   { name: 'equity', path: '/api/equity/refresh', input: { kind: 'market' } },
   { name: 'research', path: '/api/runs', input: {
@@ -31,6 +32,7 @@ for (const task of tasks) test(`${task.name} blocks competing tasks across works
         outputDirectory: dir, fmpKey: 'offline-company', twelveDataKey: 'offline-market',
         secUserAgent: 'offline test@example.invalid', timeoutMs: 5000, maxRetries: 0, dailyLimit: 200,
       }),
+      request: async () => { await gate; throw Error('offline'); },
       fetch: async () => { await gate; throw Error('offline'); },
     },
   });
@@ -45,17 +47,19 @@ for (const task of tasks) test(`${task.name} blocks competing tasks across works
         assert.equal(response.status, 200);
         return (await response.json() as { busy: boolean }).busy;
       }));
-    const accepted = await post(base, task.path, task.input);
+    const observation = await post(base, '/api/equity/discovery/observations', { question: '最近谁在付费？' });
+    const { id } = await observation.json() as { id: string };
+    const accepted = await post(base, task.path.replace(':id', id), task.input);
     assert.equal(accepted.status, 202);
     const { jobId } = await accepted.json() as { jobId: string };
     const observed = await busy();
     for (const other of tasks) {
       if (other === task) continue;
-      const blocked = await post(base, other.path, other.input);
+      const blocked = await post(base, other.path.replace(':id', id), other.input);
       assert.equal(blocked.status, 409, `${task.name} must block ${other.name}`);
     }
     assert.deepEqual(observed, [true, true, true]);
-    const cancel = task.path === '/api/runs' ? `/api/runs/${jobId}/cancel` : task.path.replace('/refresh', '/cancel');
+    const cancel = task.name === 'observation' ? '/api/equity/discovery/cancel' : task.path === '/api/runs' ? `/api/runs/${jobId}/cancel` : task.path.replace('/refresh', '/cancel');
     const response = await post(base, cancel, task.path === '/api/runs' ? {} : { jobId });
     assert.deepEqual(await response.json(), { requested: true });
     release();

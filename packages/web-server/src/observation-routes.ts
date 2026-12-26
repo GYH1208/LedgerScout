@@ -1,0 +1,214 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { DiscoveryJob, FrozenCompany } from '../../equity-data/src/discovery-types.js';
+import {
+  fields,
+  parseExplore,
+  type Passage,
+  type ExploreInput,
+} from '../../equity-data/src/observation-types.js';
+import type { DiscoveryStore } from './discovery-store.js';
+import type { EquityStore } from './equity-store.js';
+import { newDiscoveryJob } from './discovery-runtime.js';
+import { checkRefs } from './observation-evidence.js';
+import { searchKey, type SearchOptions } from './research-search.js';
+
+type Options = {
+  store: DiscoveryStore;
+  equity: EquityStore;
+  search?: SearchOptions;
+  ready: () => boolean;
+  safe: <T>(data: T) => T;
+  fail: (status: number, message: string) => never;
+  symbols: (raw: unknown, max: number) => string[];
+  freeze: (symbols: string[], question: string) => Promise<FrozenCompany[]>;
+  start: (job: DiscoveryJob) => void;
+  canResume: (job: DiscoveryJob) => boolean;
+};
+
+export function projection(job: DiscoveryJob) {
+  const { input, explore, ...rest } = job;
+  if (!explore || !input.explore) return rest;
+  const { passages, collection, ...result } = explore;
+  const { mode, expectedVersion, observationId } = input.explore;
+  return { ...rest, mode, expectedVersion, observationId, explore: result };
+}
+
+function cited(job: DiscoveryJob) {
+  const state = job.explore;
+  if (!state) return [];
+  const refs = Object.values(state.roles).flatMap((r) => r.findings.flatMap((f) => f.refs));
+  if (!refs.length) return [];
+  const ids = new Set(checkRefs(refs, state.passages).map((r) => r.passageId));
+  return state.passages.filter((p) => ids.has(p.id));
+}
+
+export function observationRoutes(o: Options) {
+  const { store, equity, safe, fail } = o,
+    db = store.observations;
+  function requireClean(value: unknown) {
+    if (!isDeepStrictEqual(value, safe(value))) o.fail(400, '请移除密钥或敏感参数后重试');
+  }
+  function checkRun(input: ExploreInput) {
+    if (!o.ready()) o.fail(503, '请先配置 DeepSeek，原话已保存在本机');
+    if (input.web && /(?:[a-z]+:\/\/|www\.)/i.test(input.web.query)) o.fail(400, '搜索只接受独立关键词');
+    if (input.web?.provider === 'brave' && !(o.search?.key ?? searchKey)())
+      o.fail(503, '请配置 Brave Search 或选用中文维基百科');
+    if (db.get(input.observationId)?.version !== input.expectedVersion)
+      o.fail(409, '原判断已有新版本，请重新打开');
+  }
+  async function original(job: DiscoveryJob, p: Passage) {
+    if (p.kind !== 'filing') return true;
+    const company = job.input.companies.find(
+      (c) => c.symbol === p.symbol && c.documentIds.includes(p.sourceId)
+    );
+    if (!company) return false;
+    try {
+      const doc = await store.document(p.sourceId),
+        chunk = doc?.chunks.find((c) => c.id === p.chunkId);
+      return Boolean(
+        doc &&
+          chunk &&
+          doc.symbol === p.symbol &&
+          doc.cik === company.snapshot.security.cik &&
+          doc.hash === p.hash &&
+          p.start >= chunk.start &&
+          p.start + p.text.length <= chunk.end &&
+          doc.text.slice(p.start, p.start + p.text.length) === p.text
+      );
+    } catch {
+      return false;
+    }
+  }
+  async function candidates(job: DiscoveryJob) {
+    if (job.explore?.outcome !== 'draft' || !['completed', 'partial'].includes(job.status)) return [];
+    const result: string[] = [];
+    const references = cited(job);
+    for (const c of job.input.companies) {
+      const claims = references.filter((p) => p.kind === 'filing' && p.symbol === c.symbol);
+      if (!claims.length) continue;
+      const member = store.universe().members.find((m) => m.symbol === c.symbol);
+      if (member?.verification !== 'verified' || member.cik !== c.snapshot.security.cik) continue;
+      try {
+        const frozen = await equity.readEvidence(c.snapshotId),
+          current = await equity.company(c.symbol);
+        if (
+          !isDeepStrictEqual(frozen.data, c.snapshot) ||
+          current?.security.cik !== member.cik ||
+          current?.security.symbol !== c.symbol ||
+          current.security.kind !== 'common-stock'
+        )
+          continue;
+        if ((await Promise.all(claims.map((p) => original(job, p)))).every(Boolean)) result.push(c.symbol);
+      } catch {
+        /* Keep the user's history readable when the original cache is unavailable. */
+      }
+    }
+    return result;
+  }
+  async function route(
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+    params: URLSearchParams
+  ): Promise<{ status: number; value: unknown }> {
+    if (path === '/observations') {
+      if (method === 'GET') {
+        const cursor = params.get('before');
+        if (cursor !== null && !/^[1-9]\d{0,15}$/.test(cursor)) return fail(400, '无效观察分页');
+        return { status: 200, value: safe(db.list(cursor === null ? undefined : Number(cursor))) };
+      }
+      if (method === 'POST') {
+        fields(body, ['question']);
+        requireClean(body);
+        return { status: 201, value: db.create(body.question as string) };
+      }
+    }
+    const match =
+      /^\/observations\/(obs_[\w-]{1,80})(?:\/(run|decisions|prefill|jobs\/(j_[\w-]+)\/passages\/([\w-]+)))?$/.exec(
+        path
+      );
+    const observation = match && db.get(match[1]!);
+    if (!observation || !match) return fail(404, '未找到这条观察');
+    const { id, question, version } = observation;
+    const action = match[2];
+    if (method === 'GET' && !action) {
+      const jobs = [];
+      for (const jobId of db.jobsFor(id)) {
+        const job = store.job(jobId);
+        if (!job || job.input.explore?.observationId !== id) throw Error('Invalid observation history');
+        jobs.push({ ...projection(job), resumable: o.canResume(job), candidates: await candidates(job) });
+      }
+      return {
+        status: 200,
+        value: safe({ observation, jobs, versions: db.versions(id), decisions: db.decisions(id) }),
+      };
+    }
+    if (method === 'GET' && match[3]) {
+      const job = store.job(match[3]);
+      const passage = job?.input.explore?.observationId === id && cited(job).find((p) => p.id === match[4]);
+      if (!job || !passage || !(await original(job, passage)))
+        return fail(404, '这轮研究没有可核对的对应引文');
+      return { status: 200, value: safe(passage) };
+    }
+    if (method !== 'POST') return fail(404, '观察接口不存在');
+    requireClean(body);
+    if (action === 'run') {
+      fields(
+        body,
+        body.mode === 'frame'
+          ? ['mode', 'expectedVersion']
+          : ['mode', 'expectedVersion', 'symbols', 'notes', 'web']
+      );
+      const prior = db.version(id, version);
+      const input = parseExplore({
+        mode: body.mode,
+        expectedVersion: body.expectedVersion,
+        observationId: id,
+        notes: body.notes === undefined ? [] : body.notes,
+        web: body.web,
+        ...(prior ? { priorJobId: prior.jobId } : {}),
+      });
+      const selected = body.symbols === undefined ? [] : o.symbols(body.symbols, 3);
+      if (input.mode === 'verify' && !selected.length && !input.notes.length && !input.web)
+        return fail(400, '请选择本轮要验证的材料');
+      checkRun(input);
+      const u = store.universe();
+      const companies = selected.length ? await o.freeze(selected, question) : [];
+      const job = newDiscoveryJob('explore', {
+        universeVersion: u.version,
+        members: u.members.filter((m) => selected.includes(m.symbol)),
+        companies,
+        question,
+        explore: input,
+      });
+      o.start(job);
+      return { status: 202, value: { jobId: job.id } };
+    }
+    if (action === 'decisions') {
+      return { status: 200, value: safe({ version: db.decide(id, body) }) };
+    }
+    if (action === 'prefill') {
+      fields(body, ['jobId', 'symbol']);
+      const job = typeof body.jobId === 'string' ? store.job(body.jobId) : undefined;
+      if (
+        !job ||
+        job.input.explore?.observationId !== id ||
+        typeof body.symbol !== 'string' ||
+        !(await candidates(job)).includes(body.symbol)
+      )
+        return fail(422, '公司或引用无法核实，请先检查本轮原文及证券身份');
+      const brief = job.explore!.brief!,
+        symbol = body.symbol;
+      const gaps = [...new Set([...job.gaps, ...brief.gaps])];
+      const prompt = [
+        '请核实 ' + symbol + ' 的相关披露，区分用量、付款与成本。',
+        '优先检查 ' + brief.focus,
+        '同时考虑 ' + brief.alternative,
+        '原始观察 ' + question,
+      ].join('\n');
+      return { status: 200, value: safe({ symbol, question: prompt.slice(0, 4000), gaps }) };
+    }
+    return fail(404, '观察接口不存在');
+  }
+  return { route, checkRun };
+}
