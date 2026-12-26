@@ -34,7 +34,24 @@ npm run equity:verify -- --stage stocks --symbols AAPL,MSFT,GOOGL,AMZN,META
 
 ## AI 应用长期研究
 
-美股工作台新增“AI 应用发现”和“研究观点”。流程为：选择主题和公司 → 显式更新资料 → 分析所选缓存 → 进入候选公司研究 → 核对并确认观点 → 更新资料后手动复核。观察区间为12或24个月。
+### 从一句观察开始
+
+运行 `npm run ui:live` 后进入 [AI 应用发现](http://127.0.0.1:4173/?mode=live&domain=us-equity&tab=discover)。可以直接写下最近注意到的变化，无须准备股票代码、研究池或公司目录。
+
+- **只记下来** 将原话写入本机，不需要模型密钥。修改已保存的原话会另存一条观察。
+- **先拆解** 仅将原话发给 DeepSeek 一次，给出待验证假设、另一种解释和一个可复核的信号。建议关键词可以修改，选择建议不会发起搜索。
+- **用材料验证** 可直接开始。每轮最多粘贴 2 份纯文本，合计 16000 个 UTF-8 字节，每份 64 段。还可选 3 家已核验的缓存公司，每家最多 2 份正文。可选联网需逐轮勾选，向中文维基百科或 Brave 发送独立关键词，最多取 5 个候选、读 3 页，每页最多 15000 字节。检索摘要不作证据。
+- 完整验证通常调用同一模型 4 次。产业、商业和反方分别读取原话与本轮选出的最多 12 段材料和来源信息，最后综合三方结果。复核的综合步骤还会发送上次确认的个人判断与检查条件，旧缺口仅在本机继承。请先移除不可外发的内容。DeepSeek 和 Brave 可能产生费用。三方意见不能视为三个独立来源。
+- 点击引文核对原文、来源和定位。只有本轮引用的公司原文与核验过的证券身份相符，才能预填个股问题。还需手动启动个股研究，启动后可能请求新资料。
+- **编辑并确认** 追加一个个人版本，记录 12 或 24 个月的观察周期和北京时间的下次检查日期。拒绝会保留原判断。回到原话补充材料时，同文或只减少材料不再请求模型。手动授权的网页核对仍可能访问网络。重列和口径变化提示来自本轮文字线索，请结合原文复核。没有后台轮询、推送或自动改写。
+
+观察、材料、确认历史和恢复进度保存在本机 `runtime-results/discovery.sqlite`。首次打开旧版发现库会先生成并检查 `discovery-before-v2-*.sqlite` 一致备份，再事务升级。请在停服后整体备份 `runtime-results/`，包括公司原文与原始快照。降级时保留升级后目录，在另一目录验证旧备份。
+
+目前完成的是离线流程验收。真实模型表现及个人偏好另用 [五条新观察盲测](docs/observation-pilot.md) 验证。演练不会读取个人历史。
+
+### 按公司扫描
+
+在发现页展开「按公司扫描」，选择主题和公司，显式更新资料并分析所选缓存。可从候选公司进入个股研究，核对并确认研究观点，在更新资料后手动复核。观察区间为 12 或 24 个月。
 
 发现目录独立于10只股票的研究池，最多30家公司，默认提供10家待核验候选元数据；分类不代表受益已验证。初始目录内登记了[Microsoft](https://www.microsoft.com/en-us/investor/default)、[Salesforce](https://investor.salesforce.com/news/)和[ServiceNow](https://investor.servicenow.com/overview/default.aspx)的官方投资者关系入口，均需运行时核验。已有目录不会被新版默认项自动覆盖，可通过“编辑目录与官方来源”自行维护精确URL和路径范围。来源归属必须与已核验公司域名一致，或由其主页明确的投资者关系链接证明；页面仅含通用外链不构成归属证明。
 
@@ -153,9 +170,10 @@ npm run ui:build
 npm --prefix apps/research-prototype test
 npm --prefix apps/research-prototype run test:research-offline
 npm --prefix apps/research-prototype run test:history-offline
+npm --prefix apps/research-prototype run test:observation-offline
 ```
 
-[`checks.yml`](.github/workflows/checks.yml) 在推送至 main、发起拉取请求或手动触发时运行。在 Ubuntu 和 Windows 上分别使用 Node.js 22.19.0 与 24.x 测试并构建，24.x 额外运行两项离线浏览器验收。离线测试用于验证流程、引用和恢复，真实模型质量与供应商权限需单独验收。
+[`checks.yml`](.github/workflows/checks.yml) 在推送至 main、发起拉取请求或手动触发时运行。在 Ubuntu 和 Windows 上分别使用 Node.js 22.19.0 与 24.x 测试并构建，24.x 额外运行三项离线浏览器验收。离线测试用于验证流程、引用和恢复，真实模型质量与供应商权限需单独验收。
 
 ### v0.4 质量评测
 

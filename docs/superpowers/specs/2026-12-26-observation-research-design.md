@@ -1,6 +1,6 @@
 # LedgerScout 私人投研合伙人 · 从一句观察开始
 
-2026-12-26 · 用户已选择产品方向。首版范围、交互、资源上限和试用门槛为本次规划建议，尚未实施。对应[分步实施计划](../plans/2026-12-26-observation-research.md)。
+2026-12-26 · 已在本地功能分支实现首版并做离线流程验收。真实模型及个人试用待验证。对应[分步实施计划](../plans/2026-12-26-observation-research.md)。
 
 ## 1. 要帮你做的决定
 
@@ -8,7 +8,7 @@
 
 第一位使用者是长期研究 AI 应用的个人投资者。保留 [12 或 24 个月的观察周期](2026-11-16-ai-application-discovery-design.md)和小范围美股深挖。优先解决选题和价值归属，再让论点核验、同行比较、估值发挥作用。先看一个真实使用者是否反复回来。
 
-现在[发现页](../../../apps/research-prototype/src/DiscoveryApp.jsx)先要求勾选公司，问题选填。[扫描接口](../../../packages/web-server/src/discovery-service.ts)还会检查整个目录是否至少有 5 家已核验公司、3 家有 AI 正文、覆盖 2 类主题。保留这些针对公司扫描的检查，在前面加一个可以有零家公司的步骤。
+本次改动前，[发现页](../../../apps/research-prototype/src/DiscoveryApp.jsx)先要求勾选公司，问题选填。[扫描接口](../../../packages/web-server/src/discovery-service.ts)还会检查整个目录是否至少有 5 家已核验公司、3 家有 AI 正文、覆盖 2 类主题。已保留这些针对公司扫描的检查，并增加可以有零家公司的观察入口。
 
 ## 2. 第一条研究线索
 

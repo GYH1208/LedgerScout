@@ -39,3 +39,6 @@ jobs:
       - name: History management with a temporary SQLite database
         if: matrix.node == '24.x'
         run: npm --prefix apps/research-prototype run test:history-offline
+      - name: Observation research with offline evidence and a temporary database
+        if: matrix.node == '24.x'
+        run: npm --prefix apps/research-prototype run test:observation-offline
