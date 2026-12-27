@@ -116,7 +116,7 @@ export function modelView(messages: ChatMessage[]): ChatMessage[] {
   });
 }
 
-// Only expose aliases for analytical records present in this provider request.
+// Only expose aliases for evidence records present in this provider request.
 // Include the evidence index so matching UUID prefixes never alias one another.
 export function analysisReferences(
   input: ChatMessage[],
@@ -126,7 +126,7 @@ export function analysisReferences(
   const codes = new Map<string, string>();
   const aliases = new Map<string, string>();
   evidence.forEach((e, i) => {
-    if (e.calculation && read.has(e.id)) codes.set(e.id, 'e_r' + e.id.slice(2, 10) + '_' + (i + 1));
+    if (read.has(e.id)) codes.set(e.id, 'e_r' + e.id.slice(2, 10) + '_' + (i + 1));
   });
   if (!codes.size) return { messages: input, aliases };
   const messages = input.map((m) => {

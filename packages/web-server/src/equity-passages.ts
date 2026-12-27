@@ -3,8 +3,10 @@ import type { DiscoveryDocument } from '../../equity-data/src/discovery-types.js
 import { retrieveChunks } from '../../equity-data/src/documents.js';
 import type { Filing } from '../../equity-data/src/types.js';
 import type { EquityJob } from './equity-store.js';
+import { financialExcerpts } from './equity-excerpts.js';
+import { unsupportedClaim } from './equity-grounding.js';
 
-export type Disclosure = { queryId: string; text: string; document?: DiscoveryDocument };
+export type Disclosure = { queryId: string; text: string; quotes?: string[]; document?: DiscoveryDocument };
 export type Passage = {
   queryId: string;
   text: string;
@@ -37,6 +39,10 @@ export function filingPassage(proof: Disclosure, filing: Filing, args: Record<st
     nextOffset: offset + 1 < total ? offset + 1 : null,
     truncated: !!doc.warnings.length,
   };
+  if (!args.section && offset === 0) {
+    const [first,...related] = financialExcerpts(doc,query);
+    if (first) return { ...meta, queryId:proof.queryId, ...first, related };
+  }
   if (!row) return { ...meta, error: 'NO_MATCH' };
   return {
     ...meta,
@@ -72,14 +78,17 @@ export function readPassages(messages: ChatMessage[], job: EquityJob): Passage[]
       const data = JSON.parse(m.content);
       for (const p of m.name === 'compare_filings' ? (data.filings ?? []) : [data]) {
         if (p.error || !disclosures.has(p.queryId) || typeof p.text !== 'string' || !p.text.trim()) continue;
-        result.push({
-          queryId: p.queryId,
-          text: p.text,
-          start: p.start,
-          section: p.section,
-          hash: p.hash,
-          comparison: m.name === 'compare_filings' ? m.callId : undefined,
-        });
+        const comparison = m.name === 'compare_filings' ? m.callId : undefined;
+        for (const part of [p,...(Array.isArray(p.related) ? p.related : [])]) {
+          if (!part || typeof part.text !== 'string' || !part.text.trim()) continue;
+          const same = result.find(row => row.queryId === p.queryId && row.text === part.text &&
+            (!comparison || !row.comparison || row.comparison === comparison));
+          if (same) { same.comparison ??= comparison; continue; }
+          result.push({
+            queryId: p.queryId, text: part.text, start: part.start,
+            section: part.section, hash: part.hash, comparison,
+          });
+        }
       }
     } catch {
       /* no readable proof */
@@ -89,7 +98,10 @@ export function readPassages(messages: ChatMessage[], job: EquityJob): Passage[]
 }
 
 export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[], gaps: Set<string>) {
-  const allowed = new Set(job.queries.map((q) => q.queryId));
+  const handoff = job.queries.some(q => q.source === 'AI application theme context');
+  const allowed = new Set(job.queries
+    .filter(q => !handoff || (q.symbol === job.symbol && q.source !== 'AI application theme context'))
+    .map(q => q.queryId));
   const read = new Set(passages.map((p) => p.queryId));
   const known = new Set(
     job.queries.filter((q) => ['SEC disclosure', 'Issuer disclosure'].includes(q.source)).map((q) => q.queryId),
@@ -115,6 +127,8 @@ export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[
       gaps.add('部分论点缺少已读取的披露依据。');
       continue;
     }
+    const conflict = unsupportedClaim(text,ids as string[],job,passages);
+    if (conflict) { gaps.add(conflict); continue; }
     const missing = ids.filter((id) => !inline.includes(id));
     const line = text + missing.map((id) => ' [' + id + ']').join('');
     if (lines.join('\n').length + line.length > 8000) {

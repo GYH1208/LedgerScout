@@ -1,13 +1,13 @@
 import { join } from 'node:path';
 import { redact } from '@ledgerscout/chain-data';
-import { loadRuntimeConfig } from '@ledgerscout/agent-runtime';
+import { deepSeekSettings, loadRuntimeConfig } from '@ledgerscout/agent-runtime';
 import { loadEquityConfig } from '../../equity-data/src/config.js';
 import { DailyQuota } from '../../equity-data/src/quota.js';
 import { TwelveDataQuota } from '../../equity-data/src/twelve-quota.js';
 import { TWELVE_STOCK_PRICE_SOURCE } from '../../equity-data/src/twelve-data.js';
 import { EquityTransport } from '../../equity-data/src/transport.js';
 import { EquityProvider } from '../../equity-data/src/provider.js';
-import { normalizeFinancials } from '../../equity-data/src/financials.js';
+import { companyReceipts, financialSnapshot } from './equity-financials.js';
 import { deriveMetrics, derivePriceReturns } from '../../equity-data/src/metrics.js';
 import type { CompanySnapshot, PriceSeries, SourceRef } from '../../equity-data/src/types.js';
 import type { EquityJob, EquityStore } from './equity-store.js';
@@ -29,17 +29,20 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
   const config = options.config ?? loadEquityConfig;
   const modelConfig = options.modelConfig ?? loadRuntimeConfig;
   const configured = () => {
+    const result = { twelveData: false, fmp: false, sec: false, deepseek: Boolean(options.request),
+      modelSettings: undefined as ReturnType<typeof deepSeekSettings> | undefined };
     try {
       const c = config();
-      return {
-        twelveData: Boolean(c.twelveDataKey),
-        fmp: Boolean(c.fmpKey),
-        sec: Boolean(c.secUserAgent),
-        deepseek: Boolean(options.request || modelConfig().key),
-      };
-    } catch {
-      return { twelveData: false, fmp: false, sec: false, deepseek: false };
-    }
+      result.twelveData = Boolean(c.twelveDataKey);
+      result.fmp = Boolean(c.fmpKey);
+      result.sec = Boolean(c.secUserAgent);
+    } catch { /* Model configuration is independent of data suppliers. */ }
+    if (options.request) return result;
+    try {
+      const model = modelConfig();
+      if (model.key) return { ...result, deepseek: true, modelSettings: deepSeekSettings(model) };
+    } catch { /* Keep the availability of the data sources above. */ }
+    return result;
   };
   const secrets = options.secrets ?? (() => providerSecrets([options.modelConfig], options.config));
   const safe = <T>(value: T) => redact(value, secrets()) as T;
@@ -58,6 +61,7 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
   ) {
     const c = config();
     let http = 0;
+    const recordRef = companyReceipts(refs);
     const began = performance.now(),
       previous = 'researchDomain' in job ? (job as EquityJob).counts.elapsedMs : 0;
     return new EquityTransport(c, {
@@ -83,6 +87,7 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
       record: async (record) => {
         const r = record as {
           provider?: string;
+          status?: number;
           endpoint?: string;
           fetchedAt?: string;
           symbol?: string;
@@ -93,7 +98,7 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
           `${r.provider ?? 'provider'}:${r.endpoint ?? 'response'}`,
           safe(record),
         );
-        refs.push(ref);
+        recordRef(ref, r.status);
       },
     });
   }
@@ -114,11 +119,6 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
   ): Promise<{ snapshot: CompanySnapshot; id: string }> {
     const raw = await source.getCompany(symbol);
     if (raw.security.kind !== 'common-stock') fail(422, '本版只支持已核验的美国上市普通股');
-    const financials = normalizeFinancials(raw.companyFacts, raw.security.industry);
-    if (!raw.security.industry?.trim()) {
-      financials.industryExclusion = 'unclassified';
-      financials.warnings.push('证券行业分类尚未核验，不提供普通公司比率比较。');
-    }
     const stocksUnavailable = raw.warnings.some((w) => w.startsWith(stockPriceWarning));
     const old = stocksUnavailable ? await store.company(symbol) : undefined;
     const cached =
@@ -133,21 +133,14 @@ export function createEquityAcquisition(options: EquityServiceOptions, store: Eq
       .filter((ref) => ref.source === 'twelve-data:stock_time_series')
       .at(-1);
     const sourceRefs = retained ? [...refs, retained] : [...refs];
-    const snapshot: CompanySnapshot = safe({
+    const snapshot = safe(financialSnapshot({
       security: raw.security,
       ...(prices ? { prices } : {}),
-      financials,
-      metrics: deriveMetrics(
-        raw.security,
-        financials,
-        prices,
-        sourceRefs.map((r) => r.id),
-      ),
       filings: raw.filings.slice(0, 30),
       sourceRefs,
       fetchedAt: new Date().toISOString(),
       warnings: cached ? [...raw.warnings, '保留上一份拆股复权日线，请核对实际行情日期。'] : raw.warnings,
-    });
+    }, raw.companyFacts));
     const id = await store.saveCompany(safe(snapshot));
     return { snapshot, id };
   }

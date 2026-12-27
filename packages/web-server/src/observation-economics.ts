@@ -1,0 +1,272 @@
+import { Decimal } from 'decimal.js';
+import { alignPaymentSignal, scopeSignal } from './observation-signal.js';
+import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
+import type { Brief, Ref } from '../../equity-data/src/observation-types.js';
+import { checkRefs, materialSentences } from './observation-evidence.js';
+
+// Accept only a single actual receipt followed by its listed costs and an
+// explicit common scope. The arithmetic has no access to unselected documents.
+const money = String.raw`(\d{1,12}(?:\.\d{1,4})?)\s*(亿元|万元|元)`;
+const receipt = new RegExp('新增实收(?:为)?\\s*' + money + '$');
+const cost = new RegExp('^新增([\\p{Script=Han}]{1,10}?(?:费用|成本|支出))(?:为)?\\s*' + money + '$', 'u');
+const excluded =
+  /预计|估算|假设|如果|可能|计划|未签|预测|约为|大约|至少|至多|补贴|取消|冲销|冲回|退回|退费|退还|退款|已退|更正|作废|不含|不包括|不一致|不同|未核实|未确认|(?:不|难以)可?比|口径变更|每|人均|户均|日均|月均|单价|单位|分摊|[\/／%％]|美元|欧元/;
+const scopePattern =
+  /^(?:新增实收无退款[，,])?(?:以上|上述)?([二两三四五])项(?:均|全部)?(?:覆盖|对应|来自|属于)(?:同一批|同批|相同一批)客户[。.]?$/;
+function contribution(job: DiscoveryJob, refs: Ref[]) {
+  const income = refs.filter((r) => r.quote.includes('新增实收') && /\d/.test(r.quote));
+  if (income.length !== 1) return;
+  const target = income[0]!,
+    doc = job.explore!.passages.find((p) => p.id === target.passageId);
+  if (!doc || excluded.test(doc.text.replace(/无退款|未发生退款/g, ''))) return;
+  const lines = materialSentences(doc.text);
+  const index = lines.indexOf(target.quote);
+  if (index < 0) return;
+  const scope = lines[index + 1];
+  if (!scope) return;
+  const count = scopePattern.exec(scope.replace(/\s/g, ''))?.[1];
+  if (!count) return;
+  const [paid, expenses, ...extra] = target.quote.replace(/[。.]$/, '').split(/[，,]对应/);
+  if (!paid || !expenses || extra.length || !/(?:本季|本月|本期|当期|本年|本周)/.test(paid)) return;
+  const amount = receipt.exec(paid);
+  if (!amount || /上季|下季|上月|下月|上期|下期|去年|明年|将|并非|不是|未|不|否认|尚|拟|或|若/.test(paid))
+    return;
+  if (/新增实收|\d\s*(?:亿元|万元|元)/.test(paid.slice(0, amount.index))) return;
+  const unit = amount[2]!,
+    names = new Set<string>(),
+    values = [amount[1]!];
+  for (const item of expenses.split(/[、，,]/)) {
+    const part = cost.exec(item);
+    if (
+      !part ||
+      part[3] !== unit ||
+      names.has(part[1]!) ||
+      /季|月|年|同期|上期|下期|预计|估计|总计|合计/.test(part[1]!)
+    )
+      return;
+    names.add(part[1]!);
+    values.push(part[2]!);
+  }
+  if (values.length !== '零一二三四五'.indexOf(count.replace('两', '二'))) return;
+  const scopeRef = { passageId: target.passageId, quote: scope };
+  checkRefs([scopeRef], [doc]);
+  const net = values.slice(1).reduce((v, n) => v.minus(n), new Decimal(values[0]!));
+  return {
+    net,
+    calculation: {
+      label: '实收扣除所列新增支出的差额，净利润仍待核实',
+      expression:
+        values.map((v) => v + ' ' + unit).join(' − ') + ' = ' + net.toFixed().replace(/^-/, '−') + ' ' + unit,
+      refs: [target, scopeRef],
+    },
+  };
+}
+
+const reversed =
+  /(?:已|全额|全部)(?:被|经)?(?:全额)?(?:退回|退还|退费|退款|撤销|冲销|作废)|实际(?:支付|收款)\s*(?:0(?:\.0+)?|零)\s*元/;
+const uncertainPayment =
+  /若|如果|假如|假设|预计|预期|可能|计划|拟|待确认|尚未|并未|未曾|没有|并非|不是|否认|是否/;
+function confirmedReversal(text: string) {
+  return (
+    reversed.test(text) &&
+    !uncertainPayment.test(text) &&
+    !/部分|另一|其他|另笔|未|不曾|未必|并不|非全额|待核|申请|可(?:以)?全额/.test(text)
+  );
+}
+
+// Keep the history and the original citations readable even if all cited
+// payments were cancelled. Do not present those as valid retained payments.
+function superseded(job: DiscoveryJob, reference: Ref) {
+  if (confirmedReversal(reference.quote)) return true;
+  const passage = job.explore!.passages.find((p) => p.id === reference.passageId);
+  if (!passage) return false;
+  const sentences = materialSentences(passage.text);
+  const i = sentences.indexOf(reference.quote);
+  const next = i < 0 ? undefined : sentences[i + 1];
+  return !!next && /^(?:该笔|此笔|这笔|次日|随后)/.test(next) && confirmedReversal(next);
+}
+
+// Do not let a narrative guess override a verified balance or turn a
+// same-price renewal into incremental revenue. The original role findings
+// stay visible. A separate note identifies the local interpretation.
+export function applyEconomics(job: DiscoveryJob, brief: Brief, refs: Ref[], support: Ref[]) {
+  if (brief.decision === 'investigate' && support.length && support.every((ref) => superseded(job, ref))) {
+    brief.decision = 'defer';
+    brief.focus = '暂缓，先核实最终结算';
+    brief.claim = '目前没有足够证据确认该笔款项最终留存。';
+    brief.rationale = '所引记录包含款项撤销或零实付线索，需以最终结算为准。';
+    brief.alternative = '冲销也可能来自重新开单，需要核对替代账单。';
+    brief.reviewNote = '本机已将撤销或零实付的记录排除出有效付款，原文保留供核对。';
+    brief.signal = {
+      subject: '同一笔交易的最终实付',
+      basis: '同一客户的结算记录与退款明细',
+      period: '下一次结算时',
+      supports: '记录确认款项确已撤销或实付为零。',
+      weakens: '更正后的有效账单和支付凭据表明有实际收款。',
+      ifMissing: '不把原先款项计为新增实付。',
+    };
+    return;
+  }
+  const result = contribution(job, refs);
+  if (result) {
+    brief.calculation = result.calculation;
+    if (brief.decision === 'investigate') {
+      const positive = result.net.gt(0);
+      brief.reviewNote = '根据引文中的实收、支出和客户范围在本机核算。检查条件只适用于列出的项目。';
+      brief.focus = '先查同批客户下期的实收与新增支出';
+      brief.claim = '待验证的判断是，同一批客户的新增实收扣除所列新增支出后可以持续结余。';
+      brief.rationale =
+        (positive ? '本期实收高于' : '本期实收未超过') + '所列新增支出。还需核对其他成本和后续结算。';
+      brief.alternative = positive
+        ? '本期差额可能来自暂时的成本优惠。'
+        : '本期可能集中承担了一次性支出，下期缺口可能缩小。';
+      brief.signal = {
+        subject: '同批客户的实收与所列支出差额',
+        basis: '同一批客户、同一产品、相同费用项目的结算台账',
+        period: '下一结算期',
+        supports: '实收扣除所列支出后的差额为正，并在后续期间保持。',
+        weakens: '差额为零或为负，或需要持续补贴才能覆盖支出。',
+        ifMissing: '缺少同口径的实收或任一费用，保留问题。',
+      };
+    }
+    return;
+  }
+  const text = support.map((r) => r.quote).join('\n');
+  // A linked price limitation or a named unresolved cost may narrow the
+  // proposed test. Keep its full sentence separately and never feed it to
+  // receipt arithmetic or infer additional revenue from it.
+  const context: Ref[] = [];
+  for (const passage of job.explore!.passages) {
+    const lines = materialSentences(passage.text);
+    for (const [index, quote] of lines.entries()) {
+      if (context.length >= 2 || refs.some((r) => r.quote === quote)) continue;
+      const adjacentPrice =
+        /^(?:重开价|该价格|此价格|该单价|此单价).{0,12}首(?:月|期)/.test(quote) &&
+        support.some((r) => r.passageId === passage.id && lines[index - 1] === r.quote);
+      const pending = quote.match(/(本期|本季|本月)(?:实际)?([\p{Script=Han}]{1,6}(?:费用|成本))尚?未结算/u);
+      const namedCost =
+        pending &&
+        /实收|到账/.test(text) &&
+        text.includes(pending[1]!) &&
+        [brief.alternative, brief.rationale, ...brief.gaps].some((s) => s.includes(pending[2]!));
+      if (adjacentPrice || namedCost)
+        context.push(...checkRefs([{ passageId: passage.id, quote }], [passage]));
+    }
+  }
+  if (context.length) job.explore!.context = context;
+  if (
+    scopeSignal(
+      brief,
+      [...refs, ...context].map((r) => r.quote),
+      support.map((r) => r.quote)
+    )
+  ) {
+    delete brief.signalWarning;
+    return;
+  }
+  const renewal = support.some(
+    (r) =>
+      /续费|续约|续签/.test(r.quote) &&
+      /实际付款|实际付费|实付|实际支付/.test(r.quote) &&
+      /(?:单价|价格)(?:与(?:上期|去年|上年)相同|不变|持平)|原价续[约费]/.test(r.quote) &&
+      !uncertainPayment.test(r.quote) &&
+      !/(?:未|不|取消|无)(?:实际)?(?:续约|续签|续费|付款|付费|支付|实付)|退款|冲销|作废/.test(r.quote)
+  );
+  if (renewal && brief.decision === 'investigate' && !/增购|额外支付|加购|提价|扩容|新增席位/.test(text)) {
+    delete brief.signalWarning;
+    brief.reviewNote = '原文只确认了按原价续费。本机将下次检查设为同批客户留存。';
+    brief.focus = '先查同批客户的续付与退出';
+    brief.claim = '我预计已续费的客户在下期仍愿意按原价付费。';
+    brief.rationale = '同价续费可验证留存，尚不能据此判断新增收入。';
+    brief.alternative = '本次续费可能来自合同惯性，替代方案成熟后客户仍可能退出。';
+    brief.signal = {
+      subject: '原合同客户的续付和退出情况',
+      basis: '同批客户逐户续费结算单，保留未续费者和原单价',
+      period: '下一合同续约期',
+      supports: '原付费客户继续按原价实付，退出未增加。',
+      weakens: '更多客户退出、改用免费替代或需降价才续约。',
+      ifMissing: '未找到同批客户的逐户付款记录，暂不判断留存变化。',
+    };
+    return;
+  }
+  if (
+    /已(?:形成|实现|构成).{0,4}(?:可确认|确认)收入/.test(brief.claim ?? '') &&
+    !/确认收入|收入确认/.test(text)
+  ) {
+    brief.claim = '这笔付款能否形成收入，仍取决于交付、验收和合同条款。';
+    brief.reviewNote = '付款记录无法单独确认收入，需核对履约依据。';
+  }
+  if (
+    brief.decision === 'investigate' &&
+    /约定|合同规定|须|应当/.test(text) &&
+    /交付|验收/.test(text) &&
+    !/已(?:经)?(?:完成)?(?:交付|验收)|验收通过|交付完毕/.test(text) &&
+    /已确认|已交付|已履约|已验收|交付和验收状态/.test(
+      [brief.claim, brief.rationale, brief.signalWarning].join('')
+    )
+  ) {
+    brief.claim = '我预计核对同笔付款的交付和验收记录后，可确认这项服务已经履约。';
+    brief.rationale = '合同列明了履约要求。现有收款线索还需与实际交付、验收记录核对。';
+    brief.signal = {
+      ...brief.signal,
+      basis: '同一订单的收款回单、履约条款和交付验收记录',
+      supports: '该笔收款对应的服务已按合同交付并通过验收。',
+      weakens: '服务尚未交付、验收失败或款项已经退回。',
+      ifMissing: '未取得交付和验收凭据，暂不确认收入。',
+    };
+    delete brief.signalWarning;
+    brief.reviewNote = '本机区分了合同约定与已履约事实。';
+    return;
+  }
+  if (
+    brief.decision === 'defer' &&
+    refs.some((r) => confirmedReversal(r.quote)) &&
+    /谁赚|赚到钱|未形成.*付费收入/.test(brief.claim ?? '') &&
+    support.every((r) => superseded(job, r))
+  ) {
+    brief.claim = '我怀疑该笔退款后，收款方没有保留这项服务的净收款。';
+    brief.alternative = '退款可能是更换发票的中间步骤，仍需核对重开账单和实际到账。';
+    brief.signal = {
+      ...brief.signal,
+      basis: '同一客户的退款流水、结算更正和重开账单的付款回单',
+      supports: '全额退款最终生效，没有同笔业务的替代实付。',
+      weakens: '同笔业务另有更正后实付且到账未退。',
+      ifMissing: '未取得最终结算时暂不判断净收款，也不推断利润。',
+    };
+    brief.reviewNote = '本机把核查范围限定在退款后的净收款。';
+    delete brief.signalWarning;
+    return;
+  }
+  if (
+    brief.decision === 'investigate' &&
+    /先|优先|跟踪/.test(job.input.question) &&
+    !/临时|一次性|首月|预计|可能|未实际/.test(text) &&
+    /额外|超额|新增|追加/.test(text) &&
+    /分钟|按量|用量|工时|点数|调用/.test(text) &&
+    /实付|实际(?:支付|付款|多付|付费)|已实收/.test(text)
+  ) {
+    brief.claim = '我预计同一客户下一结算期仍会为额外用量单独付款。';
+    brief.rationale = '本期已有额外用量的实付线索。下期能否继续收费，以及收入能否覆盖新增成本，仍需核实。';
+    brief.alternative = '本次超额可能只由临时项目引起，后续用量仍可由原套餐覆盖。';
+    brief.signal = {
+      subject: brief.signal.subject,
+      period: '下一结算周期',
+      basis: '同一客户、同一计费单位的分项账单与支付回单，另核对服务商对应新增成本',
+      supports: '下一期额外用量再次单独结算、实付且未退款。',
+      weakens: '用量回到原套餐内，不再额外付款，或该项收费被全额退款。',
+      ifMissing: '缺少同口径付款记录时暂不判断持续性，未取得对应成本时不判断盈利。',
+    };
+    brief.reviewNote = '本机分开核对当期实付、下期是否续付和服务商的新增成本。';
+    delete brief.signalWarning;
+    return;
+  }
+  if (
+    /赚钱|盈利|利润/.test(job.input.question) &&
+    refs.some((r) => /免费|试点|试用/.test(r.quote)) &&
+    !/成本|利润/.test(brief.signal.basis)
+  ) {
+    if (brief.signal.basis.length < 450) brief.signal.basis += '，另核对同一产品的收入和对应成本明细';
+    if (brief.signal.ifMissing.length < 450) brief.signal.ifMissing += '。没有产品级收支，暂不判断盈利。';
+  }
+  alignPaymentSignal(brief);
+}

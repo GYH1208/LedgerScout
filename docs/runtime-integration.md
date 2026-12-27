@@ -6,7 +6,7 @@
 
 执行内核锁定为 `@earendil-works/pi-agent-core@1.5.2`，配套 `pi-ai` 与 `pi-schema` 均为 `1.5.2`。已用发布包验证调用 ID、参数 Schema 拒绝、事件顺序、终轮禁用工具和取消等待，未依赖默认分支中尚未发布的接口。
 
-`packages/agent-runtime/src/engine/pi.ts` 是唯一使用 Pi 消息和循环的模块。DeepSeek 适配器使用内部协议和原生 HTTP，固定官方端点并拒绝重定向；没有向 OpenAI 发请求。默认 `deepseek-flash` 非思考模式，也可选 `deepseek-v4-pro`。依据：[官方快速开始](https://api-docs.deepseek.com/guides/coding_agents/)、[工具调用说明](https://api-docs.deepseek.com/guides/tool_calls/)。
+`packages/agent-runtime/src/engine/pi.ts` 是唯一使用 Pi 消息和循环的模块。DeepSeek 适配器使用内部协议和原生 HTTP，固定官方端点并拒绝重定向；没有向 OpenAI 发请求。默认 `deepseek-flash`，也可选 `deepseek-v4-pro`。默认开启[思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)，默认强度为 `high`，默认输出上限为 16,384 Token，覆盖正式回答和推理。可通过 `DEEPSEEK_REASONING_EFFORT`（`low`、`high`、`max`）和 `DEEPSEEK_MAX_TOKENS`（1 至 32,768）调整。设置 `DEEPSEEK_THINKING=disabled` 可关闭思考，此时不发送强度，未指定上限时使用 2,000 Token。单次模型请求的超时上限在开启和关闭思考时分别为 150 秒、35 秒，整轮仍为 300 秒。适配器用每次 Pi 运行独立的内存记录延续工具调用。推理原文不进入业务消息、检查点或分词工作进程。依据：[官方快速开始](https://api-docs.deepseek.com/guides/coding_agents/)、[工具调用说明](https://api-docs.deepseek.com/guides/tool_calls/)。
 
 公共数据包提取原 Alchemy/Etherscan 解析、精确金额、分页、重试与脱敏能力；原验证 CLI 通过兼容导出复用。新增不可变查询、共享调度、取消、部分结果与证据包。
 
@@ -64,7 +64,7 @@
 
 HTTP请求与本地计数复用同一wire转换。worker只接收消息/工具，不继承API密钥；超时5秒，支持取消，CLI结束时关闭。未安装保持估算，已安装但失败会记录 `tokenizer_fallback`；本地结果标记 `local_tokenizer`，附encoding/revision，实际供应商usage继续单独记录。
 
-本机已完成安装和真实离线验证。两个模型模板的英文Hello为5 tokens、中文查询为8 tokens、控制token字面文本为16 tokens；工具调用/结果配对及真实Pi循环也经本地worker验证。没有发起模型推理或链上真实请求。
+本机已完成安装和真实离线验证。关闭思考时，两个模型模板的英文 Hello 为 5 tokens、中文查询为 8 tokens、控制 token 字面文本为 16 tokens。当前固定版本的 Flash 模板启用思考后额外计 26 tokens，Pro 模板对 low、high、max 分别额外计 0、79、92 tokens。离线测试还覆盖了工具结果配对和 Pi 循环。
 
 `LEDGERSCOUT_TEST_TOKENIZER=1 npm test` 91/91通过，根和原数据模块类型检查通过。普通npm test跳过两项本地资产测试。独立审阅无重大问题；其指出的前置检查未记录fallback原因问题已用失败回归修复。
 

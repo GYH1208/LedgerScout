@@ -5,11 +5,13 @@ import {
 } from '@earendil-works/pi-ai';
 import { raceSignal } from '@ledgerscout/chain-data/control';
 import type { ChatMessage, RuntimeTool, RequestModel, EngineEvent } from '../types.js';
+import { defaultLimits } from '../limits.js';
 
 const emptyUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 const model = { id: 'ledgerscout-adapter', name: 'LedgerScout', api: 'openai-completions', provider: 'deepseek',
-  baseUrl: 'https://api.deepseek.com', input: ['text'], reasoning: false, contextWindow: 12000, maxTokens: 2000,
+  baseUrl: 'https://api.deepseek.com', input: ['text'], reasoning: true,
+  contextWindow: defaultLimits.maxContextTokens, maxTokens: defaultLimits.reservedOutputTokens,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as unknown as Model<'openai-completions'>;
 
 function text(content: unknown): string {
@@ -49,6 +51,7 @@ export async function runPi(options: {
   validateInExecute?: boolean;
 }): Promise<{ content: string; messages: ChatMessage[]; requests: number; exhausted: boolean }> {
   let requests = 0; let exhausted = false; let fatal: unknown; let content = '';
+  const continuation = {};
   const tools: AgentTool<any>[] = options.tools.map(t => ({ ...t,
     ...(options.validateInExecute ? {parameters: {type:'object',additionalProperties:true}} : {}), label: t.name, executionMode: 'sequential',
     execute: async (id, args, signal) => {
@@ -79,7 +82,7 @@ export async function runPi(options: {
         if (requests >= options.maxRequests) throw new Error('Model request budget exhausted');
         requests++;
         const finalOnly = requests === options.maxRequests || options.shouldFinalize?.() === true;
-        const reply = await raceSignal(options.request({ messages: fromPi(context.messages),
+        const reply = await raceSignal(options.request({ messages: fromPi(context.messages), continuation,
           tools: finalOnly ? [] : getCurrentTools(context.messages).map(t => ({ ...t, parameters: { ...(options.validateInExecute ? options.tools.find(original=>original.name===t.name)!.parameters : t.parameters) } })), signal: options.signal, finalOnly }), options.signal);
         if (reply.content) assistant.content.push({ type: 'text', text: reply.content });
         if (finalOnly && reply.toolCalls?.length) exhausted = true;

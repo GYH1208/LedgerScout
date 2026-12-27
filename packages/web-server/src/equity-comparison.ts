@@ -7,7 +7,7 @@ async function readMarketCap(store: EquityStore, snapshot: CompanySnapshot): Pro
   const ref = snapshot.sourceRefs.filter(r => r.source === 'fmp:profile').at(-1);
   if (!ref) return;
   try {
-    const proof = await store.readEvidence(ref.id);
+    const proof = await store.readEvidence(ref.id, ref);
     const raw = proof.data, security = snapshot.security;
     // A batch has the envelope symbol "stocks". Each transport record carries the actual ticker.
     if (proof.source !== ref.source || proof.fetchedAt !== ref.fetchedAt || raw?.provider !== 'fmp'
@@ -28,12 +28,9 @@ async function readMarketCap(store: EquityStore, snapshot: CompanySnapshot): Pro
 
 export async function readEquityComparison(store: EquityStore, symbol: string, peers: string[], frequency: 'annual' | 'quarterly', assumption?: number) {
   // Capture all references before the first asynchronous read, including while a refresh is in flight.
-  const inputs = [symbol, ...peers].map(symbol => ({ symbol, snapshotId: store.companyRef(symbol) }));
-  const [target, ...others] = await Promise.all(inputs.map(async input => {
-    const proof = input.snapshotId && await store.readEvidence(input.snapshotId);
-    const snapshot: CompanySnapshot | undefined = proof && proof.source === 'SEC / FMP normalized snapshot'
-      && proof.symbol === input.symbol ? proof.data : undefined;
-    return { ...input, snapshot };
+  const [target, ...others] = await Promise.all([symbol, ...peers].map(async symbol => {
+    const entry = await store.companyEntry(symbol);
+    return { symbol, snapshotId: entry?.id, snapshot: entry?.snapshot };
   }));
   const cap = target!.snapshot && await readMarketCap(store, target!.snapshot);
   return compareEquity(target!, others, frequency, new Date().toISOString(), cap, assumption);

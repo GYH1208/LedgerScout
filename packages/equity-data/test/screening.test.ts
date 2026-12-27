@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { screenCompanies, validateFilters } from '../src/screening.js';
 import type { CompanySnapshot, MetricValue } from '../src/types.js';
 const metric=(value:number|null):MetricValue=>({value,unit:'percent',definition:'fixture',period:'2024-01-01/2024-12-31',sourceRefs:['sec:1']});
-const company=(symbol:string,value:number|null,fetchedAt='2025-04-01T00:00:00Z'):CompanySnapshot=>({security:{symbol,name:symbol,cik:'1',exchange:'NYSE',currency:'USD',country:'US',kind:'common-stock'},financials:{annual:[],quarterly:[],warnings:[]},metrics:{netMargin:metric(value)},filings:[],sourceRefs:[],fetchedAt,warnings:[]});
+const company=(symbol:string,value:number|null,fetchedAt='2025-04-01T00:00:00Z'):CompanySnapshot=>({security:{symbol,name:symbol,cik:'1',exchange:'NYSE',currency:'USD',country:'US',kind:'common-stock'},financials:{annual:[],quarterly:value==null?[]:['netIncome','revenue'].map(field=>({
+  metric:field, value:field==='netIncome'?value:100, start:'2024-10-01',end:'2024-12-31',
+  unit:'USD',filed:'2025-02-01',accession:'a',form:'10-K',
+})),warnings:[]},metrics:{},filings:[],sourceRefs:[],fetchedAt,warnings:[]});
 
 test('validates allow-listed finite filters and rejects injected or unsupported fields', () => {
  assert.deepEqual(validateFilters([{field:'netMargin',op:'gt',value:0}]),[{field:'netMargin',op:'gt',value:0}]);

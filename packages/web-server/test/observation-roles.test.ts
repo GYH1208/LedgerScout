@@ -119,7 +119,7 @@ async function execute(
     calls.push(role);
     inspect?.(role, content);
     assert.equal(job.counts.modelRequests > 0, true);
-    assert.equal(job.reservedMs, 35000);
+    assert.equal(job.reservedMs, 150_000);
     return {
       content: JSON.stringify(results[role] ?? null),
       usage: { inputTokens: 5, outputTokens: 4, totalTokens: 9 },

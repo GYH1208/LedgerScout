@@ -24,5 +24,5 @@ test('dispatch calls only the selected runtime and rejects unknown modes', async
   assert.equal(research,0);assert.equal(ethereum,1);
 });
 test('existing defaults remain the shared bounded research policy', () => {
- assert.deepEqual([defaultLimits.maxModelRequests,defaultLimits.modelTimeoutMs,defaultLimits.runTimeoutMs,defaultLimits.maxToolCalls,defaultLimits.maxHttpRequests],[15,35000,300000,12,32]);
+ assert.deepEqual([defaultLimits.maxModelRequests,defaultLimits.modelTimeoutMs,defaultLimits.runTimeoutMs,defaultLimits.maxToolCalls,defaultLimits.maxHttpRequests],[15,150000,300000,12,32]);
 });

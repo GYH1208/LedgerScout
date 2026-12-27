@@ -4,18 +4,45 @@ import { join } from 'node:path';
 import { parseEnv } from 'node:util';
 import { loadConfig, raceSignal, redact } from '@ledgerscout/chain-data';
 import type { ModelReply, ModelRequest, RequestModel } from './types.js';
+import { defaultLimits, thinkingOutputTokens } from './limits.js';
 export const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url));
 export class ModelError extends Error {
   constructor(message: string, readonly retryable = false) { super(message); }
 }
-export function loadModelConfig(env = process.env) {
+export type ReasoningEffort = 'low' | 'high' | 'max';
+type ModelSettings = { thinking?: boolean; reasoningEffort?: ReasoningEffort; maxOutputTokens?: number };
+type ModelConfig = ModelSettings & { key: string; model: string };
+
+function parseEffort(value: string): ReasoningEffort {
+  if (value === 'low' || value === 'high' || value === 'max') return value;
+  throw new Error('DEEPSEEK_REASONING_EFFORT must be low, high or max');
+}
+
+/** Only the effective, non-secret request settings may be exposed to the UI. */
+export function deepSeekSettings(config: ModelSettings) {
+  const thinking = config.thinking !== false;
+  const reasoningEffort = parseEffort(config.reasoningEffort ?? 'high');
+  const maxOutputTokens = config.maxOutputTokens ?? (thinking ? thinkingOutputTokens : 2000);
+  if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > defaultLimits.reservedOutputTokens)
+    throw new Error(`Invalid model output limit: DEEPSEEK_MAX_TOKENS must be 1–${defaultLimits.reservedOutputTokens}`);
+  return { thinking, reasoningEffort: thinking ? reasoningEffort : undefined, maxOutputTokens };
+}
+
+export function loadModelConfig(env = process.env): ModelConfig & { outputDirectory: string } {
   let local: Record<string, string | undefined> = {};
   try { local = parseEnv(readFileSync(join(workspaceRoot, '.env'), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Unable to read local model configuration'); }
   const key = (env.DEEPSEEK_API_KEY ?? local.DEEPSEEK_API_KEY ?? '').trim();
   const model = env.DEEPSEEK_MODEL ?? local.DEEPSEEK_MODEL ?? 'deepseek-flash';
   if (!['deepseek-flash', 'deepseek-v4-pro'].includes(model)) throw new Error('DEEPSEEK_MODEL must be deepseek-flash or deepseek-v4-pro');
-  return { key, model, outputDirectory: join(workspaceRoot, 'runtime-results') };
+  const thinking = (env.DEEPSEEK_THINKING ?? local.DEEPSEEK_THINKING ?? 'enabled').trim().toLowerCase();
+  if (thinking !== 'enabled' && thinking !== 'disabled') throw new Error('DEEPSEEK_THINKING must be enabled or disabled');
+  const reasoningEffort = parseEffort((env.DEEPSEEK_REASONING_EFFORT ?? local.DEEPSEEK_REASONING_EFFORT ?? 'high').trim().toLowerCase());
+  const rawLimit = (env.DEEPSEEK_MAX_TOKENS ?? local.DEEPSEEK_MAX_TOKENS)?.trim();
+  if (rawLimit !== undefined && !/^\d+$/.test(rawLimit)) throw new Error('DEEPSEEK_MAX_TOKENS must be an integer');
+  const settings = deepSeekSettings({ thinking: thinking === 'enabled', reasoningEffort,
+    maxOutputTokens: rawLimit === undefined ? undefined : Number(rawLimit) });
+  return { key, model, ...settings, outputDirectory: join(workspaceRoot, 'runtime-results') };
 }
 
 export function loadRuntimeConfig(env = process.env) {
@@ -37,35 +64,52 @@ async function responseText(response: Response, signal: AbortSignal): Promise<st
   } finally { await reader.cancel().catch(() => {}); }
 }
 
-/** Shared, secret-free body used by HTTP and the local prompt encoder. */
-export function toDeepSeekPayload(request: ModelRequest, model: string, maxTokens = 2000) {
+function turnKey(m: Pick<ModelReply, 'toolCalls' | 'content'>) {
+  return JSON.stringify([m.content, m.toolCalls ?? []]);
+}
+
+/** The local encoder never needs the provider's private continuation data. */
+export function toDeepSeekPayload(request: ModelRequest, model: string, maxTokens?: number,
+  thinking = true, history?: ReadonlyMap<string, string>, effort?: ReasoningEffort) {
+  const structured = request.jsonObject && !request.tools.length;
+  const { maxOutputTokens, reasoningEffort } = deepSeekSettings({ thinking, maxOutputTokens: maxTokens, reasoningEffort: effort });
+  const limit = Math.min(maxOutputTokens, request.maxOutputTokens ?? maxOutputTokens);
   const messages = request.messages.map(m => {
     if (m.role === 'tool') return { role: 'tool', content: m.content, tool_call_id: m.callId };
-    if (m.role === 'assistant' && m.toolCalls?.length) return { role: 'assistant', content: m.content || null,
+    // Resumed checkpoints and locally scheduled tool calls have no retained provider state.
+    const continuity = thinking && m.role === 'assistant' && (request.tools.length || m.toolCalls?.length)
+      ? { reasoning_content: history?.get(turnKey(m)) ?? '' } : {};
+    if (m.role === 'assistant' && m.toolCalls?.length) return { role: 'assistant', ...continuity, content: m.content || null,
       tool_calls: m.toolCalls.map(t => ({ id: t.id, type: 'function', function: { name: t.name, arguments: JSON.stringify(t.arguments) } })) };
-    return { role: m.role, content: m.content };
+    return { role: m.role, content: m.content, ...continuity };
   });
-  return { model, messages, stream: false, max_tokens: Math.min(maxTokens, request.maxOutputTokens ?? maxTokens),
-    thinking: { type: 'disabled' },
+  return { model, messages, stream: false, max_tokens: limit,
+    thinking: { type: thinking ? 'enabled' : 'disabled' },
+    ...(thinking ? { reasoning_effort: reasoningEffort } : {}),
+    ...(structured ? { response_format: { type: 'json_object' } } : {}),
     ...(request.tools.length ? { tools: request.tools.map(t => ({ type: 'function', function: t })), tool_choice: 'auto' } : { tool_choice: 'none' }) };
 }
 
-export function createDeepSeekRequest(config: { key: string; model: string; maxOutputTokens?: number }, fetcher: typeof fetch = fetch): RequestModel {
+export function createDeepSeekRequest(config: ModelConfig, fetcher: typeof fetch = fetch): RequestModel {
   if (!config.key || /\s|^(YOUR_|replace|insert|paste|<)/i.test(config.key)) throw new Error('Missing or invalid DEEPSEEK_API_KEY; configure it in the local project .env');
   if (!['deepseek-flash', 'deepseek-v4-pro'].includes(config.model)) throw new Error('Unsupported DeepSeek model');
-  const maxTokens = config.maxOutputTokens ?? 2000;
-  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 4000) throw new Error('Invalid model output limit');
-  return async request => {
+  const { thinking, maxOutputTokens, reasoningEffort } = deepSeekSettings(config);
+  const timeoutMs = thinking ? defaultLimits.modelTimeoutMs : 35_000;
+  // Keep continuity out of replies, events, transcripts and persisted checkpoints.
+  const loops = new WeakMap<object, Map<string, string>>();
+  const send: RequestModel = async request => {
     request.signal?.throwIfAborted();
     if (request.maxOutputTokens !== undefined && (!Number.isSafeInteger(request.maxOutputTokens) || request.maxOutputTokens < 1)) throw new ModelError('Invalid model output limit');
-    const timeout = AbortSignal.timeout(35000);
+    const history = request.continuation && thinking
+      ? loops.get(request.continuation) ?? new Map<string, string>() : undefined;
+    const timeout = AbortSignal.timeout(timeoutMs);
     const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
     let response: Response; let text: string;
     try {
       response = await raceSignal(fetcher('https://api.deepseek.com/chat/completions', {
         method: 'POST', signal, redirect: 'error',
         headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(toDeepSeekPayload(request, config.model, maxTokens)),
+        body: JSON.stringify(toDeepSeekPayload(request, config.model, maxOutputTokens, thinking, history, reasoningEffort)),
       }), signal);
       text = await responseText(response, signal);
     } catch (error) {
@@ -101,6 +145,12 @@ export function createDeepSeekRequest(config: { key: string; model: string; maxO
     if (body.usage && ['prompt_tokens', 'completion_tokens', 'total_tokens'].every(k => Number.isSafeInteger(body.usage[k]) && body.usage[k] >= 0)) {
       reply.usage = { inputTokens: body.usage.prompt_tokens, outputTokens: body.usage.completion_tokens, totalTokens: body.usage.total_tokens };
     }
-    return redact(reply, [config.key]) as ModelReply;
+    const safe = redact(reply, [config.key]) as ModelReply;
+    if (history && request.continuation && typeof message.reasoning_content === 'string') {
+      history.set(turnKey(safe), message.reasoning_content);
+      loops.set(request.continuation, history);
+    }
+    return safe;
   };
+  return Object.assign(send, { maxOutputTokens, timeoutMs });
 }

@@ -25,6 +25,8 @@ const desktop = { width: 1440, height: 1024 },
   mobile = { width: 390, height: 844 };
 const question = '一个人可以同时指挥好几个 AI';
 const interruptedQuestion = '刚保存的拆解能恢复吗？';
+const singleQuestion = '这家测试服务商能持续获得额外付费吗？';
+const claim = '同一团队下季还会为额外测试分钟付费。';
 const fixture = (id) => observationCases.find((c) => c.id === id);
 const paid = fixture('testing-paid'),
   idle = fixture('testing-idle'),
@@ -36,6 +38,7 @@ const models = [],
   writes = [],
   errors = [];
 let failFrame = false,
+  failBusiness = false,
   holdSynthesis = false,
   api,
   base,
@@ -50,12 +53,16 @@ async function rejectExternal() {
 }
 
 async function model(request) {
-  const { role } = JSON.parse(request.messages[1].content);
+  const { role, question, prior } = JSON.parse(request.messages[1].content);
   models.push(role);
   if (role === 'frame') {
     const content = JSON.stringify(failFrame ? {} : frame);
     failFrame = false;
     return { content };
+  }
+  if (failBusiness && role === 'business') {
+    failBusiness = false;
+    return { content: '{}' };
   }
   if (holdSynthesis && role === 'synthesis') {
     holdSynthesis = false;
@@ -63,7 +70,10 @@ async function model(request) {
     await once(request.signal, 'abort');
     throw Error('CANCELLED');
   }
-  return offlineObservationModel(request);
+  const result = await offlineObservationModel(request);
+  if (role === 'single' && question === singleQuestion && !prior)
+    return { ...result, content: JSON.stringify({ ...JSON.parse(result.content), claim }) };
+  return result;
 }
 
 async function wikiFetch(input) {
@@ -213,6 +223,8 @@ async function routeLocal(route) {
 }
 
 const button = (name) => page.getByRole('button', { name, exact: true });
+const strategy = (name) => page.getByRole('radio', { name, exact: true });
+const webSettings = () => page.locator('.ob-web summary');
 const label = (name) => page.getByLabel(name, { exact: true });
 const heading = (name) => page.getByRole('heading', { name, exact: true });
 const historyRow = (text) =>
@@ -240,19 +252,31 @@ async function capture(name) {
   await page.screenshot({ path: join(screenshots, name + '.png') });
 }
 
-async function verify(notes) {
+async function verify(notes, { deep = true, baseline } = {}) {
   await button('用材料验证').click();
+  assert.ok(await strategy('单次验证').isChecked());
+  if (deep) await strategy('三方深查').check();
   for (const [i, note] of notes.entries()) {
     if (i) await button('添加第二份材料').click();
     await label(`材料 ${i + 1} 标题`).fill(note.title);
     await label(`材料 ${i + 1} 正文`).fill(note.text);
   }
+  if (baseline) {
+    await page.getByText(/对照 v1 原文/).click();
+    await page.locator('.ob-baseline').filter({ hasText: baseline }).getByRole('radio').check();
+  }
+  await webSettings().click();
   await label('检索关键词').fill('未授权外发');
   assert.equal(await label('允许本轮联网检索').isChecked(), false);
   await button('开始验证').click();
   await page.locator('.ob-materials').waitFor({ state: 'hidden' });
   const payload = writes.at(-1).body;
   assert.deepEqual(payload.notes, notes);
+  assert.equal(payload.strategy, deep ? 'roles' : 'single');
+  if (baseline) {
+    assert.deepEqual(Object.keys(payload.baseline).sort(), ['passageId', 'quote']);
+    assert.equal(payload.baseline.quote, baseline);
+  } else assert.equal('baseline' in payload, false);
   assert.equal('web' in payload, false);
   assert.equal('symbols' in payload, false);
 }
@@ -268,13 +292,23 @@ async function evidence(trigger, quote, name) {
     if (page.viewportSize().width === desktop.width) await trigger.scrollIntoViewIfNeeded();
     await capture(name);
   }
-  await button('关闭观察证据').click();
+  if (name === 'counterevidence-mobile') {
+    await page.keyboard.press('Tab');
+    const summary = panel.locator('summary');
+    assert.equal(await summary.evaluate((el) => document.activeElement === el), true);
+    await page.keyboard.press('Enter');
+    await panel.locator('details[open] p').first().waitFor();
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.evaluate((el) => document.activeElement === el), true);
+  } else await button('关闭观察证据').click();
   await panel.waitFor({ state: 'hidden' });
 }
 
 async function confirm(view, version) {
   const count = models.length;
   await button('编辑并确认').click();
+  assert.equal(await label('我的判断').evaluate((el) => document.activeElement === el), true);
   await page.getByRole('textbox', { name: '我的判断' }).fill(view);
   await page.getByRole('combobox', { name: '观察周期' }).selectOption('24');
   await button('确认保存').click();
@@ -321,6 +355,8 @@ async function saveAndFrame() {
   await capture('hypothesis-mobile');
   await page.setViewportSize(desktop);
   await button('用材料验证').click();
+  await strategy('三方深查').check();
+  await webSettings().click();
   await button('买方建议 · ' + frame.suggestedQueries.buyer).click();
   assert.equal(await label('检索关键词').inputValue(), frame.suggestedQueries.buyer);
   const grant = label('允许本轮联网检索');
@@ -334,6 +370,92 @@ async function saveAndFrame() {
   await brief('暂缓');
   assert.deepEqual(wiki, ['query', 'article']);
   await evidence(button('反方原文 1'), wikiText);
+}
+
+async function checkSingleRun() {
+  const start = models.length;
+  await button('新建观察').click();
+  await label('我的观察').fill(singleQuestion);
+  await button('用材料验证').click();
+  await label('材料 1 正文').fill('仅属于草稿的正文');
+  await webSettings().click();
+  await label('检索关键词').fill('一次授权');
+  await label('允许本轮联网检索').check();
+  await button('用材料验证').click();
+  await button('用材料验证').click();
+  assert.equal(await label('材料 1 正文').inputValue(), '仅属于草稿的正文');
+  assert.equal(await label('允许本轮联网检索').isChecked(), false);
+  await historyRow(question).click();
+  await heading(question).waitFor();
+  await button('用材料验证').click();
+  assert.equal(await label('材料 1 正文').inputValue(), '');
+  await button('新建观察').click();
+  await label('我的观察').fill(singleQuestion);
+  await verify(paid.notes, { deep: false });
+  await brief('单次验证');
+  assert.deepEqual(models.slice(start), ['single']);
+  assert.equal(await page.getByText('三方分析与原文', { exact: true }).count(), 0);
+  assert.equal(await page.locator('.ob-brief').getByText(claim, { exact: false }).count(), 1);
+  await page.setViewportSize(mobile);
+  // The assistant's free allowance does not refute the separate testing charge.
+  assert.equal(await button('反方原文 1').count(), 0);
+  const counter = page.locator('.ob-brief').getByText('本轮未找到直接反证', { exact: true });
+  for (const control of [counter, page.locator('.ob-next h3'), page.locator('.ob-gap')]) {
+    const box = await control.boundingBox();
+    assert.ok(box && box.y > 0 && box.y + box.height <= mobile.height, 'counter and next check fit on mobile');
+  }
+  await capture('single-mobile');
+  await button('编辑并确认').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await label('我的判断').inputValue(), claim);
+  assert.equal(await label('我的判断').evaluate((el) => document.activeElement === el), true);
+  await capture('editor-mobile');
+  await button('取消编辑').click();
+  await page.setViewportSize(desktop);
+
+  const firstPayload = writes.at(-1).body;
+  await verify(paid.notes, { deep: false });
+  await button('重新验证').waitFor();
+  assert.deepEqual(models.slice(start), ['single']);
+  await button('重新验证').click();
+  await page.locator('.ob-job-choice option').nth(1).waitFor({ state: 'attached' });
+  await brief('单次验证');
+  assert.deepEqual(writes.at(-1).body, { ...firstPayload, rerun: true });
+  assert.deepEqual(models.slice(start), ['single', 'single']);
+  await confirm(claim, 1);
+  const path = writes.at(-1).path.replace(/\/decisions$/, '');
+  const detail = () => fetch(base + path).then((r) => r.json());
+  const original = (await detail()).versions;
+  await verify([idle.notes[1]], { deep: false, baseline: paid.requiredQuote });
+  await brief('暂缓');
+  const comparison = page.locator('.ob-comparison');
+  await evidence(comparison.locator('.ob-citation').filter({ hasText: paid.requiredQuote }), paid.requiredQuote);
+  await evidence(comparison.locator('.ob-citation').filter({ hasText: idle.requiredQuote }), idle.requiredQuote);
+  await button('拒绝建议').click();
+  await page.getByText(/已拒绝建议/).waitFor();
+  const nextCheck = new Date(Date.now() + 120 * 86400000).toISOString().slice(0, 10);
+  await button('已检查，维持原判').click();
+  const form = page.getByRole('form', { name: '维持原判' });
+  await form.getByLabel('下次检查日期').fill(nextCheck);
+  await form.locator('summary').click();
+  const gap = original[0].gaps[0];
+  await form.getByRole('checkbox', { name: gap }).check();
+  await button('确认登记').click();
+  await page.locator('.ob-checks summary').waitFor();
+  assert.deepEqual(writes.at(-1), {
+    path: path + '/checks',
+    body: { expectedVersion: 1, nextCheck, resolvedGaps: [gap] },
+  });
+  await restart();
+  await historyRow(singleQuestion).click();
+  await page.locator('.ob-saved .ob-date').filter({ hasText: nextCheck }).waitFor();
+  assert.ok((await historyRow(singleQuestion).innerText()).includes(nextCheck));
+  assert.deepEqual((await detail()).versions, original);
+  assert.equal((await detail()).checks.length, 1);
+  await page.locator('.ob-checks summary').click();
+  await page.locator('.ob-checks').getByText(gap, { exact: true }).waitFor();
+  await capture('check-desktop');
+  assert.deepEqual(models.slice(start), ['single', 'single', 'single']);
 }
 
 async function compareReceipts() {
@@ -425,6 +547,7 @@ async function checkPrefill() {
   await button('新建观察').click();
   await label('我的观察').fill(original);
   await button('用材料验证').click();
+  await strategy('三方深查').check();
   await label('选择缓存 TEST').check();
   await button('开始验证').click();
   await brief('优先调查');
@@ -489,6 +612,48 @@ async function checkFrameRecovery() {
   assert.deepEqual(models.slice(start), ['frame', 'frame', 'industry', 'business', 'challenge', 'synthesis']);
 }
 
+async function checkBusinessRecovery() {
+  const start = models.length;
+  await button('新建观察').click();
+  await label('我的观察').fill('如何核对新增测试分钟是否持续付费？');
+  failBusiness = true;
+  await verify(paid.notes);
+  await heading('商业分析 · 失败').waitFor();
+  await page.locator('.ob-outcome').getByText(/从「商业分析」继续.*无需重新粘贴/).waitFor();
+  assert.equal(await button('编辑并确认').count(), 0);
+  assert.deepEqual(models.slice(start), ['industry', 'business']);
+  await button('显式恢复此任务').click();
+  await brief('优先调查');
+  assert.deepEqual(models.slice(start + 2), ['business', 'challenge', 'synthesis']);
+  assert.match(writes.at(-1).path, /\/resume$/);
+  assert.equal('notes' in writes.at(-1).body, false);
+}
+
+async function checkCommonEvidence() {
+  const quote = '本季同一团队已实际付费，但包年内仍有大量闲置额度。';
+  await button('新建观察').click();
+  await label('我的观察').fill('额外测试分钟的付款能否持续？');
+  await verify([{ title: '同一团队结算单', text: quote }]);
+  await button('共同依据原文 1').waitFor();
+  assert.equal(await button('支持原文 1').count(), 0);
+  assert.equal(await button('反方原文 1').count(), 0);
+  await evidence(button('共同依据原文 1'), quote);
+  await page.getByText('三方分析与原文', { exact: true }).click();
+  await page.getByText(/为共同依据.*不同解读/).waitFor();
+  assert.equal(await page.locator('.ob-role .ob-citation').filter({ hasText: quote }).count(), 2);
+
+  await button('新建观察').click();
+  await label('我的观察').fill('老客户续费是否意味着收入增加？');
+  const renewal = '同一批客户已按年度合同续费并实际付费，单价与去年相同。';
+  await verify([{ title: '合同', text: renewal }], { deep: false });
+  await page.locator('.ob-next summary').click();
+  const path = writes.at(-1).path.replace(/\/run$/, '');
+  const { jobs } = await fetch(base + path).then((r) => r.json());
+  const note = jobs[0].explore.brief.reviewNote;
+  assert.ok(note);
+  assert.equal(await page.locator('.ob-review-note').innerText(), '本机复核 ' + note);
+}
+
 async function otherEntrances() {
   await page.goto(origin + '/?mode=live&domain=us-equity');
   await heading('市场与板块').waitFor();
@@ -518,9 +683,12 @@ try {
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route('**/*', routeLocal);
   await saveAndFrame();
+  await checkSingleRun();
   await compareReceipts();
   await checkPrefill();
   await checkFrameRecovery();
+  await checkBusinessRecovery();
+  await checkCommonEvidence();
   await otherEntrances();
   assert.deepEqual(wiki, ['query', 'article']);
   assert.deepEqual(errors, []);
@@ -530,9 +698,13 @@ try {
       checks: [
         'no-key save, mobile and desktop, restart, one-request framing',
         'explicit Wiki consent and article-only evidence',
+        'draft isolation, default single verification, duplicate reuse and explicit paid rerun',
+        'mobile decision and editor, opt-in baseline linked to both jobs, local check-in after rejection',
         'paid vs included terms, keyboard citations, unchanged material',
         'cancel before synthesis, restart, explicit resume',
         'interrupted brief and failed frame recovery, draft isolation, unavailable company cache',
+        'failed business stage identified and resumed without re-running industry or pasting again',
+        'one common citation with both original readings, local review note for unchanged renewal price',
         'reject, revise, compare versions and reopen historical evidence',
         'cached company prefill without starting research or editing the pool',
         'market, scan, general research and Ethereum entry points',

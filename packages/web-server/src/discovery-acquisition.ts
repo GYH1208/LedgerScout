@@ -6,8 +6,7 @@ import {parseDocument} from 'htmlparser2';
 import {EquityTransport} from '../../equity-data/src/transport.js';
 import {EquityProvider,normalizeFilings} from '../../equity-data/src/provider.js';
 import {DailyQuota} from '../../equity-data/src/quota.js';
-import {normalizeFinancials} from '../../equity-data/src/financials.js';
-import {deriveMetrics} from '../../equity-data/src/metrics.js';
+import {companyReceipts,financialSnapshot} from './equity-financials.js';
 import {buildDocument} from '../../equity-data/src/documents.js';
 import {validateOfficialSource,discoverOfficialLinks,readOfficialPage,readOfficialPdf} from '../../equity-data/src/official-sources.js';
 import {alphaTranscriptLines,alphaTranscriptUrl,salesforceTranscriptPeriod,textAsDocumentHtml,transcriptQuarters} from '../../equity-data/src/earnings-transcripts.js';
@@ -50,6 +49,7 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
  const updated=new Map<string,DiscoveryMember>();
  let quota:DailyQuota|undefined,transport:EquityTransport|undefined,activeSymbol='',refs:SourceRef[]=[],fatal:unknown;
  const rawFilings=new Map<string,SourceRef>();
+ const recordRef=companyReceipts(refs);
  const rawTranscripts=new Map<string,SourceRef>();
  let alphaStopped:string|undefined;
  const hook=async()=>{try{await budget.http(Math.max(15000,config.timeoutMs));}catch(e){fatal=e;throw e;}};
@@ -82,8 +82,8 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
   if(job.kind!=='refresh'||job.input.members.length>5||!job.input.members.length||job.input.members.some(m=>!job.symbols.includes(m.symbol)))throw Error('INVALID_REFRESH_SCOPE');
   assertActive();quota=new DailyQuota(join(config.outputDirectory,'equity-quota.sqlite'),config.dailyLimit);
   transport=new EquityTransport(config,{fetch:options.fetch,signal:budget.signal,quota,beforeRequest:hook,record:async value=>{
-   const r=value as {provider?:string;endpoint?:string;symbol?:string;source?:string;body?:unknown;parameters?:{quarter?:string}};
-   const symbol=r.symbol??activeSymbol,ref=await equity.evidence(symbol,`${r.provider??'provider'}:${r.endpoint??'response'}`,safe(value));refs.push(ref);
+   const r=value as {provider?:string;endpoint?:string;symbol?:string;source?:string;body?:unknown;parameters?:{quarter?:string};status?:number};
+   const symbol=r.symbol??activeSymbol,ref=await equity.evidence(symbol,`${r.provider??'provider'}:${r.endpoint??'response'}`,safe(value));recordRef(ref,r.status);
    if(r.provider==='sec'&&r.endpoint==='filing'&&r.source&&typeof r.body==='string')rawFilings.set(`${symbol}|${r.source}`,ref);
    if(r.provider==='alpha-vantage'&&r.parameters?.quarter&&r.body)rawTranscripts.set(`${symbol}|${r.parameters.quarter}`,ref);
    if(!budget.signal.aborted)await budget.settleHttp();
@@ -94,16 +94,14 @@ export async function refreshDiscoverySources(options:DiscoveryAcquisitionOption
    assertActive();activeSymbol=frozen.symbol;refs.length=0;
    try{
     let snapshot=await equity.company(frozen.symbol),filings:Filing[];
-    let profile=snapshot && isFreshEquityData(snapshot.fetchedAt) ? await discoveryProfile(equity,snapshot) : undefined;
+    let profile=snapshot && !snapshot.financials.requiresRefresh && isFreshEquityData(snapshot.fetchedAt) ? await discoveryProfile(equity,snapshot) : undefined;
     if(snapshot && profile){
      if(snapshot.security.kind!=='common-stock'||snapshot.security.country!=='US'||snapshot.security.currency!=='USD')throw Error('INVALID_SECURITY_IDENTITY');
      const current=await transport.request('sec',`submissions/CIK${snapshot.security.cik}.json`,frozen.symbol);assertActive();filings=normalizeFilings(current,snapshot.security);
     }else{
      const raw=await provider.getCompany(frozen.symbol);assertActive();
      if(frozen.cik&&frozen.cik.padStart(10,'0')!==raw.security.cik)throw Error('INVALID_SECURITY_IDENTITY');
-     const financials=normalizeFinancials(raw.companyFacts,raw.security.industry);
-     if(!raw.security.industry?.trim()){financials.industryExclusion='unclassified';financials.warnings.push('证券行业分类尚未核验，不提供普通公司比率比较。');}
-     snapshot=safe({security:raw.security,...(raw.prices?{prices:raw.prices}:{}),financials,metrics:deriveMetrics(raw.security,financials,raw.prices,refs.map(r=>r.id)),filings:raw.filings.slice(0,30),sourceRefs:[...refs],fetchedAt:new Date().toISOString(),warnings:raw.warnings});
+     snapshot=safe(financialSnapshot({security:raw.security,...(raw.prices?{prices:raw.prices}:{}),filings:raw.filings.slice(0,30),sourceRefs:[...refs],fetchedAt:new Date().toISOString(),warnings:raw.warnings},raw.companyFacts));
      await equity.saveCompany(snapshot);filings=raw.filings;
      profile=await discoveryProfile(equity,snapshot);
     }

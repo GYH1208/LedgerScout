@@ -178,3 +178,49 @@ test('a metric input or a different operation cannot serve as proof of a calcula
     assert.match(result.task.assessment!.gaps.join(''), /计算结果|指标/);
   }
 });
+
+test('the model can verify both labels used for a repaired share without reading unrelated cells', async () => {
+  let visible: string | undefined;
+  const result = await run(goal, csv + '\n其他地区,110', async (req) => {
+    const tool = req.messages.find((m) => m.role === 'tool');
+    if (!tool) return metric(bad);
+    const record = JSON.parse(tool.content).records[0];
+    visible = record.text;
+    return claim('12', record.id);
+  });
+  assert.equal(result.task.status, 'completed');
+  const row = JSON.parse(visible!).rows[0];
+  assert.equal(row.currentLabel, '华东');
+  assert.equal(row.baseLabel, '全部');
+  assert.doesNotMatch(visible!, /其他地区/);
+  const proof = result.evidence.find((e) => result.citedEvidenceIds.includes(e.id))!;
+  assert.equal(replayAnalysis(result.sources, result.evidence, proof.calculation!), proof.text);
+});
+
+test('a pair of named rates can use the entire tool budget for calculations', async () => {
+  let initial: string[] = [];
+  let kinds: unknown;
+  const result = await run(
+    '求 B 列同比和两年复合增长率，只给数字。',
+    '年,值,其他\n2023,100,5\n2024,120,6\n2025,144,7',
+    async (req) => {
+      const tools = req.messages.filter((m) => m.role === 'tool');
+      if (!tools.length) {
+        initial = req.tools.map((t) => t.name);
+        const def = req.tools.find((t) => t.name === 'calculate_metrics')!;
+        kinds = (def.parameters.properties as Record<string, { enum: string[] }>).metric?.enum;
+        return metric({ metric: 'yoy', column: 'B', baseRow: 2, currentRow: 4 });
+      }
+      if (tools.length === 1) return metric({ metric: 'yoy', column: 'B' }, 'retry');
+      if (tools.length === 2) return metric({ metric: 'cagr', column: 'B', periods: 2 }, 'compound');
+      const claims = tools
+        .slice(1)
+        .map((tool) => ({ text: '20', evidenceIds: [JSON.parse(tool.content).records[0].id] }));
+      return { content: JSON.stringify({ claims, gaps: [] }) };
+    },
+  );
+  assert.deepEqual(initial, ['calculate_metrics']);
+  assert.deepEqual(new Set(kinds as string[]), new Set(['yoy', 'cagr']));
+  assert.equal(result.task.status, 'completed');
+  assert.equal(result.citedEvidenceIds.length, 2);
+});

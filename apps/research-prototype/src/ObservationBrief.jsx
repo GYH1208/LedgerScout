@@ -6,6 +6,7 @@ import { quoteLocation } from './discovery-api.js';
 export const STAGES = {
   frame: '拆解观察',
   collect: '读取材料',
+  single: '单次验证',
   industry: '产业研究',
   business: '商业分析',
   challenge: '独立反方',
@@ -45,6 +46,14 @@ const ATTRIBUTION = {
 };
 const KINDS = { note: '粘贴材料', web: '网页正文', filing: '公司缓存' };
 const ROLE_LABELS = { industry: '产业研究员', business: '商业分析师', challenge: '独立反方' };
+const SINGLE_LABELS = { business: '支持线索', challenge: '反方线索' };
+const DIRECTIONS = {
+  supports: '新证据支持原判断',
+  weakens: '新证据削弱原判断',
+  flat: '两期金额持平',
+  'not-comparable': '新旧证据不可直接比较',
+  insufficient: '证据不足，暂难比较',
+};
 
 export function observationTime(value) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
@@ -83,7 +92,7 @@ export function SignalDetails({ signal }) {
 
 // Each job has its own original texts. Repeated quotations share a number
 // across the brief, the three analyses and the evidence panel.
-function citationIndex(roles, brief) {
+function citationIndex(roles, brief, context = []) {
   const findings = Object.keys(ROLE_LABELS).flatMap((role) => roles?.[role]?.findings ?? []);
   const all = new Map();
   function numbered(ref) {
@@ -97,8 +106,30 @@ function citationIndex(roles, brief) {
   }
   const pro = group(brief?.pro),
     contra = group(brief?.contra);
+  // numbered() interns references by passage and literal quote, even across roles.
+  const shared = pro.filter((ref) => contra.includes(ref));
   for (const finding of findings) finding.refs.forEach(numbered);
-  return { pro, contra, numbered, all: [...all.values()] };
+  for (const ref of context) numbered(ref);
+  return {
+    pro: pro.filter((ref) => !shared.includes(ref)),
+    contra: contra.filter((ref) => !shared.includes(ref)),
+    shared,
+    numbered,
+    all: [...all.values()],
+  };
+}
+
+// Only role citations are authorized as a baseline for a future comparison.
+export function baselineReferences(job) {
+  const { roles, brief, context = [] } = job?.explore ?? {};
+  return citationIndex(roles, brief).all.filter(
+    ref => !context.some(item => item.passageId === ref.passageId && item.quote === ref.quote),
+  );
+}
+
+export function jobReferences(job) {
+  const { roles, brief, context } = job?.explore ?? {};
+  return citationIndex(roles, brief, context).all;
 }
 
 function Citation({ reference, open }) {
@@ -132,7 +163,7 @@ function SourceLinks({ refs, open, label }) {
 }
 
 export function JobReferences({ job, onOpen }) {
-  const refs = citationIndex(job?.explore?.roles, job?.explore?.brief).all;
+  const refs = jobReferences(job);
   if (!refs.length)
     return (
       <p className="ob-muted">
@@ -144,33 +175,102 @@ export function JobReferences({ job, onOpen }) {
   ));
 }
 
-export function ObservationBrief({ brief, roles, onOpen }) {
-  const { pro, contra } = citationIndex(roles, brief);
+export function EvidenceComparison({ previous, previousJob, job, onOpen }) {
+  const { comparison } = job.explore;
+  if (!comparison || !previous) return null;
+  function quote(source, jobId, reference, label) {
+    if (!reference) return null;
+    const { numbered } = citationIndex(source?.explore?.roles, source?.explore?.brief);
+    return (
+      <section>
+        <h3>{label}</h3>
+        <Citation
+          reference={numbered(reference)}
+          open={(ref) => onOpen(jobId, { ...ref, origin: label })}
+        />
+      </section>
+    );
+  }
+  return (
+    <section className="ob-comparison" aria-label="新旧证据对照">
+      <h2>{DIRECTIONS[comparison.direction]}</h2>
+      <p>{comparison.reason}</p>
+      <div className="ob-columns">
+        {quote(previousJob, previous.jobId, comparison.previous, `v${previous.version} 原文`)}
+        {quote(job, job.id, comparison.current, '本轮原文')}
+      </div>
+    </section>
+  );
+}
+
+// Prefer an intact opening clause. Expand in place to read the original wording.
+function excerpt(text, limit) {
+  if (text.length <= limit) return text;
+  const prefix = Array.from(text).slice(0, limit).join('');
+  const complete = prefix.match(/^.{8,}?[。？！]/u);
+  if (complete) return complete[0];
+  const clause = prefix.match(/^.{8,}?[：；]/u) ?? prefix.match(/^.{8,}，/u);
+  return (clause?.[0] ?? prefix).replace(/[：；，]$/, '') + '…';
+}
+
+export function ObservationBrief({ job, onOpen }) {
+  const [expanded, setExpanded] = useState(false);
+  const { brief, roles } = job.explore;
+  const { pro, contra, shared, numbered } = citationIndex(roles, brief);
+  const background = [...new Set((job.explore.context ?? []).map(numbered))];
+  const { signal, calculation } = brief;
+  const gap = brief.gaps[0] ?? job.gaps?.[0];
+  const preview = (text, limit = 48) => expanded ? text : excerpt(text, limit);
+  const heading = !expanded && brief.focus.length > 34 && brief.focus.match(/^(.{8,32})：/u);
   return (
     <article className="ob-brief">
       <div className="ob-label">
         <Sparkle size={18} weight="fill" aria-hidden="true" />
         {DECISIONS[brief.decision]}
+        {job.mode === 'verify' && <span className="ob-muted">· {job.strategy === 'single' ? '单次验证' : '三方深查'}</span>}
       </div>
-      <h2>{brief.focus}</h2>
+      <h2>{heading ? heading[1] : preview(brief.focus, 34)}</h2>
+      {brief.claim && <p><strong>待验证判断</strong> {preview(brief.claim)}</p>}
       <p>
-        {brief.rationale}
+        <strong>{job.mode === 'frame' ? '理由' : '依据'}</strong> {preview(brief.rationale)}
         <SourceLinks refs={pro} open={onOpen} label="支持" />
       </p>
-      <h3>最强替代解释</h3>
-      <p>
-        {brief.alternative}
-        <SourceLinks refs={contra} open={onOpen} label="反方" />
-      </p>
-      <div className="ob-next">
-        <h3>下次只追一个信号</h3>
-        <p>{brief.signal.subject}</p>
-        <p className="ob-muted">
-          {brief.signal.basis} · {brief.signal.period}
+      {calculation && (
+        <p className="ob-calculation">
+          <strong>{calculation.label}</strong> {calculation.expression}
+          <SourceLinks refs={calculation.refs.map(numbered)} open={onOpen} label="计算" />
         </p>
-        <details>
-          <summary>什么会改变判断</summary>
-          <SignalDetails signal={brief.signal} />
+      )}
+      <p>
+        <strong>替代解释</strong> {preview(brief.alternative, 40)}
+        <SourceLinks refs={contra} open={onOpen} label="反方" />
+        {job.mode === 'verify' && !contra.length && !shared.length && (
+          <span className="ob-shared">本轮未找到直接反证</span>
+        )}
+        {shared.length > 0 && (
+          <span className="ob-shared">
+            共同依据
+            <SourceLinks refs={shared} open={onOpen} label="共同依据" />
+          </span>
+        )}
+      </p>
+      {background.length > 0 && (
+        <p className="ob-review-note">
+          <strong>背景原文</strong> 本机核对过以下原句，不计作独立证据。
+          <SourceLinks refs={background} open={onOpen} label="背景" />
+        </p>
+      )}
+      {brief.signalWarning && <p role="status" className="eq-warning"><strong>需要核对</strong> {brief.signalWarning}</p>}
+      <div className="ob-next">
+        <h3>下次检查 <span>· {preview(signal.period, 25)}</span></h3>
+        <p>{preview(signal.subject, 48)}</p>
+        {gap && <p className="ob-gap"><strong>关键缺口</strong> {preview(gap, 48)}</p>}
+        <details onToggle={(e) => setExpanded(e.currentTarget.open)}>
+          <summary>{expanded ? '收起详情' : brief.reviewNote ? '展开本机复核、理由与改判条件' : '展开完整理由与改判条件'}</summary>
+          {brief.reviewNote && (
+            <p className="ob-review-note"><strong>本机复核</strong> {brief.reviewNote}</p>
+          )}
+          <SignalDetails signal={signal} />
         </details>
       </div>
     </article>
@@ -180,12 +280,20 @@ export function ObservationBrief({ brief, roles, onOpen }) {
 export function RoleResults({ job, onOpen }) {
   const { roles, brief } = job.explore;
   if (!roles || !Object.keys(roles).length) return null;
-  const { numbered } = citationIndex(roles, brief);
+  const { numbered, shared } = citationIndex(roles, brief);
+  const single = job.strategy === 'single';
   return (
     <details className="ob-disclosure">
-      <summary>三方分析与原文</summary>
-      <p className="ob-muted">三方使用同一模型。请核对原话和来源，同源引文只算一份依据。</p>
-      {Object.entries(ROLE_LABELS).map(([id, label]) => {
+      <summary>{single ? '正反依据与原文' : '三方分析与原文'}</summary>
+      <p className="ob-muted">
+        {single ? '正反分析来自同一次模型调用。' : '三方使用同一模型。'}请核对原话和来源，同源引文只算一份依据。
+      </p>
+      {shared.length > 0 && (
+        <p className="ob-muted">
+          {shared.map((ref) => `[${ref.number}]`).join(' ')} 为共同依据，下方保留对同一原句的不同解读。
+        </p>
+      )}
+      {Object.entries(single ? SINGLE_LABELS : ROLE_LABELS).map(([id, label]) => {
         const result = roles[id];
         return (
           <section key={id} className="ob-role">
@@ -194,7 +302,8 @@ export function RoleResults({ job, onOpen }) {
               <p className="ob-muted">本阶段尚无结果。</p>
             ) : (
               <>
-                <p>{result.hypothesis}</p>
+                {result.hypothesis && <p>{result.hypothesis}</p>}
+                {!result.findings.length && <p className="ob-muted">未找到可引用的原文。</p>}
                 {result.findings.map((finding) => (
                   <div key={finding.id} className="ob-finding">
                     <div className="ob-label">
@@ -283,7 +392,7 @@ function Passage({ passage, reference }) {
   return (
     <>
       <p className="ob-label">
-        [{number}] {KINDS[passage.kind]}
+        {reference.origin && `${reference.origin} · `}[{number}] {KINDS[passage.kind]}
         {passage.symbol && ` · ${passage.symbol}`}
       </p>
       <h3>{passage.title}</h3>

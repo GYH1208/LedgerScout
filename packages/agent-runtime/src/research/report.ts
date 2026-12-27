@@ -17,7 +17,8 @@ export function readReport(
 ) {
   let draft: unknown;
   try {
-    draft = JSON.parse(content);
+    const fenced = /^`{3}(?:json)?\s*([\s\S]*?)\s*`{3}$/i.exec(content.trim());
+    draft = JSON.parse(fenced?.[1] ?? content);
   } catch {
     return;
   }

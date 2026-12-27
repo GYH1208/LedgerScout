@@ -1,5 +1,5 @@
-import { MARKET_SYMBOLS, type FinancialPoint, type Financials, type MarketSnapshot, type MetricValue, type Metrics, type PriceBar, type PriceSeries, type Security } from './types.js';
-import { specialIndustry, validDate } from './financials.js';
+import { MARKET_SYMBOLS, type Filing, type FinancialPoint, type Financials, type MarketSnapshot, type Metrics, type PriceBar, type PriceSeries, type Security } from './types.js';
+import { isFiscalYear, specialIndustry, validDate } from './financials.js';
 
 const DAY = 86_400_000;
 const horizons = [1, 5, 21, 63] as const;
@@ -49,11 +49,11 @@ export function derivePriceReturns(prices:PriceSeries|undefined,sourceRefs:strin
   return {...result,priceReturn21:{...result.return21d!}};
 }
 
-function trailingQuarterSum(financials:Financials, metric:string): {value:number; points:FinancialPoint[]} | undefined {
-  const points = financials.quarterly.filter(p=>p.metric===metric && p.start && Number.isFinite(p.value)).sort((a,b)=>b.end.localeCompare(a.end)).slice(0,4).reverse();
-  if (points.length!==4) return undefined;
+function trailingQuarterSum(quarters:FinancialPoint[], metric:string, end:string|undefined): {value:number; points:FinancialPoint[]} | undefined {
+  const points = quarters.filter(p=>p.metric===metric).sort((a,b)=>b.end.localeCompare(a.end)).slice(0,4).reverse();
+  if (points.length!==4 || points[3]!.end!==end) return undefined;
   for (const [index,p] of points.entries()) {
-    if (length(p)<70 || length(p)>110 || p.unit!=='USD' || p.unit!==points[0]!.unit || concept(p)!==concept(points[0]!)) return undefined;
+    if (p.unit!=='USD' || concept(p)!==concept(points[0]!) || (metric==='capex' && p.value<0)) return undefined;
     if (index && Date.parse(p.start!) - Date.parse(points[index-1]!.end)! !== DAY) return undefined;
   }
   const duration = (Date.parse(points[3]!.end) - Date.parse(points[0]!.start!))/DAY + 1;
@@ -61,37 +61,64 @@ function trailingQuarterSum(financials:Financials, metric:string): {value:number
   return {value:points.reduce((sum,p)=>sum+p.value,0),points};
 }
 
-export function deriveMetrics(security:Security,financials:Financials,prices?:PriceSeries,sourceRefs:string[]=[]):Metrics {
+export const MAX_QUARTER_AGE_DAYS = 155;
+
+export function deriveMetrics(security:Security,financials:Financials,prices?:PriceSeries,sourceRefs:string[]=[],
+  {asOf,filedThrough=asOf,filings=[]}:{asOf?:string;filedThrough?:string;filings?:Filing[]}={}):Metrics {
   const result:Metrics = {};
   const ref = (points:FinancialPoint[]) => [...new Set([...sourceRefs,...points.flatMap(p=>p.derivedFrom ?? [`sec:${p.accession}`])])];
   const set = (key:string,value:number|null,unit:string,definition:string,reportPeriod:string,points:FinancialPoint[]=[],reason?:string) => {
     result[key] = {value:value!==null && Number.isFinite(value)?value:null,unit,definition,period:reportPeriod,sourceRefs:ref(points),...(reason?{reason}: {})};
   };
-  const latest = (metric:string) => [...financials.annual.filter(p=>p.metric===metric),...financials.quarterly.filter(p=>p.metric===metric)]
-    .filter(p=>Number.isFinite(p.value)).sort((a,b)=>b.end.localeCompare(a.end) || length(b)-length(a))[0];
+  // A time-of-acquisition and a statement's reporting period are independent.
+  // Use one company-wide cutoff, even when a particular tag disappeared.
+  const eligible = (p:FinancialPoint) => validDate(p.end) && validDate(p.filed) && p.filed>=p.end
+    && (!filedThrough || p.filed<=filedThrough) && Number.isFinite(p.value);
+  const quarterly = financials.quarterly.filter(eligible);
+  const ends = [
+    ...quarterly.map(p=>p.end),
+    ...financials.annual.filter(p=>eligible(p) && (!p.start || isFiscalYear(p))).map(p=>p.end),
+    ...filings.filter(f=>/^10-[KQ](\/A)?$/.test(f.form) && validDate(f.reportDate)
+      && validDate(f.filed) && f.filed>=f.reportDate && (!filedThrough || f.filed<=filedThrough)).map(f=>f.reportDate!),
+  ];
+  const end = ends.sort().at(-1);
+  const stale = end && asOf && (Date.parse(asOf)-Date.parse(end))/DAY>MAX_QUARTER_AGE_DAYS;
+  const current = stale ? undefined : end;
+  const staleReason = stale ? `最近报告期 ${end} 已超过 ${MAX_QUARTER_AGE_DAYS} 天。` : undefined;
+  const instants = new Set(['cash','assets','liabilities']);
+  const quarters = quarterly.filter(p=>instants.has(p.metric) ? !p.start : validDate(p.start) && length(p)>=70 && length(p)<=110);
+  const latest = (metric:string) => {
+    const choices=quarters.filter(p=>p.metric===metric && p.end===current);
+    return choices.length===1 && choices[0]!.unit===(metric==='dilutedEps'?'USD/shares':'USD')
+      && (metric!=='capex' || choices[0]!.value>=0) ? choices[0] : undefined;
+  };
   for (const metric of monetary) {
     const p = latest(metric);
-    set(metric,p?.value ?? null,p?.unit ?? (metric==='dilutedEps'?'USD/shares':'USD'),`Latest reported ${metric}; annual period preferred when end dates coincide.`,p?period(p):'unavailable',p?[p]:[],p?undefined:'Supported financial fact unavailable.');
+    const instant=instants.has(metric);
+    const definition=instant ? `Balance at the latest reporting date: ${metric}.` : `Latest single fiscal quarter: ${metric}.`;
+    const prior=quarters.filter(q=>q.metric===metric && end && q.end<end).sort((a,b)=>b.end.localeCompare(a.end))[0];
+    const gap=staleReason ?? `缺少${end??'最近报告期'}的可核验${instant?'期末余额':'单季数据'}。${prior?'已排除旧值（'+prior.end+'）。':''}`;
+    set(metric,p?.value ?? null,p?.unit ?? (metric==='dilutedEps'?'USD/shares':'USD'),definition,p?period(p):'unavailable',p?[p]:[],p?undefined:gap);
   }
   const exclusion = financials.industryExclusion ?? specialIndustry(security.industry);
   const unsupported = security.kind !== 'common-stock' || security.currency !== 'USD' || security.country !== 'US';
-  const ratioReason = exclusion ? `General-company ratios excluded for ${exclusion} reporting.` : unsupported ? 'Only USD US common stocks support these financial comparisons.' : undefined;
+  const ratioReason = exclusion ? `General-company ratios excluded for ${exclusion} reporting.` : unsupported ? 'Only USD US common stocks support these financial comparisons.' : staleReason;
   const revenue=latest('revenue'), net=latest('netIncome'), ocf=latest('operatingCashFlow'), capex=latest('capex');
   const marginOk = revenue && net && coherent(revenue,net) && revenue.unit===security.currency && revenue.value>0;
   set('netMargin',!ratioReason&&marginOk?round(net.value/revenue.value*100):null,'percent','Net income / revenue × 100 for the same period and currency.',revenue?period(revenue):'unavailable',[revenue,net].filter((p):p is FinancialPoint=>!!p),ratioReason ?? (!marginOk?'Matching-period positive revenue and net income unavailable.':undefined));
   const freeOk=ocf&&capex&&coherent(ocf,capex)&&ocf.unit===security.currency&&capex.value>=0;
   set('freeCashFlow',!ratioReason&&freeOk?ocf.value-capex.value:null,'USD','Free cash flow = operating cash flow minus cash capital expenditures (payments to acquire property, plant and equipment).',ocf?period(ocf):'unavailable',[ocf,capex].filter((p):p is FinancialPoint=>!!p),ratioReason ?? (!freeOk?'Matching-period cash flow and nonnegative capital expenditures unavailable.':undefined));
-  const prior = revenue?.start ? [...financials.annual,...financials.quarterly].filter(p=>p.metric==='revenue' && p.start && p.end<revenue.end && p.unit===revenue.unit && concept(p)===concept(revenue)
+  const prior = revenue?.start ? quarters.filter(p=>p.metric==='revenue' && p.start && p.end<revenue.end && p.unit===revenue.unit && concept(p)===concept(revenue)
     && Math.abs(length(p)-length(revenue))<=7 && Math.abs((Date.parse(revenue.end)-Date.parse(p.end))/DAY-365)<=8)
     .sort((a,b)=>b.end.localeCompare(a.end))[0] : undefined;
   const growthOk=revenue&&prior&&prior.value>0&&revenue.unit===security.currency;
   set('revenueGrowthYoY',!ratioReason&&growthOk?round((revenue.value/prior.value-1)*100):null,'percent','Revenue change from a comparable prior-year period of the same currency, concept and fiscal length.',revenue?period(revenue):'unavailable',[revenue,prior].filter((p):p is FinancialPoint=>!!p),ratioReason ?? (!growthOk?'Comparable prior-year positive revenue unavailable.':undefined));
   result.revenueGrowth = {...result.revenueGrowthYoY!};
   for (const metric of ['revenue','netIncome','operatingCashFlow','capex']) {
-    const ttm = trailingQuarterSum(financials,metric);
+    const ttm = trailingQuarterSum(quarters,metric,current);
     set(`${metric}Ttm`,!ratioReason&&ttm?ttm.value:null,'USD',`Sum of four continuous single-quarter ${metric} facts with consistent units and concept.`,ttm?`${ttm.points[0]!.start}/${ttm.points[3]!.end}`:'unavailable',ttm?.points,ratioReason ?? (!ttm?'Four continuous coherent quarters unavailable.':undefined));
   }
-  const ttmOcf=trailingQuarterSum(financials,'operatingCashFlow'),ttmCapex=trailingQuarterSum(financials,'capex');
+  const ttmOcf=trailingQuarterSum(quarters,'operatingCashFlow',current),ttmCapex=trailingQuarterSum(quarters,'capex',current);
   const ttmFreeOk=ttmOcf&&ttmCapex&&ttmOcf.points.every((p,i)=>coherent(p,ttmCapex.points[i]!)&&ttmCapex.points[i]!.value>=0);
   set('freeCashFlowTtm',!ratioReason&&ttmFreeOk?ttmOcf.value-ttmCapex.value:null,'USD','TTM operating cash flow minus TTM capital expenditures on matching quarters.',ttmFreeOk?`${ttmOcf.points[0]!.start}/${ttmOcf.points[3]!.end}`:'unavailable',[...(ttmOcf?.points??[]),...(ttmCapex?.points??[])],ratioReason ?? (!ttmFreeOk?'Matching four-quarter cash flows unavailable.':undefined));
   // Company Facts EPS alone does not establish compatibility with the current price after splits.

@@ -15,7 +15,8 @@ function input(symbol = 'AAA') {
     return Object.entries({ revenue: i === 0 ? 80 : 100, netIncome: i === 0 ? 8 : 20, operatingCashFlow: 30, capex: 5 })
       .map(([metric, value]) => point(metric, value, start, end));
   });
-  const annual = [point('revenue', 380, '2025-01-01', '2025-12-31'), point('revenue', 190, '2024-01-01', '2024-12-31')];
+  const annual = [point('revenue', 380, '2025-01-01', '2025-12-31'), point('revenue', 190, '2024-01-01', '2024-12-31')]
+    .map(p => ({ ...p, form: '10-K', fiscalPeriod: 'FY' }));
   const snapshot: CompanySnapshot = {
     security: { symbol, cik: '0000000001', name: symbol, industry: 'Software', currency: 'USD', country: 'US', kind: 'common-stock', exchange: 'NYSE' },
     financials: { annual, quarterly, warnings: [] }, metrics: {}, sourceRefs: [], warnings: [], filings: [], fetchedAt: now,

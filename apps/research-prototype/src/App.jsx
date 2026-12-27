@@ -57,7 +57,7 @@ function Drawer({ title, onClose, children, className = "" }) {
         if (event.key !== "Tab") return;
         const controls = [
           ...ref.current.querySelectorAll(
-            'button:not(:disabled), a[href], select, textarea:not(:disabled), input:not(:disabled), [tabindex="0"]'
+            'button:not(:disabled), a[href], summary, select:not(:disabled), textarea:not(:disabled), input:not(:disabled), [tabindex="0"]'
           ),
         ].filter((node) => node.getClientRects().length);
         const first = controls[0],

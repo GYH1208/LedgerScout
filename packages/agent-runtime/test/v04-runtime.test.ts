@@ -484,3 +484,34 @@ test('an explicit verification task cannot finish prematurely without the reques
   );
   assert.notEqual(result.task.status, 'completed');
 });
+
+test('a shorter search term is not a missing field once the exact quoted field is verified', async () => {
+  const texts = [
+    { title: '简报', text: '2026Q2付费客户数：48家。' },
+    { title: '更正公告', text: '2026Q2付费客户数：34家。更正原简报，原值重复计数。' },
+  ];
+  const args = { fields: ['付费客户数', '付费客户', '客户数'] };
+  const check = async (input: string, fields = args.fields) =>
+    (await run(input, texts, 'find_contradictions', { fields }, '更正，原值为48家，现为34家。')).result;
+  const goal = '核对两份公告中“付费客户数”的矛盾';
+  const exact = await check(goal);
+  assert.equal(exact.task.status, 'completed');
+  assert.deepEqual(exact.task.assessment?.checks, ['更正']);
+  assert.equal((await check(goal + '，另查“付费客户”')).task.status, 'partial');
+  assert.equal((await check(goal, ['付费客户'])).task.status, 'partial');
+  assert.equal((await check(goal + '与“成交数量”', ['付费客户数', '成交数量'])).task.status, 'partial');
+});
+
+test('quoted announcement dates match Chinese month/day pairs without licensing unrelated figures', async () => {
+  const texts = [
+    { title: '2026-07-12 简报', text: '2026Q2付费客户数：48家。' },
+    { title: '2026-08-04 更正公告', text: '2026Q2付费客户数：34家。更正原简报，原值重复计数。' },
+  ];
+  const check = async (answer: string) => (await run('核对两份公告中“付费客户数”的矛盾', texts,
+    'find_contradictions', { fields: ['付费客户数'] }, answer)).result;
+  const answer = '7月12日简报为48家，8月4日公告更正为34家。';
+  assert.equal((await check(answer)).task.status, 'completed');
+  for (const invalid of [answer.replace('8月4日', '8月12日'), answer.replace('8月4日', '2025年8月4日'), answer + '其他4家。']) {
+    assert.equal((await check(invalid)).task.status, 'partial', invalid);
+  }
+});

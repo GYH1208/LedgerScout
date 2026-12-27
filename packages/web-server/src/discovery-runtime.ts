@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {raceSignal,redact} from '@ledgerscout/chain-data';
 import {runPi} from '../../agent-runtime/src/engine/pi.js';
+import {defaultLimits} from '../../agent-runtime/src/limits.js';
 import {fitContextAsync} from '../../agent-runtime/src/context.js';
 import type {ChatMessage,RequestModel} from '../../agent-runtime/src/types.js';
 import {THEMES,type CompanyExtraction,type DiscoveryDocument,type DiscoveryInput,type DiscoveryJob,type EvidenceChunk,type EvidenceCitation,type Opportunity,type ResearchClaim,type ReviewProposal,type ThesisVersion} from '../../equity-data/src/discovery-types.js';
@@ -32,12 +33,15 @@ export class DiscoveryBudget{
     this.check();if(this.job.counts.modelRequests>=15)throw Error('MODEL_BUDGET');
     const explore=this.job.kind==='explore';
     const fitted=await fitContextAsync(messages,explore?64000:24000,{tools:[],maxTokens:explore?64000:10000,signal:this.signal});
-    this.job.counts.modelRequests++;this.job.tokenUsage.unknownRequests++;this.job.reservedMs=35000;await this.save();this.check();
-    const signal=AbortSignal.any([this.signal,AbortSignal.timeout(35000)]);
+    this.job.counts.modelRequests++;this.job.tokenUsage.unknownRequests++;
+    this.job.reservedMs=request.timeoutMs ?? defaultLimits.modelTimeoutMs;await this.save();this.check();
+    const signal=AbortSignal.any([this.signal,AbortSignal.timeout(this.job.reservedMs)]);
     const result=await runPi({messages:fitted.messages,tools:[],maxRequests:1,signal,request:async r=>{
-      const reply=await raceSignal(request({...r,signal}),signal);signal.throwIfAborted();
+      const reply=await raceSignal(request({...r,signal,jsonObject:true}),signal);signal.throwIfAborted();
       if(reply.usage){this.job.tokenUsage.inputTokens+=reply.usage.inputTokens;this.job.tokenUsage.outputTokens+=reply.usage.outputTokens;this.job.tokenUsage.totalTokens+=reply.usage.totalTokens;this.job.tokenUsage.unknownRequests--;}
-      this.job.reservedMs=0;await this.save();return reply;
+      this.job.reservedMs=0;await this.save();
+      if(reply.truncated)throw Error('INVALID_MODEL_TRUNCATED');
+      return reply;
     }});
     this.check();
     try{return JSON.parse(result.content.trim().replace(/^```(?:json)?\s*|\s*```$/g,''));}catch{throw Error('INVALID_MODEL_JSON');}

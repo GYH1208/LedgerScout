@@ -59,7 +59,7 @@ export class DiscoveryStore {
         `));
       }
       this.observations=new ObservationStore(this.db,fn=>this.transaction(fn),id=>this.job(id));
-      if(schema!==2)this.observations.migrate(base,schema===1);
+      this.observations.migrate(base,schema);
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
       this.transaction(()=>{
         for(const row of this.db.prepare('SELECT * FROM discovery_jobs').all()){

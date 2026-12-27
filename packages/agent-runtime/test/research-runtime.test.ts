@@ -95,3 +95,33 @@ test('a finished excerpt answer offers a follow-up instead of a replay of the co
  const next=await runResearch({input:'继续解释',sessionId:r.sessionId,outputDirectory:dir,request:textModel});
  assert.equal(next.sources[0]!.id,r.sources[0]!.id);
 }));
+
+test('research supports larger output budgets while preserving the input allowance and smaller task caps', () => withDir(async dir => {
+  const { createDeepSeekRequest } = await import('../src/model.js');
+  for (const [configured, reserve, expected] of [[undefined, undefined, 16384], [24576, undefined, 24576], [24576, 2000, 2000]] as const) {
+    const wire: number[] = [];
+    const request = createDeepSeekRequest({key:'test-key', model:'deepseek-flash', maxOutputTokens:configured}, async (_url, init) => {
+      wire.push(JSON.parse(String(init?.body)).max_tokens);
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{}' } }] });
+    });
+    const result = await runResearch({ input: '核对价格', texts, request, outputDirectory:dir, depth:'quick',
+      limits:{ maxModelRequests: 1, ...(reserve ? {reservedOutputTokens:reserve} : {}) } });
+    assert.deepEqual(wire, [expected]);
+    assert.equal(result.task.limits.maxContextTokens - result.task.limits.reservedOutputTokens, 10000);
+  }
+}));
+
+test('resuming a small-budget run never upgrades its completion or timeout allowance', () => withDir(async dir => {
+  const controller = new AbortController();
+  const first = await runResearch({input:'比较甲乙', texts, request:textModel, outputDirectory:dir, signal:controller.signal,
+    limits:{ maxContextTokens:12000, reservedOutputTokens:2000, modelTimeoutMs:35000 },
+    onEvent:event=>{if(event.type==='tool_finished')controller.abort();} });
+  assert.ok(first.resumable);
+  const caps: (number | undefined)[] = [];
+  const resumed = await runResearch({ input:'', sessionId:first.sessionId, resumeRunId:first.runId, outputDirectory:dir,
+    request:async r=>{caps.push(r.maxOutputTokens);return textModel(r);} });
+  assert.equal(resumed.task.status,'completed');
+  assert.ok(caps.length && caps.every(cap=>cap===2000));
+  assert.equal(resumed.task.limits.maxContextTokens,12000);
+  assert.equal(resumed.task.limits.modelTimeoutMs,35000);
+}));

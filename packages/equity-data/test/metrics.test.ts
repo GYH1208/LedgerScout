@@ -3,19 +3,19 @@ import assert from 'node:assert/strict';
 import { buildMarketSnapshot, deriveMetrics } from '../src/metrics.js';
 import type { FinancialPoint, Financials, PriceSeries, Security } from '../src/types.js';
 const security: Security = { symbol:'ACME', name:'Acme', cik:'1', exchange:'NYSE', currency:'USD',country:'US',kind:'common-stock' };
-const p = (metric:string,value:number,start:string,end:string,unit='USD'):FinancialPoint => ({ metric,value,start,end,unit,filed:'2025-02-01',accession:'a',form:'10-K' });
+const p = (metric:string,value:number,start:string,end:string,unit='USD'):FinancialPoint => ({ metric,value,start,end,unit,filed:'2025-02-01',accession:'a',form:'10-Q' });
 const financials = (annual:FinancialPoint[],quarterly:FinancialPoint[]=[]):Financials => ({annual,quarterly,warnings:[]});
 const prices = (symbol='ACME', adjustment:PriceSeries['adjustment']='split-adjusted'):PriceSeries => ({symbol,adjustment,source:'fixture',fetchedAt:'2025-04-01T00:00:00Z', bars:[{date:'2025-03-27',close:100},{date:'2025-03-28',close:110},{date:'2025-03-31',close:121}]});
 
 test('derives matching-period margin and free cash flow with source references', () => {
- const result = deriveMetrics(security, financials([p('revenue',200,'2024-01-01','2024-12-31'),p('netIncome',20,'2024-01-01','2024-12-31'),p('operatingCashFlow',50,'2024-01-01','2024-12-31'),p('capex',15,'2024-01-01','2024-12-31')]),prices(),['sec:1']);
+ const result = deriveMetrics(security, financials([],[p('revenue',200,'2024-10-01','2024-12-31'),p('netIncome',20,'2024-10-01','2024-12-31'),p('operatingCashFlow',50,'2024-10-01','2024-12-31'),p('capex',15,'2024-10-01','2024-12-31')]),prices(),['sec:1']);
  assert.equal(result.netMargin?.value,10); assert.equal(result.freeCashFlow?.value,35);
  assert.match(result.freeCashFlow!.definition,/operating cash flow.*capital expenditures/i);
  assert.ok(result.netMargin?.sourceRefs.includes('sec:1')); assert.equal(result.return1d?.value,10);
 });
 
 test('does not compare currencies or different-length fiscal periods', () => {
- const result = deriveMetrics(security, financials([p('revenue',200,'2024-01-01','2024-12-31'),p('revenue',100,'2023-07-01','2023-12-31'),p('netIncome',20,'2024-01-01','2024-12-31','EUR')]));
+ const result = deriveMetrics(security, financials([],[p('revenue',200,'2024-10-01','2024-12-31'),p('revenue',100,'2023-07-01','2023-12-31'),p('netIncome',20,'2024-10-01','2024-12-31','EUR')]));
  assert.equal(result.revenueGrowthYoY?.value,null); assert.equal(result.netMargin?.value,null);
 });
 
@@ -26,11 +26,11 @@ test('TTM needs four consecutive coherent quarters and does not infer an EPS sha
  assert.equal(deriveMetrics(security,financials([],q.slice(1))).revenueTtm?.value,null);
  const broken = q.map(x=>({...x})); broken[2]!.start='2024-07-02';
  assert.equal(deriveMetrics(security,financials([],broken)).revenueTtm?.value,null);
- assert.equal(deriveMetrics(security,financials([p('dilutedEps',-1,'2024-01-01','2024-12-31','USD/shares')]),prices()).pe?.value,null);
+ assert.equal(deriveMetrics(security,financials([],[p('dilutedEps',-1,'2024-10-01','2024-12-31','USD/shares')]),prices()).pe?.value,null);
 });
 
 test('special industries do not receive general company ratios', () => {
- const result=deriveMetrics({...security,industry:'Insurance - Life'}, {...financials([p('revenue',200,'2024-01-01','2024-12-31'),p('netIncome',20,'2024-01-01','2024-12-31')]),industryExclusion:'insurance'});
+ const result=deriveMetrics({...security,industry:'Insurance - Life'}, {...financials([],[p('revenue',200,'2024-10-01','2024-12-31'),p('netIncome',20,'2024-10-01','2024-12-31')]),industryExclusion:'insurance'});
  assert.equal(result.netMargin?.value,null); assert.match(result.netMargin!.reason!,/insurance/i);
 });
 
@@ -57,8 +57,8 @@ test('TTM will not relabel a foreign-currency total as USD', () => {
  assert.equal(result.revenueTtm?.value,null);
 });
 
-test('positive same-length prior-year revenue calculates growth and its UI alias', () => {
- const result=deriveMetrics(security,financials([p('revenue',120,'2024-01-01','2024-12-31'),p('revenue',100,'2023-01-01','2023-12-31')]));
+test('positive same-length prior-year quarterly revenue calculates growth and its UI alias', () => {
+ const result=deriveMetrics(security,financials([],[p('revenue',120,'2024-10-01','2024-12-31'),p('revenue',100,'2023-10-01','2023-12-31')]));
  assert.equal(result.revenueGrowth?.value,20);assert.equal(result.revenueGrowthYoY?.value,20);
 });
 
@@ -85,6 +85,6 @@ test('all return horizons use trading-session offsets and expose the twenty-one-
 });
 
 test('zero revenue and negative capex cannot produce finite-looking financial ratios', () => {
- const result=deriveMetrics(security,financials([p('revenue',0,'2024-01-01','2024-12-31'),p('netIncome',10,'2024-01-01','2024-12-31'),p('operatingCashFlow',50,'2024-01-01','2024-12-31'),p('capex',-5,'2024-01-01','2024-12-31')]));
+ const result=deriveMetrics(security,financials([],[p('revenue',0,'2024-10-01','2024-12-31'),p('netIncome',10,'2024-10-01','2024-12-31'),p('operatingCashFlow',50,'2024-10-01','2024-12-31'),p('capex',-5,'2024-10-01','2024-12-31')]));
  assert.equal(result.netMargin?.value,null);assert.equal(result.freeCashFlow?.value,null);
 });

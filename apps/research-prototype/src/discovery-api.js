@@ -1,4 +1,10 @@
-export const DISCOVERY_METRICS = { revenue:'收入', netIncome:'净利润', revenueGrowth:'收入同比增速', netMargin:'净利润率', operatingCashFlow:'经营现金流', freeCashFlow:'自由现金流', revenueTtm:'过去12个月收入', netIncomeTtm:'过去12个月净利润', operatingCashFlowTtm:'过去12个月经营现金流', freeCashFlowTtm:'过去12个月自由现金流', pe:'市盈率', priceReturn21:'21日价格涨跌幅' };
+import { screenFields } from './equity-api.js';
+
+export const DISCOVERY_METRICS = Object.fromEntries([
+  'revenue', 'netIncome', 'revenueGrowth', 'netMargin', 'operatingCashFlow', 'freeCashFlow',
+  'revenueTtm', 'netIncomeTtm', 'operatingCashFlowTtm', 'freeCashFlowTtm', 'pe',
+].map(field => [field, screenFields[field].label]));
+DISCOVERY_METRICS.priceReturn21 = '21日价格涨跌幅';
 
 export function parseDiscoverySymbols(input, maximum = 30) {
   const symbols = [...new Set(String(input).trim().toUpperCase().split(/[\s,，;；]+/).filter(Boolean))];
@@ -44,10 +50,16 @@ export function noteBytes(notes) {
   return notes.reduce((total, note) => total + (note.text.trim() ? encoder.encode(note.text).length : 0), 0);
 }
 
-export function observationRun({ mode, expectedVersion, notes = [], symbols = [], webGranted = false, provider, query = '' }) {
+export function observationRun({
+  mode, expectedVersion, strategy = 'single', baseline, notes = [], symbols = [], webGranted = false, provider, query = '',
+}) {
   const body = { mode, expectedVersion };
   if (mode === 'frame') return body;
   if (mode !== 'verify') throw Error('请选择拆解或验证。');
+  if (!['single', 'roles'].includes(strategy)) throw Error('请选择验证方式。');
+  body.strategy = strategy;
+  if (expectedVersion > 0 && baseline)
+    body.baseline = { passageId: baseline.passageId, quote: baseline.quote };
 
   const materials = notes.map(({ title, text }, index) => ({
     title: title.trim() || `材料 ${index + 1}`, text,
@@ -88,8 +100,15 @@ export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
       `${observationPath(id)}/jobs/${encodeURIComponent(jobId)}/passages/${encodeURIComponent(passageId)}`, undefined, signal,
     ),
     decideObservation: (id, body) => request(`${observationPath(id)}/decisions`, body),
+    checkObservation: (id, body) => request(`${observationPath(id)}/checks`, body),
     prefillObservation: (id, jobId, symbol) => request(`${observationPath(id)}/prefill`, { jobId, symbol }),
     state:signal=>request('state',undefined,signal),document:(id,query='',offset=0)=>request(`documents/${encodeURIComponent(id)}?query=${encodeURIComponent(query)}&offset=${offset}`),thesis:id=>request(`theses/${encodeURIComponent(id)}`),
     universe:body=>request('universe',body),refresh:body=>request('refresh',body),scan:body=>request('scan',body),handoff:body=>request('handoff',body),saveThesis:body=>request('theses',body),review:body=>request('review',body),proposal:(id,body)=>request(`proposals/${encodeURIComponent(id)}`,body),cancel:jobId=>request('cancel',{jobId}),resume:jobId=>request('resume',{jobId})};
 }
 export const discoveryApi = createDiscoveryApi();
+
+export function needsSignalEdit(brief, view, signal) {
+  return Boolean(brief.signalWarning)
+    && view.trim() === (brief.claim ?? brief.focus).trim()
+    && ['subject','basis','period','supports','weakens'].every(k => signal[k].trim() === brief.signal[k].trim());
+}

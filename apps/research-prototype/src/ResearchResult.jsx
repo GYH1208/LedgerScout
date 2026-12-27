@@ -1,17 +1,8 @@
-import { assessmentLabels, analysisRows, operationLabel, citedSources } from './research-analysis.mjs';
+import { sourceLabel, assessmentLabels, analysisRows, operationLabel, citedSources } from './research-analysis.mjs';
 import { ResearchPlan } from './ResearchDepth.jsx';
 import { ResearchExport } from './ResearchExport.jsx';
 import './research-result.css';
 
-const label = {
-  user_text: '用户提供文本',
-  pdf: 'PDF',
-  txt: 'TXT',
-  markdown: 'Markdown',
-  docx: 'DOCX',
-  csv: 'CSV',
-  xlsx: 'XLSX',
-};
 const locationOf = (e) =>
   e.calculation
     ? operationLabel(e)
@@ -107,7 +98,7 @@ export function ResearchResult({ run, onEvidence, resume, busy }) {
                     .join('、')}{' '}
                   · {locationOf(e)}
                   <small>
-                    {source?.pageSnapshot ? '网页正文' : label[source?.kind]} · 快照版本{source?.revision}
+                    {sourceLabel(source)} · 快照版本{source?.revision}
                   </small>
                 </span>
               </button>
@@ -140,7 +131,7 @@ export function ResearchEvidence({ data }) {
   return (
     <div className="evidence-content live-evidence">
       <div className="evidence-kicker">
-        {data.source.pageSnapshot ? '网页正文' : data.source.web ? '网页摘录' : label[data.source.kind]} ·{' '}
+        {sourceLabel(data.source)} ·{' '}
         {['csv', 'xlsx'].includes(data.source.kind) ? '表格快照' : '原始材料快照'}
       </div>
       <h3>{data.origins?.length > 1 ? data.origins.map((s) => s.title).join('、') : data.source.title}</h3>

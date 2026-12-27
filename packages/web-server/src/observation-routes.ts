@@ -4,13 +4,15 @@ import {
   fields,
   parseExplore,
   type Passage,
+  type Ref,
   type ExploreInput,
   type ExploreState,
 } from '../../equity-data/src/observation-types.js';
 import type { DiscoveryStore } from './discovery-store.js';
 import type { EquityStore } from './equity-store.js';
 import { newDiscoveryJob } from './discovery-runtime.js';
-import { checkRefs, locateQuote } from './observation-evidence.js';
+import { assertBaseline } from './observation-comparison.js';
+import { checkStoredRefs, locateQuote } from './observation-evidence.js';
 import { searchKey, type SearchOptions } from './research-search.js';
 
 type Options = {
@@ -26,10 +28,18 @@ type Options = {
   canResume: (job: DiscoveryJob) => boolean;
 };
 
-export function projection(job: DiscoveryJob) {
+function locatedRef(ref: Ref, passages: Passage[]) {
+  const passage = passages.find((p) => p.id === ref.passageId);
+  if (!passage) throw Error('Invalid observation reference');
+  const { index } = locateQuote(ref.quote, passage.text);
+  return { ...ref, offset: index };
+}
+
+export function projection(job: DiscoveryJob, store: DiscoveryStore) {
   const { input, explore, ...rest } = job;
   if (!explore || !input.explore) return rest;
   const { passages, collection, roles, ...result } = explore;
+  const locate = (ref: Ref) => locatedRef(ref, passages);
   const located = Object.fromEntries(
     Object.entries(roles).map(([role, response]) => [
       role,
@@ -37,26 +47,44 @@ export function projection(job: DiscoveryJob) {
         ...response,
         findings: response.findings.map((finding) => ({
           ...finding,
-          refs: finding.refs.map((ref) => {
-            const passage = passages.find((p) => p.id === ref.passageId);
-            if (!passage) throw Error('Invalid observation reference');
-            const { index } = locateQuote(ref.quote, passage.text);
-            return { ...ref, offset: index };
-          }),
+          refs: finding.refs.map(locate),
         })),
       },
     ])
   );
-  const { mode, expectedVersion, observationId } = input.explore;
-  return { ...rest, mode, expectedVersion, observationId, explore: { ...result, roles: located } };
+  const { mode, expectedVersion, observationId, priorJobId, strategy = 'roles' } = input.explore;
+  if (result.context) result.context = result.context.map(locate);
+  if (result.brief?.calculation) {
+    const { calculation } = result.brief;
+    result.brief = { ...result.brief, calculation: { ...calculation, refs: calculation.refs.map(locate) } };
+  }
+  if (result.comparison) {
+    const { previous, current } = result.comparison;
+    const prior = previous && priorJobId ? store.job(priorJobId) : undefined;
+    if (previous && prior?.input.explore?.observationId !== observationId)
+      throw Error('Invalid observation history');
+    result.comparison = {
+      ...result.comparison,
+      ...(previous ? { previous: locatedRef(previous, prior?.explore?.passages ?? []) } : {}),
+      ...(current ? { current: locate(current) } : {}),
+    };
+  }
+  return {
+    ...rest,
+    mode,
+    expectedVersion,
+    observationId,
+    ...(mode === 'verify' ? { strategy } : {}),
+    explore: { ...result, roles: located },
+  };
 }
 
 function cited(job: DiscoveryJob) {
   const state = job.explore;
   if (!state) return [];
-  const refs = Object.values(state.roles).flatMap((r) => r.findings.flatMap((f) => f.refs));
+  const refs = [...Object.values(state.roles).flatMap((r) => r.findings.flatMap((f) => f.refs)), ...(state.context ?? [])];
   if (!refs.length) return [];
-  const ids = new Set(checkRefs(refs, state.passages).map((r) => r.passageId));
+  const ids = new Set(checkStoredRefs(refs, state.passages).map((r) => r.passageId));
   return state.passages.filter((p) => ids.has(p.id));
 }
 
@@ -151,7 +179,7 @@ export function observationRoutes(o: Options) {
       }
     }
     const match =
-      /^\/observations\/(obs_[\w-]{1,80})(?:\/(run|decisions|prefill|jobs\/(j_[\w-]+)\/passages\/([\w-]+)))?$/.exec(
+      /^\/observations\/(obs_[\w-]{1,80})(?:\/(run|decisions|checks|prefill|jobs\/(j_[\w-]+)\/passages\/([\w-]+)))?$/.exec(
         path
       );
     const observation = match && db.get(match[1]!);
@@ -163,11 +191,21 @@ export function observationRoutes(o: Options) {
       for (const jobId of db.jobsFor(id)) {
         const job = store.job(jobId);
         if (!job || job.input.explore?.observationId !== id) throw Error('Invalid observation history');
-        jobs.push({ ...projection(job), resumable: o.canResume(job), candidates: await candidates(job) });
+        jobs.push({
+          ...projection(job, store),
+          resumable: o.canResume(job),
+          candidates: await candidates(job),
+        });
       }
       return {
         status: 200,
-        value: safe({ observation, jobs, versions: db.versions(id), decisions: db.decisions(id) }),
+        value: safe({
+          observation,
+          jobs,
+          versions: db.versions(id),
+          decisions: db.decisions(id),
+          checks: db.checks(id),
+        }),
       };
     }
     if (method === 'GET' && match[3]) {
@@ -184,8 +222,9 @@ export function observationRoutes(o: Options) {
         body,
         body.mode === 'frame'
           ? ['mode', 'expectedVersion']
-          : ['mode', 'expectedVersion', 'symbols', 'notes', 'web']
+          : ['mode', 'expectedVersion', 'symbols', 'notes', 'web', 'strategy', 'baseline', 'rerun']
       );
+      if (body.rerun !== undefined && typeof body.rerun !== 'boolean') return fail(400, '请明确是否重新验证');
       if (Number.isSafeInteger(body.expectedVersion) && body.expectedVersion !== version)
         return fail(409, '原判断已有新版本，请重新打开');
       const prior = db.version(id, version);
@@ -195,11 +234,24 @@ export function observationRoutes(o: Options) {
         observationId: id,
         notes: body.notes === undefined ? [] : body.notes,
         web: body.web,
+        strategy: body.strategy,
+        baseline: body.baseline,
         ...(prior ? { priorJobId: prior.jobId } : {}),
       });
       const selected = body.symbols === undefined ? [] : o.symbols(body.symbols, 3);
       if (input.mode === 'verify' && !selected.length && !input.notes.length && !input.web)
         return fail(400, '请选择本轮要验证的材料');
+      if (input.baseline) {
+        const previous = prior && store.job(prior.jobId);
+        assertBaseline(input, previous);
+        const passage = previous?.explore?.passages.find((p) => p.id === input.baseline!.passageId);
+        if (!previous || !passage || !(await original(previous, passage)))
+          return fail(400, '上版引文已无法核对，请重新选择对照材料');
+      }
+      if (!selected.length && !body.rerun) {
+        const jobId = db.reusableDraft(input);
+        if (jobId) return { status: 202, value: { jobId, reused: true } };
+      }
       checkRun(input);
       const u = store.universe();
       const companies = selected.length ? await o.freeze(selected, question) : [];
@@ -215,6 +267,9 @@ export function observationRoutes(o: Options) {
     }
     if (action === 'decisions') {
       return { status: 200, value: safe({ version: db.decide(id, body) }) };
+    }
+    if (action === 'checks') {
+      return { status: 200, value: safe({ check: db.check(id, body) }) };
     }
     if (action === 'prefill') {
       fields(body, ['jobId', 'symbol']);

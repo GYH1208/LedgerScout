@@ -84,6 +84,7 @@ test('discovery handoff feeds frozen company facts and both saved disclosure kin
   });
   try{
     const handoff=(await f.route('POST','/discovery/handoff',{jobId:'j_saved_scan',opportunityId:'o_workflow',symbol:'AAA'})).value as Handoff;
+    assert.match(handoff.question,/仅研究 AAA.*其他公司.*缺口/);
     const accepted=await f.route('POST','/research',handoff);
     assert.equal(accepted.status,202);
     const {sessionId}=accepted.value as {sessionId:string};

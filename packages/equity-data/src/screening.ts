@@ -1,5 +1,7 @@
 import type {CompanySnapshot,PriceSeries,ScreenFilter,ScreenResult} from './types.js';
-import {commonStockSessions,derivePriceReturns} from './metrics.js';
+import {commonStockSessions,deriveMetrics,derivePriceReturns} from './metrics.js';
+import {currentNewYorkDate} from './twelve-data.js';
+import {validDate} from './financials.js';
 export const SCREEN_FIELDS = ['revenue','netIncome','operatingCashFlow','capex','freeCashFlow','cash','assets','liabilities','dilutedEps','revenueGrowth','revenueGrowthYoY','netMargin','revenueTtm','netIncomeTtm','operatingCashFlowTtm','capexTtm','freeCashFlowTtm','pe','priceReturn21','return1d','return5d','return21d','return63d'] as const;
 const allowed = new Set<string>(SCREEN_FIELDS);
 export function validateFilters(value:unknown):ScreenFilter[]{
@@ -17,9 +19,14 @@ export function screenCompanies(companies:CompanySnapshot[],filters:ScreenFilter
   if(!Number.isFinite(timestamp)||!Number.isFinite(maxAge)||maxAge<0)throw new Error('Invalid screen freshness options.');
   const fields=[...new Set([...conditions.map(f=>f.field),...(options.sortBy?[options.sortBy]:[])])];
   const usesPrices=fields.some(field=>field==='priceReturn21'||/^return\d+d$/.test(field));
-  const fresh=(date:string)=>{const age=timestamp-Date.parse(date);return Number.isFinite(age)&&age>=0&&age<=maxAge;};
+  const fresh=(date:string)=>{const age=timestamp-Date.parse(date);return Number.isFinite(age)&&age>=0&&age<maxAge;};
   const supported=(company:CompanySnapshot)=>company.security.kind==='common-stock'&&company.security.currency==='USD'&&company.security.country==='US';
-  const priceEligible=(company:CompanySnapshot)=>company.prices?.symbol===company.security.symbol&&company.prices.adjustment==='split-adjusted'&&company.prices.bars.length>0&&fresh(company.prices.fetchedAt);
+  const today=currentNewYorkDate(now);
+  const priceEligible=(company:CompanySnapshot)=>{
+    const prices=company.prices, end=prices?.bars.at(-1)?.date;
+    return prices?.symbol===company.security.symbol && prices.adjustment==='split-adjusted' && fresh(prices.fetchedAt)
+      && validDate(end) && end<today && Date.parse(today)-Date.parse(end)<=4*86_400_000;
+  };
   const sessions=usesPrices?commonStockSessions(companies.filter(c=>supported(c)&&fresh(c.fetchedAt)&&priceEligible(c)).map(c=>c.prices!),options.benchmark):undefined;
   const result:ScreenResult={filters:conditions,total:companies.length,matches:[],excluded:[],missing:0,asOf:now};
   for(const company of companies){
@@ -28,8 +35,19 @@ export function screenCompanies(companies:CompanySnapshot[],filters:ScreenFilter
     if(!supported(company))reason='Unsupported security for USD US common-stock comparison.';
     else if(!fresh(company.fetchedAt))reason='Snapshot is stale or has an invalid acquisition timestamp.';
     else if(usesPrices&&!priceEligible(company))reason='Verified split-adjusted stock price cache is missing or stale.';
-    const metrics=usesPrices&&!reason?{...company.metrics,...derivePriceReturns(company.prices,company.sourceRefs.map(ref=>ref.id),sessions)}:company.metrics;
-    if(!reason)for(const field of fields){const metric=Object.hasOwn(metrics,field)?metrics[field]:undefined;if(metric?.value==null||!Number.isFinite(metric.value)){reason=`${field}: ${metric?.reason??'metric unavailable'}`;break;}}
+    if(reason){result.excluded.push({symbol,reason});result.missing++;continue;}
+    // Re-evaluate the SEC periods instead of trusting an old snapshot's mixed
+    // FY / quarter metrics or rolling values computed for a vanished tag.
+    const refs=company.sourceRefs.map(ref=>ref.id);
+    const prices=priceEligible(company)?company.prices:undefined;
+    const metrics=deriveMetrics(company.security,company.financials,prices,refs,{
+      asOf:today, filedThrough:currentNewYorkDate(company.fetchedAt), filings:company.filings,
+    });
+    if(usesPrices)Object.assign(metrics,derivePriceReturns(prices,refs,sessions));
+    for(const field of fields){
+      const metric=Object.hasOwn(metrics,field)?metrics[field]:undefined;
+      if(metric?.value==null||!Number.isFinite(metric.value)){reason=`${field}: ${metric?.reason??'metric unavailable'}`;break;}
+    }
     if(reason){result.excluded.push({symbol,reason});result.missing++;continue;}
     if(conditions.every(filter=>{const value=metrics[filter.field]!.value!;switch(filter.op){case'gt':return value>filter.value;case'gte':return value>=filter.value;case'lt':return value<filter.value;case'lte':return value<=filter.value;}}))result.matches.push({symbol,name:company.security.name,metrics});
   }

@@ -10,21 +10,52 @@ const ratePatterns = [
 ] as const;
 const growth = /增长率|增长幅度|growth rate/i;
 
-// Generic 环比 can refer to a month or a quarter. Only pin an unambiguous operation.
-export function requestedMetric(goal: string) {
-  const found = ratePatterns.filter(([, pattern]) => pattern.test(goal));
-  if (found.length > 1 || (/环比/.test(goal) && !['mom', 'qoq'].includes(found[0]?.[0] ?? ''))) return;
-  if (!found.length) return growth.test(goal) ? 'growth' : undefined;
-  if (growth.test(goal) && (found[0]![0] === 'share' || /分别|以及|同时/.test(goal))) return;
-  return found[0]![0];
+// "B 列和 C 列" asks for two results. "B 列相对 C 列" asks for one ratio.
+function parallelColumns(goal: string) {
+  const list = /(?:[a-z]{1,2}(?:\s*列)?\s*(?:和|与|及|、)\s*)+[a-z]{1,2}\s*列/i.exec(goal);
+  if (list) return [...new Set(list[0].toUpperCase().match(/[A-Z]{1,2}/g))];
+}
+
+type MetricTarget = { kinds: string[]; column?: string; baseColumn?: string };
+export function matchesColumns(target: MetricTarget, args: Record<string, unknown>) {
+  return (
+    !target.column ||
+    (args.column === target.column && (args.baseColumn ?? args.column) === target.baseColumn)
+  );
+}
+
+// Each entry is one required result. Unqualified 环比 accepts either period unit.
+export function metricTargets(goal: string): MetricTarget[] {
+  const targets: string[][] = ratePatterns
+    .filter(([, pattern]) => pattern.test(goal))
+    .map(([name]) => [name]);
+  if (/环比/.test(goal) && !targets.some(([name]) => name === 'mom' || name === 'qoq'))
+    targets.push(['mom', 'qoq']);
+  // 同比增长率 and 复合增长率 describe one rate each.
+  if (growth.test(goal.replace(/(?:同比|环比|复合年?)\s*(?:增长率|增长幅度)/gi, '')))
+    targets.push(['growth']);
+  if (!targets.length) return [];
+  const operands = goal.replace(
+    /[a-z]{1,2}\s*列\s*(?:为|是|的)?\s*(?:年份|年度|年月|日期|时间|期间|季度|月份)/gi,
+    '',
+  );
+  const named = mentionedColumns(operands);
+  const pair = /([a-z]{1,2})\s*列\s*(?:相对于?|占)\s*([a-z]{1,2})\s*列/i.exec(operands);
+  if (pair && named.length === 2)
+    return targets.map((kinds) => ({
+      kinds,
+      column: pair[1]!.toUpperCase(),
+      baseColumn: pair[2]!.toUpperCase(),
+    }));
+  const columns = parallelColumns(operands) ?? [named.length === 1 ? named[0] : undefined];
+  return targets.flatMap((kinds) => columns.map((column) => ({ kinds, column, baseColumn: column })));
 }
 export function intent(goal: string, sources: Source[]) {
   const tables = sources.filter((s) => s.sheets),
     texts = sources.length - tables.length;
   const wants = new Set<Operation>();
   if (tables.length) {
-    if (growth.test(goal) || /环比/.test(goal) || ratePatterns.some(([, pattern]) => pattern.test(goal)))
-      wants.add('calculate_metrics');
+    if (metricTargets(goal).length) wants.add('calculate_metrics');
     if (/跨表|两张表|两个表|匹配.*差额|关联.*列|合并表|对比.*表|join|compare tables/i.test(goal))
       wants.add('compare_tables');
     if (/趋势|拐点|异常波动|峰值|谷值|trend|outlier/i.test(goal)) wants.add('analyze_trends');
@@ -37,7 +68,8 @@ export function intent(goal: string, sources: Source[]) {
   }
   if (texts) {
     if (/结构化|抽取字段|提取.*字段|extract fields/i.test(goal)) wants.add('extract_structured_data');
-    if (/时间线|时间轴|事件顺序|时间顺序|大事记|timeline|chronolog/i.test(goal)) wants.add('extract_timeline');
+    if (/时间线|时间轴|事件顺序|时间顺序|大事记|timeline|chronolog/i.test(goal))
+      wants.add('extract_timeline');
     if (/矛盾|冲突|不一致|contradict|conflict/i.test(goal)) wants.add('find_contradictions');
     if (texts >= 2 && /交叉|相互印证|互证|核验一致性|cross.check|corroborat/i.test(goal))
       wants.add('cross_check_evidence');
@@ -64,25 +96,50 @@ export function mentionedColumns(goal: string) {
     ),
   ];
 }
-export function aggregateIntent(goal: string, sources: Source[]) {
+const aggregatePatterns = [
+  ['sum', /合计|总和|求和|\bsum\b/i],
+  ['avg', /平均|\b(?:average|mean)\b/i],
+  ['max', /最大|\bmax(?:imum)?\b/i],
+  ['min', /最小|\bmin(?:imum)?\b/i],
+  ['count', /计数|\bcount\b/i],
+] as const;
+
+// Explicit labels bind a number to one operation even in a joint claim.
+export function labeledAggregate(text: string, operation: unknown) {
+  const pattern = aggregatePatterns.find(([name]) => name === operation)?.[1];
+  if (!pattern) return;
+  return new RegExp(
+    '(?:' +
+      pattern.source +
+      ')' +
+      String.raw`(?:值|数)?\s*(?:为|是|等于|[:：=])?\s*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)`,
+    'i',
+  ).exec(text)?.[1];
+}
+
+export function aggregateTargets(goal: string, sources: Source[], analytical = false) {
   const sheets = sources.length === 1 && sources[0]?.sheets;
-  if (!sheets || sheets.length !== 1 || fullRead(goal)) return;
+  if (!sheets || sheets.length !== 1 || fullRead(goal)) return [];
   const named = mentionedColumns(goal);
-  if (!named.length) return;
-  const operations = [
-    ['sum', /合计|总和|求和|\bsum\b/i],
-    ['avg', /平均|\b(?:average|mean)\b/i],
-    ['max', /最大|\bmax(?:imum)?\b/i],
-    ['min', /最小|\bmin(?:imum)?\b/i],
-    ['count', /计数|\bcount\b/i],
-  ] as const;
-  const matches = operations.filter(([, pattern]) => pattern.test(goal));
-  if (matches.length !== 1) return;
+  // In a share request 合计 can be a row label. Only add a separate
+  // aggregate to an analysis when the goal asks for another calculation.
+  if (analytical && !/(?:和|与|及|并|、|同时|分别|再求|再算)/.test(goal)) return [];
+  const question = goal.replace(/(?:占|相对于?)合计的?(?:占比|比例|比重)/g, '');
+  const matches = aggregatePatterns.filter(([, pattern]) => pattern.test(question));
+  if (!matches.length) return [];
   const rows = sheets[0]!.rows;
   const numeric = rows[0]?.cells.flatMap((_, i) =>
     named.includes(column(i)) && rows.some((row, n) => n > 0 && asAmount(row.cells[i])) ? [column(i)] : [],
   );
-  return { aggregate: matches[0]![0], column: numeric?.length === 1 ? numeric[0] : undefined };
+  const shared = parallelColumns(question);
+  return matches.flatMap(([aggregate, pattern]) => {
+    // Bind each operation to its nearest explicit column (B 列总和与 C 列最小值).
+    // A column used solely to group or filter is not the aggregate operand.
+    const before = question.slice(0, question.search(pattern));
+    const explicit = /([a-z]{1,2})\s*列\s*的?\s*$/i.exec(before)?.[1]?.toUpperCase();
+    const columns = shared ?? [explicit ?? (numeric?.length === 1 ? numeric[0] : undefined)];
+    return columns.map((column) => ({ aggregate, column }));
+  });
 }
 
 export const fullRead = (goal: string) =>

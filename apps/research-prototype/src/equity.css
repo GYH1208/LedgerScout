@@ -5,3 +5,17 @@
 .eq-more-sessions{display:block;margin:4px auto 10px;min-height:38px}
 .eq-earlier{display:flex;margin:0 auto 20px}
 @media(prefers-reduced-motion:reduce){.eq-pulse{animation:none}.eq-main{scroll-behavior:auto}}
+
+.eq-candidate-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(163px,1fr));min-width:0;flex-basis:420px;gap:14px}
+.eq-candidate-metrics span{font-size:11px;color:#656570;min-width:0;overflow-wrap:anywhere}
+.eq-candidate-metrics b{font-size:13px;color:#24242a;font-weight:550;font-variant-numeric:tabular-nums}
+.eq-candidate-metrics small{display:block;font-size:10px;line-height:1.45;margin-top:3px}
+.eq-filter-builder select,.eq-filter-builder input{min-width:0}
+@media (max-width:760px){
+  .eq-filter-builder{grid-template-columns:64px minmax(90px,1fr) auto}
+  .eq-filter-builder select:first-child{grid-column:1 / -1}
+  .eq-filter-builder button{grid-column:auto}
+  .eq-candidate-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px;flex-basis:100%}
+  .eq-candidate-metrics b{font-size:12px}
+  .eq-sort select{max-width:100%}
+}

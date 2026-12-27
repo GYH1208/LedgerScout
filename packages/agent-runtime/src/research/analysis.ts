@@ -23,7 +23,7 @@ function item(description: string, parameters: ReturnType<typeof shape>, table =
 }
 const definitions = {
   calculate_metrics: item(
-    '按行计算百分数。默认首行数据为基期、末行为本期，行号含表头。跨列比较时才传baseColumn，默认取本期行。同比yoy、月环比mom、季环比qoq默认按A列期间，年数据用yoy；占比share=本期/基期；复合增长cagr需periods期数。',
+    '按行计算百分数。默认首行数据为基期、末行为本期，行号含表头。跨列比较时才传baseColumn，默认取本期行。同比yoy、月环比mom、季环比qoq请省略baseRow，按timeColumn（默认A列）自动匹配上年同期、上月或上季；占比share=本期/基期；复合增长cagr需periods期数。',
     shape(
       {
         ...common,
@@ -32,6 +32,7 @@ const definitions = {
         currentRow: num,
         baseColumn: col,
         timeColumn: col,
+        labelColumn: col,
         periods: num,
       },
       ['column', 'metric'],

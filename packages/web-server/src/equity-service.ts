@@ -136,8 +136,9 @@ export function createEquityService(options: EquityServiceOptions) {
       return {
         status: 200,
         value: safe({
-          configured: c,
+          configured: { twelveData: c.twelveData, fmp: c.fmp, sec: c.sec, deepseek: c.deepseek },
           capabilities: {
+            ...c.modelSettings,
             market: c.twelveData,
             research: c.deepseek && ((c.fmp && c.sec) || companies.length > 0),
             secReports: c.sec,
@@ -227,13 +228,16 @@ export function createEquityService(options: EquityServiceOptions) {
     if (path === '/screen') {
       only(body, ['filters', 'sortBy', 'descending']);
       try {
-        const companies = await store.companies(),
-          filters = validateFilters(body.filters);
+        const filters = validateFilters(body.filters);
         if (
           (body.sortBy !== undefined && typeof body.sortBy !== 'string') ||
           (body.descending !== undefined && typeof body.descending !== 'boolean')
         )
           fail(400, '无效排序条件');
+        const symbols = store.pool().symbols;
+        const entries = await Promise.all(symbols.map(symbol => store.companyEntry(symbol)));
+        const companies = entries.flatMap(entry => entry ? [entry.snapshot] : []);
+        const ids = new Map(entries.flatMap(entry => entry ? [[entry.snapshot.security.symbol,entry.id] as const] : []));
         const benchmark = store
           .marketSeries()
           .find((series) => series.symbol === 'SPY' && series.source === TWELVE_PRICE_SOURCE);
@@ -242,11 +246,11 @@ export function createEquityService(options: EquityServiceOptions) {
           descending: body.descending as boolean | undefined,
           benchmark,
         });
-        const missing = store.pool().symbols.filter((s) => !companies.some((c) => c.security.symbol === s));
-        result.total = store.pool().symbols.length;
+        const missing = symbols.filter((s) => !ids.has(s));
+        result.total = symbols.length;
         result.missing += missing.length;
         result.excluded.push(...missing.map((symbol) => ({ symbol, reason: '尚未取得并核验本机数据' })));
-        for (const match of result.matches) match.snapshotId = store.companyRef(match.symbol);
+        for (const match of result.matches) match.snapshotId = ids.get(match.symbol);
         return { status: 200, value: safe(result) };
       } catch (error) {
         if (error instanceof EquityHttpError) throw error;

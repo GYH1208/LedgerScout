@@ -103,10 +103,11 @@ test('verification never sends a suggested search until explicitly granted', asy
   await client.runObservation('a', api.observationRun(input));
   const body = JSON.parse(calls[0].body);
   assert.equal('web' in body, false);
-  assert.deepEqual(body, { mode: 'verify', expectedVersion: 2, notes: [input.notes[0]] });
+  assert.deepEqual(body, { mode: 'verify', expectedVersion: 2, strategy: 'single', notes: [input.notes[0]] });
   const run = api.observationRun({ ...input, notes: [], symbols: ['A', 'B'], webGranted: true });
   assert.deepEqual(run, {
     mode: 'verify',
+    strategy: 'single',
     expectedVersion: 2,
     symbols: ['A', 'B'],
     web: { provider: 'brave', query: input.query },
@@ -130,6 +131,30 @@ test('verification never sends a suggested search until explicitly granted', asy
     () => api.observationRun({ ...input, notes: [{ title: '', text: '一段\r\n \r\n'.repeat(65) }] }),
     /64/
   );
+});
+
+test('deep analysis and one prior quote require a selection, only the citation is sent', () => {
+  const input = { mode: 'verify', expectedVersion: 1, notes: [{ title: '', text: '实际新增费用。' }] };
+  const baseline = { quote: '没有新增费用。', passageId: 'p:0', number: 3, offset: 45, title: '旧账单' };
+  const normal = api.observationRun(input);
+  assert.equal(normal.strategy, 'single');
+  assert.equal('baseline' in normal, false);
+  assert.equal('rerun' in normal, false);
+  assert.deepEqual(api.observationRun({ ...input, strategy: 'roles', baseline }), {
+    ...normal, strategy: 'roles', baseline: { quote: baseline.quote, passageId: baseline.passageId },
+  });
+  assert.equal('baseline' in api.observationRun({ ...input, expectedVersion: 0, baseline }), false);
+  assert.throws(() => api.observationRun({ ...input, strategy: 'other' }), /验证方式/);
+});
+
+test('a check-in schedules a new date without making a decision', async () => {
+  const { client, calls } = recordingClient();
+  const check = { expectedVersion: 2, nextCheck: '2027-03-01', resolvedGaps: ['核对付款情况。'] };
+  await client.checkObservation('a/b', check);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/equity/discovery/observations/a%2Fb/checks');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].body), check);
 });
 
 test('confirmation, rejection and prefill keep the selected observation and job independent of a scan', async () => {

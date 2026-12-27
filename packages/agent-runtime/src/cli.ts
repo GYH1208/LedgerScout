@@ -28,7 +28,8 @@ async function main() {
   const config = loadRuntimeConfig();
   secrets = [config.key, config.chain.alchemyKey, config.chain.etherscanKey].filter(Boolean);
   if (configOnly) {
-    console.log(JSON.stringify({ provider: 'deepseek', model: config.model, deepseekKeyPresent: Boolean(config.key),
+    console.log(JSON.stringify({ provider: 'deepseek', model: config.model, thinking: config.thinking,
+      reasoningEffort: config.reasoningEffort, maxOutputTokens: config.maxOutputTokens, deepseekKeyPresent: Boolean(config.key),
       alchemyKeyPresent: Boolean(config.chain.alchemyKey), etherscanKeyPresent: Boolean(config.chain.etherscanKey),
       proxyPresent: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY), envProxyEnabled: process.env.NODE_USE_ENV_PROXY === '1' }));
     return;
@@ -36,7 +37,9 @@ async function main() {
   const request = config.chain.alchemyKey && isDirectBalanceQuestion(words.join(' '))
     ? async () => { throw Error('Direct balance lookup does not use a model'); }
     : createDeepSeekRequest(config);
-  const tokenizer = existsSync(join(tokenizerDirectory, 'ready.json')) ? createLocalTokenCounter({ model: config.model }) : undefined;
+  const tokenizer = existsSync(join(tokenizerDirectory, 'ready.json')) ? createLocalTokenCounter({
+    model: config.model, thinking: config.thinking, reasoningEffort: config.reasoningEffort,
+  }) : undefined;
   async function run(input: string) {
     const controller = new AbortController();
     const interrupt = () => controller.abort(new Error('User cancelled'));

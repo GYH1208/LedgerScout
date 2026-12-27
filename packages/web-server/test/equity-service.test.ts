@@ -228,3 +228,27 @@ test('cancel/restart/resume freezes peer authorization and counts, and consumed 
     await assert.rejects(service.route('POST','/resume',{sessionId:parent.sessionId,runId:parent.runId},new URLSearchParams()),/不可恢复|已恢复/);
   }finally{await service.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('summary reports the selected thinking mode without exposing its key or hiding other providers on configuration errors', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'equity-model-'));
+  let thinking: boolean | undefined = true;
+  const key = 'offline-provider-sensitive';
+  const service = createEquityService({
+    directory: dir, config: () => ({ ...config(dir), fmpKey: 'test-company-key' }),
+    modelConfig: () => {
+      if (thinking === undefined) throw Error('Invalid model setting');
+      return { key, thinking, model: 'deepseek-flash', outputDirectory: dir, chain: {} as never };
+    },
+  });
+  t.after(async () => { await service.close(); await rm(dir, { recursive: true, force: true }); });
+  for (thinking of [true, false, undefined]) {
+    const {value} = await service.route('GET', '/state', {}, new URLSearchParams('view=summary'));
+    const state = value as { configured: { fmp: boolean; deepseek: boolean }; capabilities: { thinking?: boolean; reasoningEffort?: string; maxOutputTokens?: number } };
+    assert.equal(state.configured.fmp, true);
+    assert.equal(state.configured.deepseek, thinking !== undefined);
+    assert.equal(state.capabilities.thinking, thinking);
+    assert.equal(state.capabilities.reasoningEffort, thinking ? 'high' : undefined);
+    assert.equal(state.capabilities.maxOutputTokens, thinking === undefined ? undefined : thinking ? 16_384 : 2000);
+    assert.ok(!JSON.stringify(value).includes(key));
+  }
+});

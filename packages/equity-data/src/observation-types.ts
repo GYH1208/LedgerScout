@@ -6,6 +6,8 @@ export type ExploreInput = {
   observationId: string;
   expectedVersion: number;
   mode: 'frame' | 'verify';
+  strategy?: 'single' | 'roles';
+  baseline?: Ref;
   notes: TextNote[];
   web?: WebGrant;
   priorJobId?: string;
@@ -33,6 +35,18 @@ export type Passage = {
   chunkId?: string;
 };
 export type Ref = { passageId: string; quote: string };
+export type Comparison = {
+  direction: 'supports' | 'weakens' | 'flat' | 'not-comparable' | 'insufficient';
+  reason: string;
+  previous?: Ref;
+  current?: Ref;
+};
+export type ObservationCheck = {
+  version: number;
+  nextCheck: string;
+  checkedAt: string;
+  resolvedGaps: string[];
+};
 export type Finding = {
   id: string;
   attribution: 'issuer' | 'customer' | 'other' | 'unknown';
@@ -43,6 +57,10 @@ export type Role = 'industry' | 'business' | 'challenge';
 export type RoleResult = { role: Role; findings: Finding[]; hypothesis: string; gaps: string[] };
 export type Brief = {
   decision: 'hypothesis' | 'investigate' | 'defer';
+  claim?: string;
+  reviewNote?: string;
+  signalWarning?: string;
+  calculation?: { label: string; expression: string; refs: Ref[] };
   focus: string;
   alternative: string;
   rationale: string;
@@ -53,7 +71,9 @@ export type Brief = {
   suggestedQueries?: { buyer: string; seller: string };
 };
 export type ExploreState = {
-  stage: 'frame' | 'collect' | Role | 'synthesis' | 'done';
+  stage: 'frame' | 'collect' | 'single' | Role | 'synthesis' | 'done';
+  comparison?: Comparison;
+  context?: Ref[];
   passages: Passage[];
   roles: Partial<Record<Role, RoleResult>>;
   brief?: Brief;
@@ -125,8 +145,17 @@ export function parseSignal(raw: unknown): Signal {
   return Object.fromEntries(keys.map((k) => [k, requiredText(data[k], 500)])) as Signal;
 }
 export function parseExplore(value: unknown): ExploreInput {
-  const data = fields(value, ['observationId', 'expectedVersion', 'mode', 'notes', 'web', 'priorJobId']);
-  const { observationId, expectedVersion, mode, web, priorJobId } = data;
+  const data = fields(value, [
+    'observationId',
+    'expectedVersion',
+    'mode',
+    'notes',
+    'web',
+    'priorJobId',
+    'strategy',
+    'baseline',
+  ]);
+  const { observationId, expectedVersion, mode, web, priorJobId, strategy } = data;
   if (
     typeof observationId !== 'string' ||
     !/^obs_[a-zA-Z0-9_-]{1,80}$/.test(observationId) ||
@@ -135,14 +164,21 @@ export function parseExplore(value: unknown): ExploreInput {
     expectedVersion < 0 ||
     !['frame', 'verify'].includes(String(mode)) ||
     typeof mode !== 'string' ||
+    (strategy !== undefined && strategy !== 'single' && strategy !== 'roles') ||
     (priorJobId !== undefined &&
       (typeof priorJobId !== 'string' || !/^j_[a-zA-Z0-9_-]{1,90}$/.test(priorJobId))) ||
     (web !== undefined && !validGrant(web))
   )
     throw Error('Invalid observation input');
   const notes = parseNotes(data.notes);
-  if (mode === 'frame' && (notes.length || web || expectedVersion || priorJobId))
+  if (mode === 'frame' && (notes.length || web || expectedVersion || priorJobId || strategy))
     throw Error('Invalid frame inputs');
+  let baseline: Ref | undefined;
+  if (data.baseline !== undefined) {
+    if (mode !== 'verify' || !priorJobId || !expectedVersion) throw Error('Invalid observation baseline');
+    const ref = fields(data.baseline, ['passageId', 'quote']);
+    baseline = { passageId: requiredText(ref.passageId, 200), quote: requiredText(ref.quote, 1000) };
+  }
   return {
     observationId,
     expectedVersion,
@@ -150,5 +186,7 @@ export function parseExplore(value: unknown): ExploreInput {
     notes,
     ...(web ? { web } : {}),
     ...(priorJobId ? { priorJobId } : {}),
+    ...(strategy ? { strategy } : {}),
+    ...(baseline ? { baseline } : {}),
   };
 }

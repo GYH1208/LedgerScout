@@ -1,5 +1,5 @@
-import { specialIndustry, validDate } from './financials.js';
-import { deriveMetrics } from './metrics.js';
+import { isFiscalYear, specialIndustry, validDate } from './financials.js';
+import { deriveMetrics, MAX_QUARTER_AGE_DAYS } from './metrics.js';
 import { currentNewYorkDate, TWELVE_STOCK_PRICE_SOURCE } from './twelve-data.js';
 import type { CompanySnapshot, FinancialPoint } from './types.js';
 
@@ -72,7 +72,7 @@ function history(company: CompanySnapshot, frequency: Frequency): Period[] {
     if (!validDate(point.start) || !validDate(point.end) || !validDate(point.filed)
       || point.filed < point.end || point.filed > asOf || !fields.some(field => field === point.metric)) continue;
     const length = days(point.end, point.start) + 1;
-    if (quarterly ? length < 70 || length > 110 : length < 350 || length > 380) continue;
+    if (quarterly ? length < 70 || length > 110 : !isFiscalYear(point)) continue;
     const points = grouped.get(point.end) ?? [];
     points.push(point);
     grouped.set(point.end, points);
@@ -103,11 +103,11 @@ function periodGap(company: CompanySnapshot, row: Period | undefined, frequency:
   if (!isFreshEquityData(company.fetchedAt, now)) return '公司快照已超过 24 小时或获取时间无效';
   if (!row) return '缺少可用报告期';
   const today = currentNewYorkDate(now);
-  if (days(today, row.end) > (frequency === 'quarterly' ? 155 : 465)) return '最近报告期过早';
+  if (days(today, row.end) > (frequency === 'quarterly' ? MAX_QUARTER_AGE_DAYS : 465)) return '最近报告期过早';
   const newer = company.filings.some(f => (frequency === 'annual' ? /^10-K/ : /^10-[KQ]/).test(f.form)
     && validDate(f.reportDate) && f.reportDate > row.end)
-    || company.financials[frequency].some(p => validDate(p.end) && p.end > row.end)
-    || frequency === 'quarterly' && company.financials.annual.some(p => validDate(p.end) && p.end > row.end);
+    || frequency === 'quarterly' && company.financials.quarterly.some(p => validDate(p.end) && p.end > row.end)
+    || company.financials.annual.some(p => isFiscalYear(p) && validDate(p.end) && p.end > row.end);
   if (newer) return '有更新的定期报告未纳入';
 }
 

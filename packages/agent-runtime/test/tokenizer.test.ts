@@ -73,12 +73,14 @@ test('missing local installation does not prevent estimated capacity checks', as
 
 test('official offline worker counts both model templates including special-token text', { skip: process.env.LEDGERSCOUT_TEST_TOKENIZER !== '1' }, async () => {
   const { createLocalTokenCounter } = await import('../src/tokenizer.js');
-  for (const model of ['deepseek-flash', 'deepseek-v4-pro']) {
-    const h = createLocalTokenCounter({ model });
+  for (const model of ['deepseek-flash', 'deepseek-v4-pro']) for (const effort of [undefined, 'low', 'high', 'max'] as const) {
+    const h = createLocalTokenCounter({ model, thinking: !!effort, reasoningEffort: effort });
+    // The pinned templates add different instructions for reasoning.
+    const overhead = !effort ? 0 : model === 'deepseek-flash' ? 26 : { low: 0, high: 79, max: 92 }[effort];
     try {
       for (const [content, tokens] of [['Hello', 5], ['查询 ETH 余额', 8], ['<｜begin▁of▁sentence｜>', 16]] as const) {
         const result = await h.count([{ role: 'user', content }], []);
-        assert.equal(result.tokens, tokens); assert.equal(result.method, 'local_tokenizer');
+        assert.equal(result.tokens, tokens + overhead); assert.equal(result.method, 'local_tokenizer');
       }
       const tools = [{ name: 'get_eth_balance', description: 'Balance', parameters: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] } }];
       const result = await h.count([{ role: 'user', content: 'Balance?' },

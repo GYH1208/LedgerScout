@@ -4,9 +4,11 @@ import { ArrowClockwise, ArrowRight, CaretDown, Paperclip, Plus } from '@phospho
 import { observationRun } from './discovery-api.js';
 import {
   CHANGES,
+  EvidenceComparison,
   Gaps,
   JOB_STATUS,
   JobDetails,
+  JobReferences,
   ObservationBrief,
   observationTime,
   RoleResults,
@@ -125,8 +127,11 @@ function RunningJob({ job, selected, choose, cancel, pending }) {
 const runErrors = {
   INVALID_FRAME: '模型生成的拆解未通过校验，观察原话已保存在本机。',
   INVALID_REFERENCE: '模型返回的引文与本轮原文不符，相关判断未被采用。',
+  INVALID_MODEL_TRUNCATED: '模型回复超过本轮长度上限，未采用不完整的结论。已完成的分析可以继续使用。',
   INVALID_MODEL_JSON: '模型没有按要求返回可读取的结果，本阶段未完成。',
   INVALID_ROLE_RESULT: '本阶段的分析未通过校验，已保留之前完成的分析。',
+  INVALID_COMPARISON: '新旧材料无法支持模型给出的变化方向，请核对原句与期间。',
+  INVALID_BASELINE: '未能核实上版引文，请重新打开观察后选择。',
   INVALID_SYNTHESIS: '综合判断未通过校验，已保留各方分析供核对。',
   INVALID_PRIOR: '上次确认的判断与本轮记录不符，请重新打开观察。',
   INVALID_PASSAGES: '原文片段未通过校验，请检查材料后重新验证。',
@@ -142,6 +147,8 @@ function runError(job) {
   if (job.status === 'cancelled') return '本轮已取消，观察原话和已完成的阶段仍保留在本机。';
   if (job.status === 'interrupted') return '本机服务重启后任务中断，已保存的进度仍然保留。';
   if (job.status === 'exhausted') return '本轮已达到请求次数或时长上限，已保留完成的阶段。';
+  if (job.strategy === 'single' && job.error === 'INVALID_SYNTHESIS')
+    return '本轮结果未通过校验，观察原话和材料已保存在本机。';
   if (runErrors[job.error]) return runErrors[job.error];
   if (job.error?.startsWith('INVALID_')) return '本阶段的材料或结果未通过校验，请检查原文和授权范围。';
   return '本阶段未能完成，已保留观察原话和现有进度。请检查服务连接后重试。';
@@ -153,6 +160,7 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
   const recorded = detail.decisions.find((d) => d.jobId === job.id);
   const canResume = job.resumable && !job.resumedBy;
   const stopped = ['cancelled', 'interrupted', 'failed', 'exhausted'].includes(job.status);
+  const stage = STAGES[job.explore.stage] ?? '观察研究';
   return (
     <section className="ob-result" aria-label="本轮观察研究">
       {recorded && (
@@ -165,11 +173,23 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
           复核 v{previous.version} · {CHANGES[change]}
         </p>
       )}
+      <EvidenceComparison
+        previous={previous}
+        previousJob={detail.jobs.find((j) => j.id === previous?.jobId)}
+        job={job}
+        onOpen={onOpen}
+      />
       {brief && (
         <>
-          <ObservationBrief brief={brief} roles={job.explore.roles} onOpen={(ref) => onOpen(job.id, ref)} />
+          <ObservationBrief job={job} onOpen={(ref) => onOpen(job.id, ref)} />
           {job.status === 'partial' && <p className="eq-warning">本轮只完成部分验证，确认前请查看缺口。</p>}
-          <DraftComparison previous={previous} jobs={detail.jobs} job={job} onOpen={onOpen} />
+          <DraftComparison
+            previous={previous}
+            jobs={detail.jobs}
+            checks={detail.checks}
+            job={job}
+            onOpen={onOpen}
+          />
           <DraftDecision detail={detail} job={job} busy={busy} decide={decide} />
         </>
       )}
@@ -177,7 +197,7 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
         <div role="status" className="ob-outcome">
           <h2>
             {stopped
-              ? `观察研究 · ${JOB_STATUS[job.status]}`
+              ? `${job.explore.stage === 'done' ? '本机保存' : stage} · ${JOB_STATUS[job.status]}`
               : outcome === 'unchanged'
               ? '没有新增证据'
               : outcome === 'insufficient'
@@ -185,6 +205,13 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
               : `观察研究 · ${JOB_STATUS[job.status]}`}
           </h2>
           {outcome === 'unchanged' && <p>本轮原文与上次确认时相同，保留原判断。</p>}
+          {outcome === 'insufficient' && job.explore.context?.length > 0 && (
+            <div className="ob-review-note">
+              <strong>相关披露</strong>
+              <p>这些原文仅供了解背景，尚不能直接验证这条判断。</p>
+              <JobReferences job={job} onOpen={onOpen} />
+            </div>
+          )}
           {outcome === 'insufficient' && <p>请补充带有日期和比较口径的原始披露、合同条款或客户结算记录。</p>}
           {(outcome === 'unchanged' || outcome === 'insufficient') && job.counts.modelRequests === 0 && (
             <p>本轮未调用模型。</p>
@@ -194,19 +221,19 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
               {runError(job)}
             </p>
           )}
-          <Gaps items={job.gaps} />
           {canResume && (
             <div className="ob-actions">
-              <button className="eq-button" disabled={busy} onClick={resume}>
+              <button className="eq-primary" disabled={busy} onClick={resume}>
                 显式恢复此任务
               </button>
               <span className="ob-muted">
                 {job.explore.stage === 'done'
                   ? '仅完成本机保存，不会再次调用模型或检索。'
-                  : '沿用原授权、材料和剩余预算，可能产生费用。'}
+                  : `从「${stage}」继续，沿用原授权、材料和剩余预算，可能产生费用。无需重新粘贴。`}
               </span>
             </div>
           )}
+          <Gaps items={job.gaps} />
         </div>
       )}
       <RoleResults job={job} onOpen={onOpen} />
@@ -252,7 +279,8 @@ export default function ObservationWorkspace({
   const [error, setError] = useState('');
   const [draft, setDraft] = useState(null);
   const [editing, setEditing] = useState(false);
-  const [materials, setMaterials] = useState(false);
+  const [materials, setMaterials] = useState(null);
+  const [reused, setReused] = useState(null);
   const [past, setPast] = useState(null);
   const alive = useRef(false);
   const input = useRef(null);
@@ -289,6 +317,7 @@ export default function ObservationWorkspace({
   const question = value.trim();
   const saved = original && question === original.question;
   const expectedVersion = saved ? original.version : 0;
+  const priorJob = expectedVersion ? jobs.find((j) => j.id === current.versions.at(-1)?.jobId) : null;
   const configured = Boolean(state.configured?.deepseek);
   const canRun = Boolean(question) && configured && !busy;
   const initialized = !observationId || current;
@@ -298,7 +327,8 @@ export default function ObservationWorkspace({
     setDraft(null);
     setEditing(false);
     setError('');
-    setMaterials(false);
+    setMaterials(null);
+    setReused(null);
     setPast(null);
     if (id !== observationId) setDetail(null);
     else if (id) reload();
@@ -328,8 +358,9 @@ export default function ObservationWorkspace({
     if (ok && alive.current) {
       setDraft(null);
       setEditing(false);
-      setMaterials(false);
-      setPast(null);
+      setMaterials(null);
+      setPast(ok.reused ? ok.jobId : null);
+      setReused(ok.reused ? { jobId: ok.jobId, body } : null);
       onSelect(record.id);
     }
     // Creation and a run are separate requests. Even if the second fails,
@@ -345,8 +376,17 @@ export default function ObservationWorkspace({
         ...(edit ? { edit } : {}),
       })
     );
+    if (result && alive.current) {
+      if (decision === 'accept') setReused(null);
+      onSelect(observationId);
+    }
+    reload();
+  }
+  async function check(body) {
+    const result = await action(() => api.checkObservation(observationId, body), '已记录检查，原判断版本不变。');
     if (result && alive.current) onSelect(observationId);
     reload();
+    return result;
   }
   async function prefill(symbol) {
     const data = await action(() => api.prefillObservation(observationId, job.id, symbol));
@@ -358,14 +398,22 @@ export default function ObservationWorkspace({
     if (result && alive.current) {
       setDraft(null);
       setEditing(false);
-      setMaterials(false);
+      setMaterials(null);
+      setReused(null);
       setPast(null);
       onSelect(observationId);
       reload();
     }
   }
   const verificationToggle = (
-    <button className="ob-toggle" aria-expanded={materials} onClick={() => setMaterials(!materials)}>
+    <button
+      className="ob-toggle"
+      aria-expanded={materials === 'open'}
+      onClick={() => {
+        setMaterials(materials === 'open' ? 'collapsed' : 'open');
+        setReused(null);
+      }}
+    >
       <Paperclip size={18} aria-hidden="true" />
       用材料验证
       <CaretDown size={14} aria-hidden="true" />
@@ -406,12 +454,12 @@ export default function ObservationWorkspace({
       {initialized && (
         <>
           {compose ? (
-            <div className={`ob-composer ${!job ? 'ob-home' : ''}`}>
+            <div className={`ob-composer ${materials === 'open' ? 'ob-verifying' : !job ? 'ob-home' : ''}`}>
               <h1>你最近注意到什么变化？</h1>
               <p className="ob-intro">从一句观察出发，看看谁会受益、还有什么解释、下一步查什么。</p>
               <div className="ob-input">
                 <textarea
-                  rows={3}
+                  rows={materials === 'open' ? 2 : 3}
                   aria-label="我的观察"
                   maxLength={4000}
                   placeholder="写下你看到的变化，不必先选股票…"
@@ -421,7 +469,7 @@ export default function ObservationWorkspace({
                   onChange={(e) => setDraft(e.target.value)}
                 />
                 <div className="ob-row">
-                  <span className="ob-muted">{value.length} / 4000</span>
+                  {verificationToggle}
                   <div className="ob-actions">
                     <button
                       className="eq-button"
@@ -441,22 +489,22 @@ export default function ObservationWorkspace({
                   </div>
                 </div>
               </div>
-              <p className="ob-hint" role="status">
-                {saved ? '已保存至本机。' : original ? '改动原话将另存为新观察。' : '只记下来会保存到本机。'}
-                {!configured
-                  ? '尚未配置 DeepSeek，配置后可拆解与验证。'
-                  : expectedVersion
-                  ? '已确认判断，请补充材料复核。'
-                  : '先拆解仅将观察发给模型，调用 1 次，可能产生费用。'}
-              </p>
-              <div className="ob-row">
-                {verificationToggle}
+              <div className="ob-row ob-hint">
+                <p role="status">
+                  {saved ? '已保存至本机。' : original ? '改动原话将另存为新观察。' : '只记下来会保存到本机。'}
+                  {!configured
+                    ? '尚未配置 DeepSeek，配置后可拆解与验证。'
+                    : expectedVersion
+                    ? '已确认判断，请补充材料复核。'
+                    : '先拆解仅将观察发给模型，调用 1 次，可能产生费用。'}
+                </p>
+                <span>{value.length} / 4000</span>
                 {editing && (
                   <button
                     className="eq-link"
                     onClick={() => {
                       setEditing(false);
-                      setMaterials(false);
+                      setMaterials(null);
                       setDraft(null);
                     }}
                   >
@@ -474,7 +522,8 @@ export default function ObservationWorkspace({
                     className="eq-link"
                     onClick={() => {
                       setEditing(true);
-                      setMaterials(false);
+                      setMaterials(null);
+                      setReused(null);
                       requestAnimationFrame(() => input.current?.focus());
                     }}
                   >
@@ -483,26 +532,52 @@ export default function ObservationWorkspace({
                   {verificationToggle}
                 </div>
               </div>
-              <ObservationReview
-                key={observationId + original.version}
-                versions={current.versions}
-                jobs={jobs}
-                onOpen={onOpen}
-              />
             </>
           )}
           {materials && (
             <ObservationMaterials
+              key={expectedVersion}
+              open={materials === 'open'}
               companies={state.companies ?? []}
               busy={busy}
               ready={Boolean(question) && configured}
               expectedVersion={expectedVersion}
+              priorJob={priorJob}
               suggestions={saved ? job?.explore.brief?.suggestedQueries : null}
               verify={submit}
             />
           )}
+          {!compose && (
+            <ObservationReview
+              key={observationId + original.version}
+              versions={current.versions}
+              jobs={jobs}
+              checks={current.checks}
+              check={check}
+              busy={busy}
+              onOpen={onOpen}
+            />
+          )}
           {job && saved && !editing && (
             <>
+              {reused?.jobId === job.id && reused.body.expectedVersion === expectedVersion && (
+                <div className="ob-reused ob-row" role="status">
+                  <div>
+                    <strong>相同材料和设置已验证，已打开原结果。</strong>
+                    <p className="ob-muted">
+                      本次未调用模型。重新验证会再次发送相同内容，预计调用模型
+                      {reused.body.strategy === 'roles' ? ' 4 次' : ' 1 次'}，可能产生费用。
+                    </p>
+                  </div>
+                  <button
+                    className="eq-button"
+                    disabled={!canRun}
+                    onClick={() => submit({ ...reused.body, rerun: true })}
+                  >
+                    重新验证
+                  </button>
+                </div>
+              )}
               {jobs.length > 1 && (
                 <div className="ob-job-choice">
                   <label>
@@ -513,7 +588,8 @@ export default function ObservationWorkspace({
                       value={job.id}
                       onChange={(e) => {
                         setPast(e.target.value);
-                        setMaterials(false);
+                        setMaterials(null);
+                        setReused(null);
                         onSelect(observationId);
                       }}
                     >

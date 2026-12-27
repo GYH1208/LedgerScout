@@ -18,7 +18,7 @@ import { isFlowAnalysisRequest, compactFlowContext } from './flow-context.js';
 import { extractEnsTargets, referenceEns, ensHeader } from './ens.js';
 import { extractTokenTargets } from './token-targets.js';
 
-import { defaultLimits } from './limits.js';
+import { defaultLimits, modelBudget } from './limits.js';
 export { defaultLimits } from './limits.js';
 type Limits = typeof defaultLimits;
 export type RunResult = { sessionId: string; runId: string; directory: string; status: RunStatus; answer: string;
@@ -58,7 +58,7 @@ export async function runAgent(options: Options): Promise<RunResult> {
 }
 
 async function execute(options: Options, sessionId: string, recovery?: Awaited<ReturnType<typeof CheckpointStore.load>>): Promise<RunResult> {
-  const limits = { ...defaultLimits, ...options.limits };
+  const limits = { ...defaultLimits, ...modelBudget(options.request, options.limits), ...options.limits };
   for (const [name, value] of Object.entries(limits)) {
     if (!Number.isSafeInteger(value) || value < 1 || value > defaultLimits[name as keyof Limits]) throw new Error(`Invalid runtime limit: ${name}`);
   }

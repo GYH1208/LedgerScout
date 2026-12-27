@@ -81,3 +81,16 @@ export function analysisRows(e) {
     ];
   });
 }
+
+const label = {
+  user_text: '用户提供文本',
+  pdf: 'PDF',
+  txt: 'TXT',
+  markdown: 'Markdown',
+  docx: 'DOCX',
+  csv: 'CSV',
+  xlsx: 'XLSX',
+};
+export function sourceLabel(source) {
+  return source?.pageSnapshot ? '网页正文' : source?.web ? '网页摘录' : label[source?.kind] ?? '研究材料';
+}

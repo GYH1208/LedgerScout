@@ -4,6 +4,7 @@ import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join, relative, isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { pinnedProfile } from './equity-profile.js';
+import { rebuildFinancials } from './equity-financials.js';
 import type { CompanySnapshot, MarketSnapshot, PriceSeries, SourceRef, ScreenFilter } from '../../equity-data/src/types.js';
 
 export type EquityCounts = {modelRequests:number;toolCalls:number;dataHttpRequests:number;elapsedMs:number};
@@ -33,6 +34,7 @@ const hash=(body:string)=>createHash('sha256').update(body).digest('hex');
 export class EquityStore {
   private db:DatabaseSync;
   private readonly evidenceDirectory:string;
+  private readonly companyReads = new Map<string, Promise<{ id: string; snapshot: CompanySnapshot }>>();
   constructor(readonly base:string) {
     mkdirSync(base,{recursive:true,mode:0o700});
     this.evidenceDirectory=join(base,'equity','evidence');
@@ -168,17 +170,18 @@ export class EquityStore {
     const prior=this.job(job.id);if(!prior||prior.sessionId!==job.sessionId||prior.runId!==job.runId||job.researchDomain!=='us-equity'||job.symbol!==prior.symbol)throw Error('Equity result identity mismatch');
     this.db.prepare('UPDATE equity_jobs SET body=? WHERE id=?').run(JSON.stringify(job),job.id);
   }
-  async evidence(symbol:string,source:string,data:unknown):Promise<SourceRef> {
-    const id=`q_${randomUUID()}`,fetchedAt=new Date().toISOString();
+  async evidence(symbol:string,source:string,data:unknown,fetchedAt=new Date().toISOString()):Promise<SourceRef> {
+    const id=`q_${randomUUID()}`;
     const body=JSON.stringify({queryId:id,researchDomain:'us-equity',symbol,source,fetchedAt,data});
     if(Buffer.byteLength(body)>34_000_000)throw Error('Evidence too large');
     await writeFile(join(this.evidenceDirectory,`${id}.json`),body,{flag:'wx',mode:0o600});
     const ref={id,source,fetchedAt,hash:hash(body)};
     this.db.prepare('INSERT INTO equity_evidence VALUES(?,?,?,?,?)').run(id,symbol,source,fetchedAt,ref.hash);return ref;
   }
-  async readEvidence(id:string):Promise<{queryId:string;symbol:string;source:string;fetchedAt:string;data:any}> {
+  async readEvidence(id:string,pinned?:SourceRef):Promise<{queryId:string;symbol:string;source:string;fetchedAt:string;data:any}> {
     if(!identity(id,'q'))throw Error('Invalid evidence identity');
     const ref=this.db.prepare('SELECT * FROM equity_evidence WHERE id=?').get(id);if(!ref)throw Error('Evidence not registered');
+    if(pinned && (pinned.id!==id || pinned.hash!==ref.hash || pinned.source!==ref.source || pinned.fetchedAt!==ref.fetched_at))throw Error('Pinned evidence mismatch');
     const path=join(this.evidenceDirectory,`${id}.json`),stat=await lstat(path);
     if(!stat.isFile()||stat.isSymbolicLink()||stat.size>34_000_000)throw Error('Unsafe evidence file');
     const actual=await realpath(path),root=await realpath(this.base),rel=relative(root,actual);
@@ -186,7 +189,7 @@ export class EquityStore {
     // Reject directory junctions/symlinks even if they resolve to another registered file.
     for(const component of [join(this.base,'equity'),this.evidenceDirectory])if((await lstat(component)).isSymbolicLink())throw Error('Unsafe evidence directory');
     const body=await readFile(path,'utf8');if(hash(body)!==ref.hash)throw Error('Evidence hash changed');
-    const value=JSON.parse(body);if(value.queryId!==id||value.researchDomain!=='us-equity'||value.symbol!==ref.symbol)throw Error('Evidence identity mismatch');return value;
+    const value=JSON.parse(body);if(value.queryId!==id||value.researchDomain!=='us-equity'||value.symbol!==ref.symbol||value.source!==ref.source||value.fetchedAt!==ref.fetched_at)throw Error('Evidence identity mismatch');return value;
   }
   async saveCompany(snapshot:CompanySnapshot):Promise<string>{
     const ref=await this.evidence(snapshot.security.symbol,'SEC / FMP normalized snapshot',snapshot);
@@ -200,7 +203,35 @@ export class EquityStore {
     return ref.id;
   }
   companyRef(symbol:string):string|undefined{return this.db.prepare('SELECT evidence_id FROM equity_cache WHERE symbol=?').get(symbol)?.evidence_id as string|undefined;}
-  async company(symbol:string):Promise<CompanySnapshot|undefined>{const id=this.companyRef(symbol);return id?(await this.readEvidence(id)).data:undefined;}
+  private async readCompany(symbol: string, id: string) {
+    const proof = await this.readEvidence(id);
+    const previous: CompanySnapshot = proof.data;
+    if (proof.source !== 'SEC / FMP normalized snapshot' || proof.symbol !== symbol || previous.security.symbol !== symbol)
+      throw Error('Company cache identity mismatch');
+    const financials = previous.financials;
+    const ref = previous.sourceRefs.filter(r => r.source.startsWith('sec:api/xbrl/companyfacts/')).at(-1);
+    // Older price-only records do not need a financial migration. A snapshot
+    // carrying normalized SEC facts must retain the corresponding raw proof.
+    if (financials.version === 2 || (!ref && ![...financials.annual, ...financials.quarterly].some(p => p.derivedFrom?.length)))
+      return { id, snapshot: previous };
+    const snapshot = await rebuildFinancials(this, previous, ref);
+    // Historical queries keep their original proof. A concurrent explicit refresh
+    // must not be overwritten by a migration using an older captured reference.
+    const next = await this.evidence(symbol, proof.source, snapshot, previous.fetchedAt);
+    this.db.prepare('UPDATE equity_cache SET evidence_id=? WHERE symbol=? AND evidence_id=?').run(next.id, symbol, id);
+    return { id: next.id, snapshot };
+  }
+  async companyEntry(symbol: string) {
+    const id = this.companyRef(symbol);
+    if (!id) return;
+    const key = symbol + '/' + id;
+    const pending = this.companyReads.get(key);
+    if (pending) return pending;
+    const read = this.readCompany(symbol, id);
+    this.companyReads.set(key, read);
+    try { return await read; } finally { this.companyReads.delete(key); }
+  }
+  async company(symbol:string):Promise<CompanySnapshot|undefined>{return (await this.companyEntry(symbol))?.snapshot;}
   async companies():Promise<CompanySnapshot[]>{const symbols=this.pool().symbols;const rows=await Promise.all(symbols.map(symbol=>this.company(symbol)));return rows.filter((v):v is CompanySnapshot=>Boolean(v));}
   checkpoint(state:EquityCheckpoint){const body=JSON.stringify(state);this.db.prepare('INSERT INTO equity_checkpoints(run_id,body,hash) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET body=excluded.body,hash=excluded.hash').run(state.runId,body,hash(body));}
   loadCheckpoint(runId:string):EquityCheckpoint|undefined {

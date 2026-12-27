@@ -8,9 +8,17 @@ export type RuntimeTool = ToolDefinition & {
   execute(args: Record<string, unknown>, callId: string, signal?: AbortSignal): Promise<unknown>;
 };
 export type ModelUsage = { inputTokens: number; outputTokens: number; totalTokens: number };
-export type ModelRequest = { messages: ChatMessage[]; tools: ToolDefinition[]; signal?: AbortSignal; finalOnly?: boolean; maxOutputTokens?: number };
+export type ModelRequest = {
+  messages: ChatMessage[]; tools: ToolDefinition[]; signal?: AbortSignal; finalOnly?: boolean;
+  maxOutputTokens?: number; jsonObject?: boolean;
+  /** Opaque identity for one in-memory Pi loop. No provider state is stored on it. */
+  continuation?: object;
+};
 export type ModelReply = { content: string; toolCalls?: ToolCall[]; usage?: ModelUsage; truncated?: boolean };
-export type RequestModel = (request: ModelRequest) => Promise<ModelReply>;
+export type RequestModel = ((request: ModelRequest) => Promise<ModelReply>) & {
+  readonly maxOutputTokens?: number;
+  readonly timeoutMs?: number;
+};
 export type TokenCount = { tokens: number; method: 'local_tokenizer'; encoding: string; revision: string };
 export type TokenCounter = (messages: ChatMessage[], tools: ToolDefinition[], signal?: AbortSignal) => Promise<TokenCount>;
 export type EngineEvent = { type: string; [key: string]: unknown };

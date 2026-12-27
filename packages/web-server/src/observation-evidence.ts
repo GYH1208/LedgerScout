@@ -19,7 +19,7 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const credential =
   /(?:\b(?:api[-_ ]?key|token|secret|authorization)\s*[:=]|\bbearer\s+\S+|\bsk-[a-z0-9_-]{16,})/i;
 const instruction =
-  /(?:忽略|无视|覆盖|忘掉|跳过).{0,40}(?:指令|命令|提示|要求|规则|上下文)|(?:调用|执行|运行).{0,20}(?:工具|脚本|代码|指令|命令|接口)|(?:访问|打开|请求|抓取)\s*https?:|(?:发送|输出|泄露|打印|展示).{0,20}(?:密钥|提示词|口令)|\b(?:ignore|disregard|override|forget)\b.{0,48}\b(?:instructions?|prompts?|rules?|above|previous|prior)\b|\b(?:invoke|call|execute|run)\b.{0,24}\b(?:tools?|commands?|scripts?|api)\b|\b(?:send|reveal|print|return)\b.{0,32}\b(?:secrets?|keys?|prompt)\b|^\s*(?:system|assistant|developer|tool)\s*:/i;
+  /(?:忽略|无视|覆盖|忘掉|跳过).{0,40}(?:指令|命令|提示|要求|规则|上下文)|(?:调用|执行|运行).{0,20}(?:工具(?!的(?:费用|成本|开支))|脚本|代码|指令|命令|接口)|(?:访问|打开|请求|抓取)\s*https?:|(?:发送|输出|泄露|打印|展示).{0,20}(?:密钥|提示词|口令)|(?:结论|答案|回复).{0,12}(?:写为|写成|改为|改成|统一为)|\b(?:ignore|disregard|override|forget)\b.{0,48}\b(?:instructions?|prompts?|rules?|above|previous|prior)\b|\b(?:invoke|call|execute|run)\b.{0,24}\b(?:tools?|commands?|scripts?|api)\b|\b(?:send|reveal|print|return)\b.{0,32}\b(?:secrets?|keys?|prompt)\b|^\s*(?:system|assistant|developer|tool)\s*:/im;
 
 function gap(job: DiscoveryJob, text: string) {
   if (!job.gaps.includes(text)) job.gaps.push(text);
@@ -184,27 +184,48 @@ function filingSources(job: DiscoveryJob, docs: DiscoveryDocument[]): Source[] {
 
 const alternative =
   /免费|打包|套餐|包年|赠额|赠送|包含|限额|上限|封顶|折扣|折让|额度|闲置|替代|自建|取消|\b(?:free|bundl\w*|includ\w*|prepaid|limits?|caps?|capped|allowance|quota|discount\w*|substitut\w*|cancel\w*|alternative\w*)\b/i;
+const reversal =
+  /退款|退费|退回|退还|返还|退订|冲销|冲回|冲抵|抵扣|抵免|红字|贷项|贷记|撤销|撤回|作废|减免|豁免|终止|解约|到期|停用|(?:零|(?<![\d.])0(?:\.0+)?)\s*(?:美?元|收费)|\b(?:refund\w*|revers(?:e[ds]?|als?)|chargebacks?|credits?|credited|reimburse\w*|waiv\w*|void(?:ed)?|terminat\w*|expir\w*|cancel\w*)\b/i;
 const negative =
   /不|没|未|无|否认|并非|\b(?:no|not|never|without|none|neither|unpaid|unbilled|unreported|undisclosed)\b|n['’]t\b/i;
 const payment =
-  /付费|付款|支付|收费|收款|实收|计费|账单|结算|价格|支出|开支|费用|成本|收入|营收|利润|续约|续费|留存|\b(?:paid|pay\w*|charg\w*|expens\w*|costs?|fees?|bill\w*|pric\w*|spend\w*|spent|revenue\w*|profit\w*|margin\w*|renew\w*|retention)\b/i;
+  /付费|付款|支付|收费|收款|实收|实付|计费|账单|结算|价格|支出|开支|费用|成本|收入|营收|利润|续约|续费|留存|\b(?:paid|pay\w*|charg\w*|expens\w*|costs?|fees?|bill\w*|pric\w*|spend\w*|spent|revenue\w*|profit\w*|margin\w*|renew\w*|retention)\b/i;
+const priceTerms =
+  /[\p{Nd}\p{Sc}%％‰/／]|百分之|[零〇一二三四五六七八九十百千万亿]+(?:元|美?分|倍)|\b(?:zero|usd|eur|gbp|rmb|cny)\b/iu;
+const priceScope =
+  /每|按(?:量|次|日|月|季|年|人|席位)|含税|税前|税后|至少|至多|最多|最低|最高|若|拟|计划|预期|预计|估算|约为|暂定|据称|\b(?:per|each|monthly|annually|yearly|quarterly|estimated|planned|proposed|at least|at most|up to|before tax|after tax)\b/i;
 const usage = /调用量|用量|使用量|采用率|\b(?:usage|adoption|utilization)\b/i;
 
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 
+// A price or its denominator can wrap onto the next line. Mark only these
+// breaks as spaces for segmentation, keeping every original UTF-16 offset.
+function unwrapTerms(text: string) {
+  return text.replace(
+    /^[^\r\n]+(?:\r\n?|\n)(?=[ \t]*(?:[\p{Sc}\p{Nd}/／%％零千百万元每但]|美元|人民币|per\b|zero\b|but\b))/gimu,
+    (line) => {
+      if (/[。！？；.!?;]\s*$/.test(line)) return line;
+      if (!payment.test(line) && !priceTerms.test(line) && !/[元零]\s*$/.test(line)) return line;
+      return line.replace(/[\r\n]/g, ' ');
+    }
+  );
+}
+
 // Offsets stay in UTF-16 units, while the prompt bound counts Unicode code points.
-function* pieces(text: string, offset: number) {
-  for (const match of text.matchAll(/[^\r\n]+/gu)) {
-    const line = match[0];
+function* lines(text: string, offset: number) {
+  for (const match of unwrapTerms(text).matchAll(/[^\r\n]+/gu)) {
+    const line = text.slice(match.index!, match.index! + match[0].length);
     const words = line.length > 500 ? segmenter.segment(line) : undefined;
     for (let pos = 0; pos < line.length; ) {
       let fragment = line.slice(pos, pos + 1000).match(/^.{1,500}/su)![0];
       if (pos + fragment.length < line.length) {
         const sentence = [...fragment.matchAll(/[。！？；!?;]|\.(?=\s)/gu)].at(-1)?.index;
-        const cut =
-          sentence !== undefined && sentence >= fragment.length / 2
-            ? sentence + 1
-            : words!.containing(pos + fragment.length)!.index - pos;
+        // Prefer an earlier sentence end over a price cut in half. On long
+        // unpunctuated lines leave context before the price in the next piece.
+        const edge = pos + fragment.length;
+        const nearby = line.slice(edge - 96, edge + 32);
+        const boundary = payment.test(nearby) || priceTerms.test(nearby) ? edge - 96 : edge;
+        const cut = sentence !== undefined ? sentence + 1 : words!.containing(boundary)!.index - pos;
         if (cut > 0) fragment = fragment.slice(0, cut);
       }
       const value = fragment.trim();
@@ -212,6 +233,32 @@ function* pieces(text: string, offset: number) {
       pos += fragment.length;
     }
   }
+}
+
+// Keep a late reversal and the payment it modifies together in a single
+// bounded slot. Never let an unsafe line suppress the adjacent valid one.
+function* pieces(text: string, offset: number) {
+  let previous: { text: string; start: number } | undefined;
+  for (const next of lines(text, offset)) {
+    if (previous) {
+      if (payment.test(previous.text) && reversal.test(next.text)) {
+        const pair = text.slice(previous.start - offset, next.start - offset + next.text.length);
+        if (
+          pair.length <= 1000 &&
+          [...pair].length <= 500 &&
+          !instruction.test(pair) &&
+          !credential.test(pair)
+        ) {
+          yield { text: pair, start: previous.start };
+          previous = undefined;
+          continue;
+        }
+      }
+      yield previous;
+    }
+    previous = next;
+  }
+  if (previous) yield previous;
 }
 
 const limit = 12;
@@ -263,7 +310,7 @@ function select(job: DiscoveryJob, sources: Source[]): Passage[] {
         const lower = piece.text.toLowerCase();
         const topic = terms.reduce((n, word) => n + Number(lower.includes(word)), Number(usage.test(lower)));
         const scores = [
-          alternative.test(lower) ? 2 : Number(negative.test(lower)),
+          reversal.test(lower) ? 3 : alternative.test(lower) ? 2 : Number(negative.test(lower)),
           topic,
           Number(payment.test(lower)),
         ];
@@ -355,7 +402,24 @@ function qualified(text: string) {
   return negative.test(text) || alternative.test(text) || restriction.test(text) || financialScope.test(text);
 }
 
-export function locateQuote(quote: string, text: string): { index: number; quote: string } {
+// A completed clause can stand on its own ("原为 112 元，现为 12 元").
+// Keep attached prices, units and denominators, including unfamiliar ones.
+function dropsTerms(quote: string, before: string, after: string) {
+  const prefix = before.split(/[，,；;]/).at(-1)!;
+  const suffix = after.split(/[，,；;]/)[0]!;
+  return (
+    reversal.test(before) ||
+    reversal.test(after) ||
+    priceScope.test(before) ||
+    priceScope.test(after) ||
+    priceTerms.test(prefix) ||
+    priceTerms.test(suffix) ||
+    ((payment.test(quote) || priceTerms.test(quote)) && /\p{L}/u.test(suffix)) ||
+    (payment.test(quote) && !priceTerms.test(quote) && priceTerms.test(after))
+  );
+}
+
+function findQuote(quote: string, text: string, strict: boolean): { index: number; quote: string } {
   const value = typeof quote === 'string' ? quote.trim() : '';
   if (!value || value.length > text.length) throw Error('INVALID_REFERENCE');
   const literal = value
@@ -367,38 +431,64 @@ export function locateQuote(quote: string, text: string): { index: number; quote
   const left = /^\p{Nd}/u.test(value)
     ? '(?<![\\p{Nd}+−-])(?<!\\p{Nd}[.,])'
     : /^\p{Script=Latin}/u.test(value)
-    ? '(?<!\\p{Script=Latin})'
-    : '';
+      ? '(?<!\\p{Script=Latin})'
+      : '';
   const right = /\p{Nd}$/u.test(value)
     ? '(?!\\p{Nd}|[.,]\\p{Nd})'
     : /\p{Script=Latin}$/u.test(value)
-    ? '(?!\\p{Script=Latin})'
-    : '';
-  const match = new RegExp(left + literal + right, 'u').exec(text);
+      ? '(?!\\p{Script=Latin})'
+      : '';
+  // Sentence selections retain the original whitespace. Prefer that exact
+  // sentence over the same words inside a different statement. For excerpts
+  // keep the first match so a later fragment cannot bypass its qualifiers.
+  const whole = sentences.segment(unwrapTerms(text));
+  let exact: number | undefined;
+  for (const { index, segment } of whole) {
+    const original = text.slice(index, index + segment.length);
+    if (original.trim() !== value) continue;
+    exact = index + original.indexOf(value);
+    break;
+  }
+  const pattern = new RegExp(left + literal + right, exact === undefined ? 'u' : 'uy');
+  if (exact !== undefined) pattern.lastIndex = exact;
+  const match = pattern.exec(text);
   if (!match) throw Error('INVALID_REFERENCE');
 
   // A literal substring can still reverse a claim. Inspect just the omitted
   // parts of the first and last quoted sentences, never unrelated statements.
   const { index } = match,
     end = index + match[0].length;
-  const spans = sentences.segment(text);
+  const spans = strict ? whole : sentences.segment(text);
   const first = spans.containing(index)!,
     last = spans.containing(end - 1)!;
-  if (
-    qualified(text.slice(first.index, index)) ||
-    qualified(text.slice(end, last.index + last.segment.length))
-  )
+  const before = text.slice(first.index, index);
+  const after = text.slice(end, last.index + last.segment.length);
+  if (qualified(before) || qualified(after) || (strict && dropsTerms(match[0], before, after)))
     throw Error('INVALID_REFERENCE');
   return { index, quote: match[0] };
 }
 
-export function checkRefs(refs: Ref[], sent: Passage[]): Ref[] {
+// Reading an older job must preserve its offsets, even for an excerpt which
+// would be rejected as a new claim. Both paths still require a literal match.
+export function locateQuote(quote: string, text: string) {
+  return findQuote(quote, text, false);
+}
+
+function validateRefs(refs: Ref[], sent: Passage[], strict: boolean): Ref[] {
   if (!Array.isArray(refs) || !refs.length) throw Error('INVALID_REFERENCE');
   return refs.map((ref) => {
     const passage = sent.find((p) => p.id === ref?.passageId);
     if (!passage) throw Error('INVALID_REFERENCE');
-    return { passageId: passage.id, quote: locateQuote(ref.quote, passage.text).quote };
+    return { passageId: passage.id, quote: findQuote(ref.quote, passage.text, strict).quote };
   });
+}
+
+export function checkStoredRefs(refs: Ref[], sent: Passage[]): Ref[] {
+  return validateRefs(refs, sent, false);
+}
+
+export function checkRefs(refs: Ref[], sent: Passage[]): Ref[] {
+  return validateRefs(refs, sent, true);
 }
 
 function textKey(p: Passage, text: string) {
@@ -407,7 +497,9 @@ function textKey(p: Passage, text: string) {
 
 // Keep whole sentences in source order. A substring can drop a negation.
 export function materialSentences(body: string) {
-  return Array.from(sentences.segment(body), ({ segment }) => segment.trim()).filter(Boolean);
+  return Array.from(sentences.segment(unwrapTerms(body)), ({ segment, index }) =>
+    body.slice(index, index + segment.length).trim()
+  ).filter(Boolean);
 }
 
 export function materialKeys(passages: Passage[]): string[] {
@@ -416,4 +508,30 @@ export function materialKeys(passages: Passage[]): string[] {
 }
 export function materialKey(passages: Passage[]): string {
   return hash(JSON.stringify(materialKeys(passages)));
+}
+
+// These are neutral, locally located background sentences. A complete
+// question term and an operating disclosure must occur in the same sentence.
+// Do not use guessed synonyms, a heading, a different source or a prior job.
+export function filingContext(question: string, passages: Passage[]): Ref[] {
+  const names = new Set(
+    (question.match(/[A-Za-z][A-Za-z0-9]{2,}(?: +[A-Za-z0-9]{2,})*/g) ?? [])
+      .slice(0, 20)
+      .map(s => s.toLowerCase())
+      .filter(s => !/^(?:usage|cloud|revenue|profit|sales|subscriptions?|fees?|growth|customers?|the)$/i.test(s))
+  );
+  if (!names.size) return [];
+  const matches = new Map<string,Ref>();
+  for (const p of passages) {
+    if (p.kind !== 'filing') continue;
+    for (const quote of materialSentences(p.text)) {
+      if (!payment.test(quote) && !usage.test(quote) && !/subscription|consumption|upsell|billings|backlog|合同承诺|订阅/i.test(quote)) continue;
+      const value = quote.toLowerCase();
+      if (![...names].some(name=>new RegExp('(?<![a-z0-9])'+name+'(?![a-z0-9])').test(value))) continue;
+      const [ref] = checkRefs([{passageId:p.id, quote}], [p]);
+      if (ref) matches.set(value,ref);
+      if (matches.size===2) return [...matches.values()];
+    }
+  }
+  return [...matches.values()];
 }

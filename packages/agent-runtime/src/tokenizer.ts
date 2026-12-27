@@ -1,13 +1,14 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { toDeepSeekPayload, workspaceRoot } from './model.js';
+import { toDeepSeekPayload, workspaceRoot, type ReasoningEffort } from './model.js';
 import type { TokenCount, TokenCounter } from './types.js';
 
 export const tokenizerRevision = '935817c66f5d6e64838f419692545f06787e485f';
 export const tokenizerDirectory = join(workspaceRoot, '.runtime', 'tokenizer');
 export function createLocalTokenCounter(options: {
-  model: string; python?: string; assetsDirectory?: string; workerPath?: string; timeoutMs?: number;
+  model: string; thinking?: boolean; reasoningEffort?: ReasoningEffort;
+  python?: string; assetsDirectory?: string; workerPath?: string; timeoutMs?: number;
 }): { count: TokenCounter; close: () => void } {
   const encoding = options.model === 'deepseek-flash' ? 'v41' : options.model === 'deepseek-v4-pro' ? 'v4' : undefined;
   if (!encoding) throw new Error('Unsupported tokenizer model');
@@ -52,7 +53,8 @@ export function createLocalTokenCounter(options: {
     signal?.throwIfAborted();
     if (disabled) throw new Error('Local tokenizer unavailable');
     const id = ++sequence;
-    const line = JSON.stringify({ id, payload: toDeepSeekPayload({ messages, tools }, options.model) }) + '\n';
+    const payload = toDeepSeekPayload({ messages, tools }, options.model, undefined, options.thinking, undefined, options.reasoningEffort);
+    const line = JSON.stringify({ id, payload }) + '\n';
     if (Buffer.byteLength(line, 'utf8') > 262144) throw new Error('Tokenizer input too large');
     if (!child) start();
     return new Promise<TokenCount>((resolve, reject) => {

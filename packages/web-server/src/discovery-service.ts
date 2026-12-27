@@ -87,7 +87,7 @@ export function createDiscoveryService(options:Options){
         await runObservation({
           job,signal:controller.signal,secrets:privateValues!,save:persist,
           request,reader:researchWeb(options.search??{},privateValues!),
-          prior:store.observations.version(input.observationId,input.expectedVersion),
+          prior:store.observations.effectiveVersion(input.observationId,input.expectedVersion),
           previous:input.priorJobId?store.job(input.priorJobId):undefined,
           documents:async()=>{
             const docs:DiscoveryDocument[]=[];
@@ -153,10 +153,10 @@ export function createDiscoveryService(options:Options){
       if(valid)verified++;if(valid&&hasAI){withEvidence++;m.themes.forEach(t=>themes.add(t));}
       companies.push({symbol:m.symbol,name:c?.security.name??m.name,themes:m.themes,verification:valid?'verified':'pending',snapshotId:equity.companyRef(m.symbol),fetchedAt:c?.fetchedAt,documents:available.map(({text,sections,chunks,...metadata})=>metadata)});
     }
-    const jobs=store.jobs({companiesOnly:true}).map(j=>({...projection(j),resumable:canResume(j)}));
+    const jobs=store.jobs({companiesOnly:true}).map(j=>({...projection(j,store),resumable:canResume(j)}));
     const lightThesis=(t:ReturnType<DiscoveryStore['thesis']>)=>t?{...t,companies:t.companies.map(({snapshot,...c})=>c)}:undefined;
     const warning=unavailable.length?`${unavailable.join('、')} 的本机缓存缺失或未通过校验，已从可用材料中移除。请检查公司缓存。仍可查看观察和使用其他材料。`:undefined;
-    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2,warning},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
+    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2,warning},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job,store):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
   }
   async function route(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams):Promise<{status:number;value:unknown}>{
     if(closed)fail(503,'发现研究服务正在关闭');
@@ -172,7 +172,7 @@ export function createDiscoveryService(options:Options){
     const thesisMatch=/^\/theses\/([a-zA-Z0-9_-]{1,100})$/.exec(path);
     if(method==='GET'&&thesisMatch){const latest=store.thesis(thesisMatch[1]!);if(!latest)fail(404,'未找到研究观点');return{status:200,value:safe({versions:Array.from({length:latest.version},(_,i)=>{const t=store.thesis(latest.id,i+1)!;const {companies,...rest}=t;return rest;})})};}
     const jobMatch=/^\/jobs\/([a-zA-Z0-9_-]{1,100})$/.exec(path);
-    if(method==='GET'&&jobMatch){const j=store.job(jobMatch[1]!);if(!j)fail(404,'未找到发现任务');return{status:200,value:safe({...projection(j),resumable:canResume(j)})};}
+    if(method==='GET'&&jobMatch){const j=store.job(jobMatch[1]!);if(!j)fail(404,'未找到发现任务');return{status:200,value:safe({...projection(j,store),resumable:canResume(j)})};}
     if(method!=='POST')fail(404,'发现接口不存在');
     if(path==='/cancel'){only(body,['jobId']);const requested=Boolean(active&&active.job.id===body.jobId);if(requested)active!.controller.abort();return{status:200,value:{requested}};}
     if(active||options.externalBusy?.())fail(409,'已有研究或更新执行中');
@@ -201,7 +201,7 @@ export function createDiscoveryService(options:Options){
     if(path==='/handoff'){
       only(body,['jobId','opportunityId','symbol']);const job=typeof body.jobId==='string'?store.job(body.jobId):undefined,opp=job?.opportunities.find(o=>o.id===body.opportunityId);
       if(!job||!opp||typeof body.symbol!=='string'||!opp.candidates.some(c=>c.symbol===body.symbol))fail(400,'候选公司必须来自已保存的主题机会');
-      return{status:200,value:safe({symbol:body.symbol,question:`围绕AI应用主题「${opp.title}」研究${body.symbol}：${opp.mechanism}。重点验证：${opp.checks.join('；')}。说明支持、反对与数据缺口，区分公司整体经营与AI业务贡献。`,discoveryContext:{jobId:job.id,opportunityId:opp.id,symbol:body.symbol}})};
+      return{status:200,value:safe({symbol:body.symbol,question:`围绕AI应用主题「${opp.title}」仅研究 ${body.symbol}。主题假设为「${opp.mechanism}」。从以下问题中核对本公司相关项「${opp.checks.join('；')}」。其他公司仅列为证据缺口，不作比较。说明支持与反对证据，区分公司整体经营与AI业务贡献。`,discoveryContext:{jobId:job.id,opportunityId:opp.id,symbol:body.symbol}})};
     }
     if(path==='/theses'){
       only(body,['input','expectedVersion']);const input=validateThesis(body.input),source=store.job(input.sourceJobId);
@@ -251,12 +251,22 @@ export function createDiscoveryService(options:Options){
       fail(500,'发现记录读取或保存未完成，请保留本机原始资料');
     }finally{if(protectedRequest)accepting=false;}
   }
-  return{route:guarded,get busy(){return Boolean(active)||accepting;},get activeJob(){return active?safe(projection(active.job)):undefined;},wait:async()=>{await active?.task;},close:async()=>{closed=true;active?.controller.abort();await active?.task;store.close();},
+  return{route:guarded,get busy(){return Boolean(active)||accepting;},get activeJob(){return active?safe(projection(active.job,store)):undefined;},wait:async()=>{await active?.task;},close:async()=>{closed=true;active?.controller.abort();await active?.task;store.close();},
     context:async(value:unknown,symbol:string)=>{
       const v=value as {jobId?:string;opportunityId?:string;symbol?:string};if(!v||v.symbol!==symbol||typeof v.jobId!=='string')fail(400,'主题背景与股票不匹配');
       const j=store.job(v.jobId),o=j?.opportunities.find(x=>x.id===v.opportunityId);if(!j||!o||!o.candidates.some(c=>c.symbol===symbol))fail(400,'主题背景未经授权');
       const company=j.input.companies.find(c=>c.symbol===symbol);if(!company)fail(400,'缺少主题原始公司快照');
       const docs=[];for(const id of company.documentIds){const d=await store.document(id);if(d)docs.push(d);}
-      return{jobId:j.id,opportunityId:o.id,company,documents:docs,summary:{title:o.title,mechanism:o.mechanism,checks:o.checks,gaps:[...j.gaps,...o.gaps]}};
+      const chunks = new Map(docs.filter(d => d.symbol === symbol && d.cik === company.snapshot.security.cik)
+        .flatMap(d => d.chunks.map(c => [c.id,c] as const)));
+      // Only pass the selected company's exact original quotes to the evidence reader.
+      const anchors = [...o.opposing,...o.support].flatMap(c => c.citations)
+        .filter(c => c.quote.trim() && chunks.get(c.chunkId)?.text.includes(c.quote));
+      return{jobId:j.id,opportunityId:o.id,company,documents:docs,anchors,summary:{
+        title:o.title,mechanism:o.mechanism,candidate:o.candidates.find(c=>c.symbol===symbol),
+        checks:o.checks,invalidation:o.invalidation,nextCheck:o.nextCheck,
+        gaps:[...o.gaps,...j.gaps.filter(g=>!j.input.companies.some(c=>c.symbol!==symbol&&
+          (g.startsWith(c.symbol+' / ')||g.startsWith(c.symbol+'：'))))],
+      }};
     }};
 }

@@ -31,7 +31,7 @@ import {
   evidenceResultSchema,
   hashText,
 } from './evidence.js';
-import { precise } from './intent.js';
+import { fullRead, precise } from './intent.js';
 import { analysisTools, isDocumentTool, operation } from './analysis.js';
 import { origins, verifyClaims, includeRequestedValues } from './verification.js';
 import { MetricArgumentError } from './statistics.js';
@@ -42,6 +42,7 @@ import { ResearchStore } from './store.js';
 import { analysisReferences, modelView, rollingView, readExcerpts, recentContext, shorterHistory } from './context.js';
 import { readReport } from './report.js';
 import { BudgetController, BudgetError } from './budget.js';
+import { modelBudget } from '../limits.js';
 export type ResearchOptions = {
   input: string;
   depth?: Depth;
@@ -96,7 +97,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
   const saved = options.resumeRunId ? await store.loadCheckpoint(options.resumeRunId) : undefined;
   if (saved && options.depth !== undefined) throw Error('Resuming keeps original research depth');
   const depth = saved ? saved.task.depth : options.depth === undefined ? 'standard' : options.depth;
-  const limits = { ...ceilings(depth), ...options.limits };
+  const limits = { ...ceilings(depth), ...modelBudget(options.request, options.limits), ...options.limits };
   if (saved)
     for (const k of Object.keys(limits) as (keyof BudgetLimits)[])
       limits[k] = Math.min(limits[k], saved.task.limits[k]);
@@ -362,10 +363,12 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       const remaining = limits.maxModelRequests - budget.snapshot().models;
       if (remaining < 1) throw new BudgetError('No model requests remain');
       let aliases: ReadonlyMap<string, string> | undefined;
+      let calculationHint = '';
       const reviewNote =
         '复核草稿：如尚未取证，先调用所需分析工具。仅依据工具返回的记录重新核对数值、判定与引用。引用外层记录id。材料已给出的答案写入claims并引用，不能只放在gaps里。仅在问题仍缺少依据时保留gaps，不猜测。已确认的冲突可如实报告，缺少更正声明本身不妨碍报告冲突。仅返回含claims和gaps的有效JSON对象。';
       let reviewed = cp.messages.some((m) => m.role === 'user' && m.content === reviewNote),
         retry = false;
+      let repairFormat = false;
       const response = await runPi({
         followUp: () => {
           if (!retry) return;
@@ -382,7 +385,8 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         shouldFinalize: () => finalize || budget.mustFinalize(),
         request: async (request) => {
           signal.throwIfAborted();
-          const stageTools = toolsForStage(request.tools, cp);
+          // A malformed draft gets one clean JSON attempt using the same reads.
+          const stageTools = repairFormat ? [] : toolsForStage(request.tools, cp);
           const fit = (messages: ChatMessage[], selected = stageTools) =>
             fitContextAsync(messages, limits.maxContextBytes, {
               tools: selected,
@@ -397,7 +401,11 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
           // Do not let history trimming drop the original goal and evidence on a review turn.
           if (visible.at(-1)?.role === 'user' && visible.at(-1)?.content === reviewNote) {
             visible.pop();
-            visible[0] = { ...visible[0]!, content: visible[0]!.content + reviewNote };
+            // Resume from the tool result instead of asking the provider to continue
+            // an incomplete final answer. The original draft remains in the checkpoint.
+            const draft = visible.at(-1);
+            if ((repairFormat || calculationHint) && draft?.role === 'assistant' && !draft.toolCalls?.length) visible.pop();
+            visible[0] = { ...visible[0]!, content: visible[0]!.content + (calculationHint || reviewNote) };
           }
           let fitted = await fit(visible);
           // Leave room for one more passage before paying for another tool decision.
@@ -485,6 +493,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
               options.request({
                 ...request,
                 tools: compacted ? [] : stageTools,
+                jsonObject: compacted || !stageTools.length,
                 finalOnly: compacted || request.finalOnly,
                 messages: view.messages,
                 signal: callSignal,
@@ -554,9 +563,15 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
             const draft = readReport(reply.content, readIds, material.evidence, aliases);
             const analytic = material.evidence.some((e) => e.calculation && readIds.has(e.id));
             const targeted = analytic || precise(task.goal);
-            if (targeted && !draft) retry = true;
-            else if (targeted && draft) {
+            if (!draft || (!targeted && draft.warnings.some(w => w.includes('引用不完整')))) {
+              retry = true;
+              repairFormat = true;
+            } else if (targeted) {
               const audit = verifyClaims({ ...result, ...draft.report }, readIds);
+              if (audit.unverifiedCalculations.length)
+                calculationHint =
+                  '仍需核实：' + audit.unverifiedCalculations.slice(0, 5).join('、') +
+                  '。已有结果请引用对应记录，计算值取 rows 中的 value。缺少结果请立即调用工具补算。逐项回答原问题，保留已核实的结果和引用。';
               retry =
                 !draft.report.answer ||
                 (audit.checks.length > 0 && draft.warnings.length > 0) ||
@@ -591,7 +606,17 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
         includeRequestedValues(result);
         const cited = new Set(result.citedEvidenceIds);
         const citedSources = new Set(material.evidence.filter((e) => cited.has(e.id)).flatMap(origins));
-        const missing = material.sources.filter((s) => !citedSources.has(s.id));
+        // A narrow follow-up need not cite unrelated attachments. All original
+        // material must still be read to catch corrections or conflicting terms.
+        const focused = recentResearch?.length && !fullRead(task.goal)
+          && /(?:这|那|该|此|上述)(?:笔|份|个)?(?:订单|合同|协议|发票|交易|收款|付款)/.test(task.goal)
+          && !/比较|差异|对比|交叉|核对各|双方|两份|所有|全部|每份|各自|冲突|矛盾|一致/.test(task.goal)
+          && material.evidence.every(e => e.calculation || readIds.has(e.id))
+          && material.evidence.some(e => cited.has(e.id) && !e.calculation
+            && /订单|合同|协议|发票|交易|收款|付款|\b(?:order|contract|agreement|invoice|payment)\b/i.test(e.text));
+        const missing = material.sources.filter((s) => !citedSources.has(s.id) && (!focused ||
+          material.evidence.some(e => e.sourceId === s.id && !e.calculation &&
+            /续订|续费|续约|退款|更正|修订|撤销|作废|变更|取代|付款|收款|服务期|合同|协议|订单|\b(?:renew\w*|amend\w*|cancel\w*|supersed\w*|correct\w*|refund\w*|payment|contract|agreement|order)\b/i.test(e.text))));
         if (missing.length && cited.size)
           result.warnings.push('以下材料缺少有效引用：' + missing.map((s) => s.title).join('、'));
         result.warnings.push(...draft.warnings);

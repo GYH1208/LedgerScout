@@ -156,10 +156,10 @@ test('real offline Pi runs settle persisted model reservations and cancelled wor
   assert.equal(success.status,'partial');assert.ok(success.gaps.some(g=>g.includes('Reliable body sections')));assert.equal(store.job(base.id)!.tokenUsage.totalTokens,30);assert.equal(store.job(base.id)!.reservedMs,0);assert.equal(store.job(base.id)!.tokenUsage.unknownRequests,0);
   const controller=new AbortController(),cancelledJob={...job('dj_cancelled'),input:base.input};store.saveJob(cancelledJob);
   const cancelled=await runDiscoveryTask({job:cancelledJob,documents:symbols=>store.documents(symbols),save:current=>store.saveJob(current),signal:controller.signal,request:async()=>{controller.abort();throw Error('cancelled');}});
-  assert.equal(store.job(cancelled.id)!.status,'cancelled');assert.equal(cancelled.reservedMs,35000);
+  assert.equal(store.job(cancelled.id)!.status,'cancelled');assert.equal(cancelled.reservedMs, 150_000);
   const child={...cancelled,id:'dj_resumed',resumeOf:cancelled.id,status:'loading' as const,counts:{...cancelled.counts,elapsedMs:cancelled.counts.elapsedMs+cancelled.reservedMs},reservedMs:0};store.claimResume(cancelled.id,child);request=0;
   const resumed=await runDiscoveryTask({job:child,documents:symbols=>store.documents(symbols),save:current=>store.saveJob(current),request:reply});
-  assert.equal(resumed.counts.modelRequests,3);assert.equal(resumed.tokenUsage.unknownRequests,1);assert.ok(resumed.counts.elapsedMs>=35000);assert.equal(store.job(cancelled.id)!.resumedBy,child.id);
+  assert.equal(resumed.counts.modelRequests,3);assert.equal(resumed.tokenUsage.unknownRequests,1);assert.ok(resumed.counts.elapsedMs>=150_000);assert.equal(store.job(cancelled.id)!.resumedBy,child.id);
 }));
 
 

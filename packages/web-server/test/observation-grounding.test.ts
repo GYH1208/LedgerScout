@@ -1,0 +1,1172 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
+import type { Signal } from '../../equity-data/src/observation-types.js';
+import { newDiscoveryJob } from '../src/discovery-runtime.js';
+import { runObservation } from '../src/observation-runtime.js';
+import { materialKey } from '../src/observation-evidence.js';
+
+const signal: Signal = {
+  subject: '甲团队的额外计费',
+  basis: '按原合同核对结算单',
+  period: '下次结算时',
+  supports: '新增服务费已实际支付',
+  weakens: '仍在原合同赠额内',
+  ifMissing: '补查付款回单',
+};
+const fact = (inference: string, sentence = 1) => ({
+  attribution: 'customer',
+  inference,
+  refs: [{ passageId: 'p_1', sentence }],
+});
+function answer() {
+  return {
+    decision: 'investigate',
+    focus: '先查合同外实付',
+    claim: '我预计同一团队会继续额外付费。',
+    alternative: '本次可能是临时需求。',
+    rationale: '已见付款记录。',
+    signal: { ...signal },
+    pro: [fact('已有实际付款。')],
+    contra: [] as ReturnType<typeof fact>[],
+    gaps: ['还需下期结算单。'],
+  };
+}
+
+async function review(
+  text: string,
+  data: ReturnType<typeof answer>,
+  { roles = false, filing = false, question = '甲团队有没有新增付款？' } = {}
+) {
+  const job: DiscoveryJob = newDiscoveryJob('explore', {
+    members: [],
+    companies: [],
+    universeVersion: 0,
+    question,
+    explore: {
+      mode: 'verify',
+      strategy: roles ? 'roles' : 'single',
+      observationId: 'obs_review',
+      expectedVersion: 0,
+      notes: [{ title: '甲团队结算记录', text }],
+    },
+  });
+  if (filing) {
+    const passages = [
+      {
+        id: 'p_1',
+        kind: 'filing' as const,
+        text,
+        sourceId: 'd_1',
+        title: '财报',
+        hash: 'fixture',
+        start: 0,
+        fetchedAt: job.createdAt,
+      },
+    ];
+    job.explore = {
+      stage: roles ? 'industry' : 'single',
+      roles: {},
+      passages,
+      materialKey: materialKey(passages),
+      collection: { pages: [], failed: [], frozen: true },
+    };
+  }
+  const forbidden = async () => {
+    throw Error('unexpected data request');
+  };
+  return runObservation({
+    job,
+    save: () => {},
+    secrets: [],
+    documents: async () => [],
+    signal: new AbortController().signal,
+    reader: { search: forbidden, read: forbidden },
+    request: async ({ messages }) => {
+      const { role } = JSON.parse(messages[1]!.content);
+      const result =
+        role === 'single'
+          ? data
+          : role === 'synthesis'
+            ? {
+                ...data,
+                pro: data.pro.map((_, i) => 'business:' + i),
+                contra: data.contra.map((_, i) => 'challenge:' + i),
+              }
+            : {
+                hypothesis: '还需验证付款与续约。',
+                gaps: [],
+                findings: role === 'business' ? data.pro : role === 'challenge' ? data.contra : [],
+              };
+      return { content: JSON.stringify(result) };
+    },
+  });
+}
+
+test('an explicit deferral with empty evidence is a terminal gap, never an invented quote or saved decision', async () => {
+  for (const roles of [false, true]) {
+    const data = { ...answer(), decision: 'defer', pro: [], rationale: '没有直接证据。' };
+    const job = await review('Only combined subscription revenue is reported.', data, {
+      roles,
+      filing: true,
+    });
+    assert.equal(job.status, 'partial', job.error);
+    assert.equal(job.explore?.stage, 'done');
+    assert.equal(job.explore?.outcome, 'insufficient');
+    assert.equal(job.explore?.brief, undefined);
+    assert.deepEqual(
+      Object.values(job.explore!.roles).flatMap((r) => r.findings),
+      []
+    );
+    assert.match(job.gaps.join(''), /原文|付款|账单/);
+    assert.equal(job.resumable, false);
+    assert.equal(job.counts.modelRequests, roles ? 4 : 1);
+    for (const invalid of [{ decision: 'investigate' }, { contra: [fact('虚构句号。', 9)] }]) {
+      const bad = await review(
+        'Only combined subscription revenue is reported.',
+        { ...data, ...invalid },
+        { roles, filing: true }
+      );
+      assert.equal(bad.status, 'failed');
+      assert.equal(bad.explore?.brief, undefined);
+    }
+  }
+});
+
+test('an aggregate revenue driver or pricing model stays traceable without becoming proof of an individual paid renewal', async () => {
+  const text =
+    'Commercial cloud revenue increased due to premium seat upgrades and increased usage-based consumption.';
+  for (const roles of [false, true]) {
+    const data = {
+      ...answer(),
+      pro: [fact('披露将高价席位升级列为商业云收入增长动因，属于已确认收入口径。')],
+    };
+    const job = await review(text, data, { filing: true, roles });
+    assert.equal(job.explore?.brief?.decision, 'defer', job.error);
+    assert.match(job.explore!.brief!.rationale, /实付|续费/);
+    assert.doesNotMatch(JSON.stringify(job.explore?.roles), /属于已确认收入/);
+    assert.equal(job.explore?.roles.business?.findings[0]?.refs[0]?.quote, text);
+    assert.equal(job.counts.modelRequests, roles ? 4 : 1);
+    const factual = await review('Our customers paid additional fees for automation.', answer(), {
+      filing: true,
+      roles,
+    });
+    assert.equal(factual.explore?.brief?.decision, 'investigate');
+    for (const bad of ['产品利润增长。', '客户实际付款 850 元。', '已排除风险。']) {
+      const unsafe = await review(text, { ...answer(), pro: [fact(bad)] }, { filing: true, roles });
+      assert.equal(unsafe.status, 'failed', bad);
+    }
+  }
+});
+
+test('signed claim, not research priority, determines whether independent payment supports the view', async () => {
+  for (const [text, claim, payment, unpaid] of [
+    [
+      '本月用量仍在包年闲置额度内。',
+      '我怀疑当前用量增长未转化为增量支出。',
+      '出现赠额外的增量实付与续约记录',
+      '仍落在包年额度内且无新增合同',
+    ],
+    [
+      '该笔款项随后已全额退款。',
+      '我怀疑本轮只有一次已撤销的付款，尚不足以说明有钱被留下。',
+      '出现未撤销的实际付款凭据',
+      '退款仍生效或无新付款',
+    ],
+    [
+      '结算记录显示上次服务费已全部退回。',
+      '我怀疑这笔款项不构成可验证的持续付费。',
+      '出现未撤销的新实付或确认留存',
+      '再次出现退款或合同终止',
+    ],
+    [
+      '客户服务免费试用。',
+      '我怀疑当前尚无产品增量实付的证据。',
+      '出现未撤销的续约实付可支持持续付费假设',
+      '免费延长或放弃续约可削弱该假设',
+    ],
+    [
+      '确认仓库使用原合同包年额度，仓库没有加付服务费。',
+      '当前只有包年档内的用量变化，尚无证据支持供应商获得增量服务费。',
+      '出现档外新增计费，则支持增量服务费假设',
+      '同一包年档且无新增计费，则削弱该假设',
+    ],
+  ] as const) {
+    const data = {
+      ...answer(),
+      decision: 'defer',
+      claim,
+      rationale: '暂缓确认。',
+      pro: [],
+      contra: [fact('仍需核对结算。')],
+      signal: { ...signal, supports: payment, weakens: unpaid },
+    };
+    const result = (await review(text, data)).explore!.brief!;
+    assert.ok(result, claim);
+    assert.match(result.signal.supports, /包年|退款|免费|退回|撤销|未付款|额度/, claim);
+    assert.match(result.signal.weakens, /计费|实付|实际付款|收款/, claim);
+    assert.doesNotMatch(result.signal.supports, /削弱/);
+    assert.doesNotMatch(result.signal.weakens, /支持/);
+    assert.ok(result.reviewNote);
+  }
+});
+
+test('temporary purchases are a negative recurring-payment hypothesis and need a distinct alternative', async () => {
+  const response = {
+    ...answer(),
+    claim: '我预计这笔实付与临时赶工绑定，后续未必形成重复采购。',
+    alternative: '也可能这笔费用只是赶工时的一次性安排。',
+    signal: {
+      ...signal,
+      supports: '出现独立于赶工的追加实付或续购约定',
+      weakens: '只见赶工付款，无后续加购承诺',
+    },
+  };
+  const result = (await review('客户已为临时追加的服务工时另行实付费用。', response)).explore!.brief!;
+  assert.match(result.signal.supports, /无后续|停止|未再|没有再/);
+  assert.match(result.signal.weakens, /独立|非赶工|常规/);
+  assert.match(result.alternative, /日常|持续|常规|稳定/);
+});
+
+test('unanswered checks and mixed hypotheses cannot be accepted unchanged, even if only scheduling changes', async (t) => {
+  const { observationServer } = await import('./observation-support.js');
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    claim: '我怀疑单客户收入尚未改善。',
+    rationale: '没有新增付款依据。',
+    pro: [],
+    contra: [fact('赠送额度不能证明改善。')],
+    signal: { ...signal, supports: '验证退款后是否有新增实付或续约', weakens: '出现免费替代或新增退款' },
+  };
+  const server = await observationServer(t, async () => ({ content: JSON.stringify(data) }));
+  const path = await server.create('本季单客户收入有改善吗？');
+  const job = await server.run(path, {
+    mode: 'verify',
+    strategy: 'single',
+    expectedVersion: 0,
+    notes: [{ title: '账单', text: '本季用量全部属于免费赠送额度。' }],
+  });
+  const brief = job.explore.brief;
+  assert.match(brief.signalWarning, /支持|方向|结果/);
+  const edit = {
+    view: brief.claim,
+    signal: { ...brief.signal, ifMissing: '暂缓' },
+    nextCheck: '2099-06-18',
+    horizonMonths: 12,
+  };
+  const decision = { jobId: job.id, expectedVersion: 0, decision: 'accept', edit };
+  await server.send(path + '/decisions', decision, 400);
+  edit.signal = {
+    ...edit.signal,
+    supports: '同一客户扣除退款后付款仍持平',
+    weakens: '扣除退款后同口径实付增加',
+  };
+  await server.send(path + '/decisions', decision, 200);
+  assert.equal((await server.get(path)).versions.length, 1);
+});
+
+test('a growth claim must compare amounts and cannot be validated by either of two conflicting renewals', async () => {
+  const data = {
+    ...answer(),
+    claim: '我预计后续季度同口径实付可能继续上升。',
+    signal: { ...signal, supports: '有未撤销的实付', weakens: '合同已终止' },
+  };
+  const job = await review('2026年第一季度甲团队云测服务实付 10 万元。', data, {
+    question: '甲团队云测服务后续季度同口径实付会继续上升吗？',
+  });
+  const result = job.explore!.brief!;
+  assert.match(result.signal.supports, /环比增加|环比上升/);
+  assert.match(result.signal.weakens, /环比减少|环比下降/);
+  assert.match(result.signal.ifMissing, /冲突|最终/);
+  assert.match(result.signal.subject, /甲团队云测服务/);
+});
+
+test('pronoun-only receipt citations include their exact preceding line and an uncited conflict vetoes comparison', async (t) => {
+  const { observationServer } = await import('./observation-support.js');
+  const question = '甲团队云测服务同口径实付下季度会上升吗？';
+  const data = { ...answer(), pro: [fact('这笔款项值得继续跟踪。', 2)] };
+  const server = await observationServer(t, async () => ({ content: JSON.stringify(data) }));
+  const path = await server.create(question);
+  const first = '2026年第一季度甲团队云测服务实付 10 万元。';
+  const second = '2026年第二季度甲团队云测服务实付 13 万元。';
+  const initial = await server.run(path, {
+    mode: 'verify',
+    strategy: 'single',
+    expectedVersion: 0,
+    notes: [{ title: '付费凭据', text: first + '该笔为额外测试费。' }],
+  });
+  const refs = initial.explore.roles.business.findings[0].refs;
+  assert.deepEqual(
+    refs.map((r: { quote: string }) => r.quote),
+    [first, '该笔为额外测试费。']
+  );
+  const edit = {
+    view: '同一服务下季度实付增加',
+    signal: initial.explore.brief.signal,
+    nextCheck: '2099-08-01',
+    horizonMonths: 12,
+  };
+  await server.send(
+    path + '/decisions',
+    { jobId: initial.id, expectedVersion: 0, decision: 'accept', edit },
+    200
+  );
+  const updated = await server.run(path, {
+    mode: 'verify',
+    strategy: 'single',
+    expectedVersion: 1,
+    baseline: { passageId: refs[0].passageId, quote: first },
+    notes: [{ title: '付费凭据', text: second + '该笔为续费实付。' + second.replace('13', '8') }],
+  });
+  const comparison = updated.explore.comparison;
+  assert.equal(comparison?.direction, 'insufficient');
+  assert.match(comparison.reason, /不同|冲突/);
+  assert.equal(comparison.current?.quote, second);
+  assert.equal(comparison.current?.offset, 0);
+  assert.doesNotMatch(updated.explore.brief.rationale, /已增长|已上升/);
+  data.pro.push(fact('另一份结算记录有待核对。', 3));
+  const double = await server.run(path, {
+    mode: 'verify',
+    strategy: 'single',
+    expectedVersion: 1,
+    baseline: { passageId: refs[0].passageId, quote: first },
+    notes: [{ title: '次期两份记录', text: second + '该笔为续费实付。' + second.replace('13', '8') }],
+  });
+  assert.equal(double.explore.comparison.direction, 'insufficient');
+  assert.match(double.explore.comparison.reason, /不同|冲突/);
+  assert.equal(double.explore.comparison.current, undefined);
+});
+
+test('a settlement expressed only as 实付 remains selectable even if it shares no terms with the question', async () => {
+  const job = await review('乙方已实付。', answer(), { question: '新项目有进展吗？' });
+  assert.equal(job.explore?.roles.business?.findings[0]?.refs[0]?.quote, '乙方已实付。');
+});
+
+test('findings and summary cannot transfer a payer, period, price condition or cost status between facts', async () => {
+  for (const [quote, inference, wrong] of [
+    [
+      '客户按年度合同续费并实际付款，单价与去年相同。',
+      '原价续费说明存在未撤销的增量收入。',
+      /存在未撤销的增量收入/,
+    ],
+    ['本季实际人工审核费用尚未结算。', '本季推理费用尚未结算。', /推理费用尚未结算/],
+    ['甲团队本季已实付服务费。', '乙团队下季已实付服务费。', /乙团队|下季已实付/],
+    ['甲医院本月已支付服务费。', '甲医院上月已支付服务费。', /上月已支付/],
+    ['客户转用原有系统的免费功能，未再支付费用。', '说明替代方案能同等满足需求。', /能同等满足需求/],
+    ['本月新增测试分钟已单独结算，客户实际付款。', '测试用量超出席位且被单独计费。', /超出席位/],
+    ['部分采购方已经实际付款。', '付款行为先于任何可观察的节省转化出现。', /先于/],
+  ] as const) {
+    for (const roles of [false, true]) {
+      const job = await review(
+        quote,
+        { ...answer(), pro: [fact(inference)], rationale: inference },
+        { roles }
+      );
+      const state = job.explore!;
+      assert.ok(state.brief, job.error);
+      assert.doesNotMatch(state.roles.business!.findings[0]!.inference, wrong);
+      assert.doesNotMatch(state.brief.rationale, wrong);
+      assert.equal(state.roles.business!.findings[0]!.refs[0]!.quote, quote);
+    }
+  }
+});
+
+test('a contractual promise of one delivery is not evidence of completed performance', async () => {
+  const job = await review('门店已支付设备安装费用，合同约定安装服务一次交付。', {
+    ...answer(),
+    claim: '我怀疑安装费是已确认的一次性收入。',
+    rationale: '有实付且已交付。',
+  });
+  const result = job.explore!.brief!;
+  assert.doesNotMatch(result.rationale, /已交付/);
+  assert.doesNotMatch(result.claim!, /已确认/);
+  assert.match(result.signal.basis, /验收/);
+});
+
+test('receipt alone, also selected against itself, is not independent counterevidence', async () => {
+  for (const roles of [false, true]) {
+    const job = await review(
+      '客户已经续费并实际付款。另一家改用免费服务。',
+      {
+        ...answer(),
+        contra: [fact('客户已实际付款，说明有续约客户。'), fact('另有免费替代。', 2)],
+      },
+      { roles }
+    );
+    assert.deepEqual(job.explore!.brief!.contra, ['challenge:1']);
+    assert.equal(job.explore!.roles.challenge!.findings.length, 2);
+  }
+});
+
+test('a local same-price retention test is not flagged as inverted by the word exit in the success condition', async () => {
+  const job = await review('客户已经续费并实际付款，单价与去年相同。', answer());
+  const brief = job.explore!.brief!;
+  assert.match(brief.signal.supports, /原价/);
+  assert.equal(brief.signalWarning, undefined);
+});
+
+test('a voided contract cannot be revived by invoices or a new agreement alone', async () => {
+  const result = (
+    await review('验收未通过，原账单已经作废。项目实际收款 0 元，合同已经终止。', {
+      ...answer(),
+      decision: 'defer',
+      claim: '我怀疑订单额未形成可确认的服务收入。',
+      rationale: '本项目作废。',
+      pro: [],
+      contra: [fact('验收未通过。'), fact('服务合同已终止。', 2)],
+      signal: { ...signal, supports: '出现已收款的未撤销账单或新合同', weakens: '确认账单作废与合同终止' },
+      alternative: '也许签了另一份合同，所以可以确认收入。',
+    })
+  ).explore!.brief!;
+  assert.match(result.signal.supports, /终止|作废|未付|零/);
+  assert.match(result.signal.weakens, /验收/);
+  assert.match(result.signal.weakens, /实付|收款/);
+  assert.match(result.signal.basis, /新合同/);
+  assert.doesNotMatch(result.alternative, /所以可以确认/);
+});
+
+test('deposit and commercial payment are separate events, and invoicing alone cannot settle the fee', async () => {
+  const result = (
+    await review(
+      '甲方已支付履约保证金至独立托管账户。该款项将全额返还，不抵扣服务费。合同须通过终验后方可执行。',
+      {
+        ...answer(),
+        decision: 'defer',
+        claim: '我怀疑该款项是可退保证金，尚非服务费。',
+        rationale: '尚未确认服务实付。',
+        pro: [],
+        contra: [fact('保证金不算服务费。', 2), fact('终验是前提。', 3)],
+        signal: { ...signal, supports: '出现非保证金服务费实付或开票确认', weakens: '仍只有托管保证金' },
+      }
+    )
+  ).explore!.brief!;
+  assert.match(result.signal.supports, /保证金/);
+  assert.match(result.signal.weakens, /实付/);
+  assert.doesNotMatch(result.signal.weakens, /或开票/);
+  assert.match(result.claim!, /终验/);
+  assert.match(result.signal.basis, /终验/);
+});
+
+test('cost coverage compares settled amounts in the same currency and includes pending expense lines', async () => {
+  const text = '本季海外服务新增实收 20 万美元，对应新增推理费用 40 万元人民币。本季实际审核费用尚未结算。';
+  const data = {
+    ...answer(),
+    claim: '实收能否覆盖相关费用取决于结汇口径。',
+    signal: { ...signal, supports: '已到账并按相同口径结算', weakens: '对应费用超出实收' },
+    contra: [fact('推理费用尚未结算。', 2)],
+  };
+  const job = await review(text, data);
+  const brief = job.explore!.brief!;
+  assert.equal(brief.calculation, undefined);
+  assert.match(brief.signal.supports, /足以|覆盖|不低于/);
+  assert.match(brief.signal.weakens, /不足|低于|超过/);
+  assert.match(brief.signal.basis, /结汇/);
+  assert.match(brief.signal.basis, /审核/);
+  assert.match(brief.signal.basis, /推理/);
+  assert.match(brief.signal.ifMissing, /暂不|不判断/);
+});
+
+test('the expiry of introductory pricing tests regular-price retention, not just another charge', async () => {
+  const result = (
+    await review('部分客户已按月订阅并实际付款。首月享受限时折扣，到期可取消。', {
+      ...answer(),
+      claim: '我预计客户会继续续费。',
+      contra: [fact('首月价格可能不可持续。', 2)],
+    })
+  ).explore!.brief!;
+  assert.match(result.signal.supports, /常价|正常单价/);
+  assert.match(result.signal.weakens, /降价|折扣/);
+  assert.match(result.signal.period, /首月|到期/);
+});
+
+test('net customer spend is measured after reversals rather than by a new order in isolation', async () => {
+  const result = (
+    await review('更正版结算显示点数为免费赠送，原款已全额退回。客户同口径总支出与上季相同。', {
+      ...answer(),
+      decision: 'defer',
+      claim: '我怀疑客户的总支出并未改善。',
+      pro: [],
+      contra: [fact('原付款已撤销。'), fact('支出持平。', 2)],
+      signal: { ...signal, supports: '核查是否新增付费', weakens: '额外退款' },
+    })
+  ).explore!.brief!;
+  assert.match(result.signal.supports, /持平|未增加|不增/);
+  assert.match(result.signal.weakens, /增加|上升/);
+  assert.match(result.signal.basis, /退款/);
+  assert.equal(result.signalWarning, undefined);
+});
+
+test('a check for a different payer is flagged instead of silently swapping evidence across customers', async () => {
+  const result = await review('甲团队本季仍在赠送额度内，未实际付款。', {
+    ...answer(),
+    decision: 'defer',
+    claim: '我预计甲团队尚未形成额外付费。',
+    pro: [],
+    contra: [fact('仍在赠送额度内。')],
+    signal: { ...signal, subject: '乙团队的实际支付', supports: '乙团队已付款', weakens: '乙团队仍在额度内' },
+  });
+  const brief = result.explore!.brief!;
+  assert.match(brief.signalWarning ?? '', /主体|对象/);
+  assert.equal(brief.signal.supports, '乙团队已付款');
+});
+
+test('a claimed payment by the wrong party or in the wrong period cannot remain a fact in the draft', async () => {
+  const wrong = '乙团队上月已付款。';
+  const job = await review('甲团队本月已付款。', {
+    ...answer(),
+    claim: wrong,
+    focus: wrong,
+    alternative: wrong,
+  });
+  assert.doesNotMatch(JSON.stringify(job.explore!.brief), /乙团队上月已付款/);
+  assert.ok(job.explore!.brief?.signalWarning);
+});
+
+test('an old frozen multi-role result keeps its spelling and citations when resumed under tighter premise checks', async () => {
+  const quote = '同一客户已按年度合同续费并实际付款，单价与去年相同。';
+  const job = newDiscoveryJob('explore', {
+    members: [],
+    companies: [],
+    universeVersion: 0,
+    question: '合同会续费吗？',
+    explore: {
+      mode: 'verify',
+      strategy: 'roles',
+      observationId: 'obs_old',
+      expectedVersion: 0,
+      notes: [{ title: '账单', text: quote }],
+    },
+  });
+  const passages = [
+    {
+      kind: 'note' as const,
+      id: 'p_1',
+      title: '账单',
+      text: quote,
+      sourceId: 'note_1',
+      hash: 'fixture',
+      start: 0,
+      fetchedAt: job.createdAt,
+    },
+  ];
+  const old = {
+    role: 'business' as const,
+    hypothesis: '核实续费',
+    gaps: [],
+    findings: [
+      {
+        id: 'business:0',
+        attribution: 'customer' as const,
+        inference: '续费说明存在增量收入。',
+        refs: [{ passageId: 'p_1', quote }],
+      },
+    ],
+  };
+  job.explore = {
+    stage: 'synthesis',
+    outcome: undefined,
+    collection: { pages: [], failed: [], frozen: true },
+    passages,
+    materialKey: materialKey(passages),
+    roles: {
+      industry: { role: 'industry', hypothesis: '待查', gaps: [], findings: [] },
+      challenge: { role: 'challenge', hypothesis: '待查', gaps: [], findings: [] },
+      business: structuredClone(old),
+    },
+  };
+  const blocked = async () => {
+    throw Error('unexpected request');
+  };
+  await runObservation({
+    job,
+    signal: new AbortController().signal,
+    documents: async () => [],
+    secrets: [],
+    reader: { read: blocked, search: blocked },
+    save: () => {},
+    request: async ({ messages }) => {
+      const data = JSON.parse(messages[1]!.content);
+      assert.equal(data.role, 'synthesis');
+      assert.doesNotMatch(data.roles.business.findings[0].inference, /存在增量收入/);
+      return { content: JSON.stringify({ ...answer(), pro: ['business:0'] }) };
+    },
+  });
+  assert.equal(job.explore!.outcome, 'draft', job.error);
+  assert.deepEqual(job.explore!.roles.business, old);
+  assert.equal(job.counts.modelRequests, 1);
+});
+
+test('a positive receipt with a negated chargeback stays positive, while mixed and one-sided checks require review', async () => {
+  const quote = '客户已经支付服务费。';
+  const paid = '客户继续实付且没有发生退款。';
+  const ended = '客户终止续约。';
+  const data = {
+    ...answer(),
+    claim: '我预计客户会继续实付。',
+    signal: { ...signal, supports: paid, weakens: ended },
+  };
+  const valid = (await review(quote, data)).explore!.brief!;
+  assert.equal(valid.signalWarning, undefined);
+  assert.equal(valid.signal.supports, paid);
+  const invalid = (
+    await review(quote, { ...data, signal: { ...signal, supports: ended, weakens: '客户仍在原包年内' } })
+  ).explore!.brief!;
+  assert.ok(invalid.signalWarning);
+});
+
+test('nonpayment and independently held guarantees cannot become valid service receipts just by being selected as support', async () => {
+  for (const quote of [
+    '客户本月未实际支付服务费。',
+    '甲客户向托管账户支付保证金，服务商无权动用，原款将全额返还且不抵扣服务费。',
+    '本季免费试用，客户尚未付费。',
+  ]) {
+    const job = await review(quote, { ...answer(), pro: [fact('已形成未撤销的服务费实付。')] });
+    assert.equal(job.explore!.brief?.decision, 'defer', quote);
+    assert.doesNotMatch(job.explore!.roles.business!.findings[0]!.inference, /已形成未撤销的服务费实付/);
+  }
+});
+
+test('ambiguous or prospective terms cannot generate a factual confirmation of termination or a paid discount cycle', async () => {
+  for (const quote of ['如合同已经终止且账单作废，需通知供应商。', '客户可能实际付款，首月或有折扣。']) {
+    const data = quote.startsWith('如')
+      ? { ...answer(), decision: 'defer', pro: [], contra: [fact('待查合同。')] }
+      : answer();
+    const job = await review(quote, data);
+    assert.doesNotMatch(job.explore!.brief!.reviewNote ?? '', /原合同结清|首期到账/);
+  }
+});
+
+test('literal filing product names with digits survive both arms without permitting invented quantities or identifiers', async () => {
+  const text = 'Our premium plan subscriptions include Nimbus 360 Studio, P5 and P7. Usage grew.';
+  for (const roles of [false, true]) {
+    const data = {
+      ...answer(),
+      decision: 'defer',
+      pro: [fact('披露提到 Nimbus 360 Studio、P5 和 P7。')],
+      focus: '暂缓，先核实 Nimbus 360 Studio 续费',
+      rationale: 'Nimbus 360 Studio 缺少独立续费。',
+      signal: { ...signal, subject: 'Nimbus 360 Studio' },
+    };
+    const job = await review(text, data, { roles, filing: true });
+    assert.equal(job.explore?.outcome, 'draft', job.error);
+    assert.match(job.explore!.roles.business!.findings[0]!.inference, /Nimbus 360 Studio/);
+    for (const inference of [
+      '披露提到 Nimbus 361 Studio。',
+      '披露提到 P8。',
+      'Nimbus 360 Studio 有 360 个付费用户。',
+      'Nimbus 360 Studio 实收增加 360 元。',
+    ]) {
+      const bad = await review(text, { ...data, pro: [fact(inference)] }, { roles, filing: true });
+      assert.equal(bad.status, 'failed', inference);
+    }
+  }
+});
+
+test('an empty deferral lists only the matching filing sentence as neutral context, with exact offsets', async () => {
+  const { projection } = await import('../src/observation-routes.js');
+  const lead = 'Bookings changed. ';
+  const exact = 'CloudBeam fees reflect bundled usage across plans.';
+  const data = { ...answer(), decision: 'defer', pro: [], contra: [], rationale: '没有直接证据。' };
+  for (const roles of [false, true]) {
+    const result = await review(lead + exact + ' Other subscriptions were unchanged.', data, {
+      roles,
+      filing: true,
+      question: 'CloudBeam 续约有实付凭据吗？',
+    });
+    const state = result.explore!;
+    assert.equal(state.outcome, 'insufficient');
+    assert.equal(state.brief, undefined);
+    assert.deepEqual(state.context, [{ passageId: 'p_1', quote: exact }]);
+    const visible = projection(result, {} as never) as any;
+    assert.equal(visible.explore.context[0].offset, lead.length);
+    assert.equal(visible.explore.passages, undefined);
+    const other = await review(lead + exact, data, { roles, filing: true, question: 'Beam 续费有实付吗？' });
+    assert.equal(other.explore!.context, undefined);
+  }
+});
+
+test('a replaced model assertion cannot leave a stale warning on a fully rebuilt retention test', async () => {
+  const job = await review('客户已经按年度合同续费并实际付款，单价与去年相同。', {
+    ...answer(),
+    claim: '我怀疑这次续费已经形成新增收入。',
+  });
+  const brief = job.explore!.brief!;
+  assert.match(brief.claim!, /原价/);
+  assert.equal(brief.signalWarning, undefined);
+});
+
+test('an introductory rate cannot be called a discount without a price comparison', async () => {
+  const job = await review('甲客户按重开账单已实际支付费用。重开价只适用于首月，下月恢复正常单价。', {
+    ...answer(),
+    contra: [fact('重开条件属于首月折扣。', 2)],
+  });
+  assert.doesNotMatch(job.explore!.roles.challenge!.findings[0]!.inference, /属于首月折扣/);
+});
+
+test('a receipt with a forecast or unrelated pricing detail cannot trigger a new unsupported assumption', async () => {
+  const quote = '甲客户已经实际付款。乙客户下月将开启首月限时折扣。';
+  const job = await review(quote, { ...answer(), contra: [fact('乙客户可能享受折扣。', 2)] });
+  assert.doesNotMatch(job.explore!.brief!.reviewNote ?? '', /常价/);
+});
+
+test('an invalid role with uncited financial results still fails without creating a staged draft', async () => {
+  const job = await review(
+    '甲客户本季支付服务费。',
+    { ...answer(), pro: [fact('没有利润说明，但已盈利。')] },
+    { roles: true }
+  );
+  assert.equal(job.error, 'INVALID_ROLE_RESULT');
+  assert.equal(job.explore!.stage, 'business');
+  assert.equal(job.explore!.roles.business, undefined);
+  assert.equal(job.resumable, true);
+});
+
+test('denying a scoped customer revenue improvement is safe without permitting an independent positive assertion', async () => {
+  const quote = '客户同口径总支出与上季相同。';
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    pro: [],
+    rationale: '没有足够证据。',
+    contra: [fact('客户同口径总支出与上季相同，未见单客户收入改善。')],
+  };
+  for (const roles of [false, true]) {
+    const job = await review(quote, data, { roles });
+    assert.equal(job.explore!.brief?.decision, 'defer', job.error);
+    for (const invalid of [
+      '未见单客户收入改善但本季净利润增长。',
+      '未见单客户收入改善，集团营收增长。',
+      '未见客户投诉且单客户收入改善。',
+      '未见单客户收入改善且利润增长。',
+    ]) {
+      assert.equal(
+        (await review(quote, { ...data, contra: [fact(invalid)] }, { roles })).status,
+        'failed',
+        invalid
+      );
+    }
+  }
+});
+
+test('recurring metered billing is checked on the next invoice rather than with this period or another product', async () => {
+  const quote = '本季额外的测试分钟已单独结算，团队实际多付了测试费。助手调用仍在席位赠额内，不另收费。';
+  const data = {
+    ...answer(),
+    claim: '我预计测试服务本季的额外结算已构成真实增量付费。',
+    signal: {
+      ...signal,
+      subject: '同一团队测试分钟',
+      basis: '本季测试费结算单',
+      period: '本季结算期',
+      supports: '测试费再次单独结算并实付',
+    },
+    contra: [fact('使用助手仍在赠额内。', 2)],
+  };
+  for (const roles of [false, true]) {
+    const job = await review(quote, data, { roles, question: '先查自动化测试还是编程助手？' });
+    const brief = job.explore!.brief!;
+    assert.deepEqual(brief.contra, []);
+    assert.match(brief.claim!, /下期|下一个|下一/);
+    assert.match(brief.signal.period, /下/);
+    assert.match(brief.signal.basis, /成本/);
+    assert.match(brief.signal.supports, /实付|付款/);
+    assert.match(brief.signal.weakens, /包年|额外|退款|赠额/);
+    const conflict = await review(
+      quote.replace('助手调用', '测试分钟'),
+      { ...data, contra: [fact('同一批测试分钟仍在赠额内。', 2)] },
+      { roles }
+    );
+    assert.deepEqual(conflict.explore!.brief!.contra, ['challenge:0']);
+  }
+});
+
+test('a free trial cannot decide a product profit question on subscription evidence alone', async () => {
+  const job = await review(
+    '客服平台免费试用，报价尚未确定。',
+    {
+      ...answer(),
+      decision: 'defer',
+      claim: '我怀疑平台尚未形成付费。',
+      pro: [],
+      contra: [fact('试用还在免费期。')],
+      signal: { ...signal, subject: '该产品的付费试点', supports: '仍在免费试用', weakens: '出现实付' },
+    },
+    { question: '客服软件商已能多赚钱吗？' }
+  );
+  const brief = job.explore!.brief!;
+  assert.match(brief.signal.basis, /产品.*成本/);
+  assert.match(brief.signal.ifMissing, /利润|盈利/);
+  assert.equal(brief.signal.supports, '仍在免费试用');
+});
+
+test('refunded receipts can leave the profit question open, without claiming that a replacement payment occurred', async () => {
+  const text = '甲团队为新增服务实际付款。该笔款项随后已全额退款。';
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    pro: [],
+    contra: [fact('该笔已全额退款。', 2)],
+    rationale: '退款后没有其他实付凭证。',
+    alternative: '退款后甲团队重新付款且未再退款。',
+  };
+  for (const claim of [
+    '我预计尚无未撤销客户实付，谁赚到钱仍难认定。',
+    '我怀疑目前没有哪方从这笔结算中赚到钱。',
+  ]) {
+    const result = await review(text, { ...data, claim });
+    const brief = result.explore!.brief!;
+    assert.equal(brief?.decision, 'defer', result.error);
+    assert.doesNotMatch(brief.claim!, /赚到钱/);
+    assert.match(brief.signal.supports, /退款|撤销/);
+    assert.match(brief.signal.weakens, /实付|实际收款/);
+    assert.match(brief.alternative, /可能|待核/);
+  }
+  for (const claim of [
+    '客户已经赚到钱。',
+    '谁赚到钱仍难认定，但供应商赚到了钱。',
+    '没有哪方亏损，已赚到钱。',
+  ]) {
+    assert.equal((await review(text, { ...data, claim })).status, 'failed');
+  }
+});
+
+test('equivalent settlement words do not create a payer mismatch, and a truthful delivery caveat stays visible', async () => {
+  const text = '门店已支付摄像头安装费，合同约定安装服务一次交付。平台仍在免费试用。';
+  const job = await review(text, {
+    ...answer(),
+    claim: '我预计应先核实安装费实付与交付，平台仍在试用。',
+    pro: [fact('门店已实付摄像头安装费。')],
+    contra: [fact('平台仅在免费试用。', 2)],
+    rationale: '安装费已有实付凭据但仅约定交付，平台仍在免费试用。',
+    signal: { ...signal, subject: '安装与平台服务', basis: '安装费付款回单和验收单，核对平台试用条款' },
+  });
+  assert.match(job.explore!.roles.business!.findings[0]!.inference, /安装费/);
+  assert.match(job.explore!.brief!.rationale, /平台.*试用/);
+  assert.doesNotMatch(job.explore!.brief!.rationale, /已交付/);
+});
+
+test('confirmation of settlement does not imply an increase after associated variable costs', async () => {
+  const job = await review(
+    '服务费按同一档包年合同结算，客户未发生任何加付。按次承担的远程接管费用上升，未披露金额。',
+    {
+      ...answer(),
+      decision: 'defer',
+      pro: [],
+      claim: '我预计服务商不会留下更多服务费。',
+      contra: [fact('没有加付。'), fact('接管费用增加。', 2)],
+      signal: { ...signal, subject: '供应商服务费留存', supports: '没有加付', weakens: '合同提价' },
+    },
+    { question: '服务商能留下更多服务费吗？' }
+  );
+  const brief = job.explore!.brief!;
+  assert.match(brief.signal.basis, /接管费用/);
+  assert.match(brief.signal.weakens, /扣除|超过|高于/);
+  assert.match(brief.signal.ifMissing, /成本|费用/);
+  assert.doesNotMatch(brief.rationale, /净利下降/);
+});
+
+test('a directly linked deposit sentence travels with the restriction and both retain their original text', async () => {
+  const lead = '本月甲客户支付保证金到托管账户。';
+  const rule = '供应商无权动用，款项将全额返还给客户，不抵扣服务费。';
+  const job = await review(lead + rule + '同一合同尚未通过终验。', {
+    ...answer(),
+    decision: 'defer',
+    pro: [],
+    claim: '我预计尚未落实服务费。',
+    contra: [fact('保证金不抵扣服务费。', 2), fact('终验还未通过。', 3)],
+  });
+  const refs = job.explore!.roles.challenge!.findings[0]!.refs;
+  assert.deepEqual(
+    refs.map((r) => r.quote),
+    [lead, rule]
+  );
+  assert.match(job.explore!.brief!.signal.weakens, /终验.*实付/);
+});
+
+test('a linked first-period price restriction is checked even when the selected two sentences only show the re-payment', async () => {
+  const paid = '甲客户按重开账单实际支付服务费。此笔重付款已到账且未退款。';
+  const term = '重开价只适用于首月，下月恢复正常单价。';
+  const pro = [{ ...fact('原款重新结算并到账。'), refs: [...fact('').refs, ...fact('', 2).refs] }];
+  const job = await review(paid + term, { ...answer(), pro });
+  assert.match(job.explore!.brief!.signal.supports, /常价/);
+  assert.equal(job.explore!.roles.business!.findings[0]!.refs.length, 2);
+  assert.equal(job.explore!.context?.[0]?.quote, term);
+  const unrelated = await review(paid + '乙客户重开价只适用于首月，下月恢复正常单价。', { ...answer(), pro });
+  assert.doesNotMatch(unrelated.explore!.brief!.signal.supports, /常价/);
+  assert.equal(unrelated.explore!.context, undefined);
+});
+
+test('one temporary purchase and an unrelated included service are not a two-direction conflict', async () => {
+  const job = await review(
+    '甲社为临时增加的人工校对工时另行实付。后续未承诺加购。',
+    {
+      ...answer(),
+      claim: '我预计先追踪人工校对的另行实付，接口无新增付费。',
+      contra: [fact('临时加购可能不再持续。', 2)],
+      signal: {
+        ...signal,
+        subject: '甲社人工校对及接口',
+        supports: '人工校对实付且接口没有新增付款',
+        weakens: '人工校对退款或接口已付款',
+      },
+    },
+    { question: '接口调用收费和人工校对先查哪项？' }
+  );
+  const brief = job.explore!.brief!;
+  assert.equal(brief.signalWarning, undefined);
+  assert.match(brief.signal.period, /下/);
+  assert.match(brief.claim!, /临时|重复/);
+  assert.match(brief.signal.weakens, /续购|另付/);
+  assert.match(brief.signal.basis, /分项/);
+});
+
+test('a pending expense may restrict a currency comparison without entering the calculation as a paid cost', async () => {
+  const known = '本季配音新增实收 20 万美元，对应新增推理费用 30 万元人民币。';
+  const restriction = '下期折扣尚未签订，本季实际审核费用尚未结算。';
+  const job = await review(known + restriction, {
+    ...answer(),
+    claim: '我预计本季实收能覆盖全部费用。',
+    alternative: '可能因审核费用超预期而不足。',
+  });
+  const state = job.explore!;
+  assert.equal(state.brief?.calculation, undefined);
+  assert.equal(state.context?.[0]?.quote, restriction);
+  assert.match(state.brief!.signal.basis, /审核费用/);
+  assert.match(state.brief!.signal.subject, /全部|审核/);
+  assert.equal(state.roles.business!.findings[0]!.refs.length, 1);
+});
+
+test('a named segment attribution stays neutral and does not grant a baseline payment', async () => {
+  const { assertBaseline } = await import('../src/observation-comparison.js');
+  const quote = 'Nimbus service usage and premium seat upgrades drove commercial cloud revenue.';
+  const job = await review(
+    quote,
+    { ...answer(), pro: [fact('披露提及套餐升级。')] },
+    { roles: true, filing: true, question: 'Nimbus 的新增付款能确认吗？' }
+  );
+  const state = job.explore!;
+  assert.deepEqual(state.brief?.pro, []);
+  assert.deepEqual(state.context, [{ passageId: 'p_1', quote }]);
+  assert.throws(
+    () =>
+      assertBaseline(
+        { ...job.input.explore!, priorJobId: job.id, baseline: { passageId: 'p_1', quote } },
+        job
+      ),
+    /INVALID_BASELINE/
+  );
+});
+
+test('a shared paid line may challenge renewal only when the cited text also describes a genuine limitation', async () => {
+  const lead = '本季同一团队已实际付费';
+  const data = { ...answer(), contra: [fact('包年内尚有大量闲置额度，持续付费仍待验证。')] };
+  for (const roles of [false, true]) {
+    const good = await review(lead + '，但包年内仍有大量闲置额度。', data, { roles });
+    assert.deepEqual(good.explore!.brief?.contra, ['challenge:0'], good.error);
+    assert.deepEqual(good.explore!.brief?.pro, ['business:0']);
+    assert.match(good.explore!.brief!.gaps.join(''), /独立/);
+    for (const end of ['。', '，未发生退款。', '，包年内没有闲置额度。']) {
+      const bad = await review(lead + end, data, { roles });
+      assert.deepEqual(bad.explore!.brief?.contra, [], end);
+      assert.equal(bad.explore!.roles.challenge!.findings.length, 1);
+    }
+    const copy = await review(
+      lead + '，但包年内仍有大量闲置额度。',
+      { ...answer(), contra: answer().pro },
+      { roles }
+    );
+    assert.deepEqual(copy.explore!.brief?.contra, []);
+  }
+});
+
+test('a paid installation and another free trial are a joint claim, with a counterexample on either side', async () => {
+  const text = '同批客户已支付设备安装费，合同约定安装服务一次交付。平台仍在免费试用，试用结束可停用。';
+  const job = await review(text, {
+    ...answer(),
+    claim: '我预计应先核实安装费实付与交付，平台尚无付费留存。',
+    pro: [fact('已付安装费，对应约定的交付。')],
+    contra: [fact('平台仅在免费试用。', 2)],
+    rationale: '安装费已有实付凭据但仅约定交付，平台仍在免费试用。',
+    signal: {
+      ...signal,
+      subject: '安装与平台服务',
+      basis: '安装费付款回单和验收单',
+      supports: '安装费付款与验收原件齐全且平台无付费记录',
+      weakens: '出现平台付费凭证或安装费被冲销退款',
+    },
+  });
+  const brief = job.explore!.brief!;
+  assert.equal(brief.signalWarning, undefined);
+  assert.match(brief.claim!, /预计.+验收.+试用/);
+  assert.match(brief.signal.basis, /验收.+试用/);
+  assert.match(brief.signal.supports, /验收.+未|验收.+没有/);
+  assert.match(brief.signal.weakens, /未交付|未通过验收|验收失败/);
+  assert.match(brief.signal.weakens, /实付|单独付费/);
+});
+
+test('a pair of allowance-only paths needs actual payment for either, with terms cited from the matching adjacent sentence only', async () => {
+  const lead = '甲团队的客服调用量翻倍，席位数不变。';
+  const limit = '合同约定客服调用仍在赠额内，不另收费。';
+  const other = '本季计算用量仍在包年闲置额度内，团队没有额外支付服务费。';
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    claim: '我预计两项服务均无新增实付。',
+    rationale: '用量处在额度内。',
+    pro: [fact('客服用量增加，合同约定赠额内不另收费。'), fact('计算额度尚未用完。', 3)],
+    signal: {
+      ...signal,
+      subject: '计算和客服费用',
+      supports: '均无新增收费',
+      weakens: '任一产品超额计费或实付',
+    },
+  };
+  const job = await review(lead + limit + other, data, { roles: true });
+  const state = job.explore!;
+  assert.deepEqual(
+    state.roles.business!.findings[0]!.refs.map((r) => r.quote),
+    [lead, limit]
+  );
+  assert.match(state.brief!.signal.basis, /分项/);
+  assert.match(state.brief!.signal.weakens, /实付/);
+  assert.doesNotMatch(state.brief!.signal.weakens, /计费或/);
+  for (const changed of [limit.replace('客服', '账单'), limit.replace('合同', '乙团队合同')]) {
+    const denied = await review(lead + changed + other, data, { roles: true });
+    const f = denied.explore!.roles.business!.findings[0]!;
+    assert.deepEqual(
+      f.refs.map((r) => r.quote),
+      [lead]
+    );
+    assert.doesNotMatch(f.inference, /约定赠额内不另收费/);
+  }
+});
+
+test('future tense alone never negates a positive recurring-payment prediction', async () => {
+  const data = {
+    ...answer(),
+    claim: '我预计未来仍会继续实付。',
+    signal: { ...signal, supports: '客户再次实付', weakens: '客户退出' },
+  };
+  const ok = await review('客户已经实付。', data);
+  assert.equal(ok.explore!.brief!.signal.supports, data.signal.supports);
+  const neg = await review('客户已经实付。', { ...data, claim: '我预计客户不会继续实付。' });
+  assert.equal(neg.explore!.brief!.signal.supports, data.signal.weakens);
+});
+
+test('a combined pro finding cannot swallow a separately cited non-renewal or multiply a renewal', async () => {
+  const paid = '一位客户按年续费并实际付款，单价与去年相同。',
+    loss = '另一位客户没有续费，改用免费服务。';
+  const both = { ...fact('客户中有续费也有退出。'), refs: [...fact('').refs, ...fact('', 2).refs] };
+  for (const roles of [false, true]) {
+    const result = await review(
+      paid + loss,
+      {
+        ...answer(),
+        pro: [both, fact('客户已续费。')],
+        contra: [fact('另一位客户未续费，改用免费服务。', 2)],
+      },
+      { roles }
+    );
+    const state = result.explore!;
+    assert.deepEqual(state.brief!.pro, ['business:1']);
+    assert.deepEqual(state.brief!.contra, ['challenge:0']);
+    assert.equal(state.roles.business!.findings[0]!.refs.length, 2);
+  }
+});
+
+test('historical receipts and allowance limitations remain visible in a negative payment hypothesis', async () => {
+  const line = '甲团队为额外工时实际付款。',
+    reversal = '该笔款项随后已全额退款。';
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    claim: '我怀疑没有未撤销的付款。',
+    rationale: '款项已全部退回。',
+    contra: [fact('随后全部退款。', 2)],
+  };
+  const reversed = await review(line + reversal, data);
+  assert.deepEqual(reversed.explore!.brief!.pro, ['business:0']);
+  assert.deepEqual(reversed.explore!.brief!.contra, ['challenge:0']);
+  assert.equal(reversed.explore!.roles.business!.findings[0]!.refs[0]!.quote, line);
+  const unchanged = await review(line + '另一笔款项随后已全额退款。', data);
+  assert.deepEqual(unchanged.explore!.brief!.pro, ['business:0']);
+  const allowance = '本期仍在包年额度内，没有额外支付服务费。';
+  const only = await review(
+    allowance,
+    { ...data, pro: [fact('没有额外支付服务费。')], contra: [] },
+    { roles: true }
+  );
+  assert.deepEqual(only.explore!.brief!.pro, ['business:0']);
+  assert.equal(only.explore!.roles.business!.findings[0]!.refs[0]!.quote, allowance);
+});
+
+test('a metered payment remains verifiable even if an uncited alternative product is removed from the summary', async () => {
+  const paid = '本月新增测试分钟已单独结算，甲团队实际多付了测试费。';
+  const term = '采购合同中，助手调用仍在席位赠额内，不另收费。';
+  const data = {
+    ...answer(),
+    rationale: '测试服务有实际多付凭据，助手调用仍在赠额内。',
+    signal: { ...signal, subject: '甲团队测试分钟' },
+  };
+  const options = { question: '编程助手与云测哪个先跟踪？' };
+  const result = await review(paid + term, data, options);
+  assert.match(result.explore!.brief!.rationale, /实付|多付/);
+  assert.deepEqual(result.explore!.brief!.contra, []);
+  assert.doesNotMatch(result.explore!.brief!.rationale, /助手调用仍在赠额内/);
+  const other = await review(paid + '乙团队' + term, data, options);
+  assert.equal(other.explore!.context, undefined);
+  assert.doesNotMatch(other.explore!.brief!.rationale, /助手调用仍在赠额内/);
+});
+
+test('a documented payment without an explicit reversal check cannot certify non-reversal', async () => {
+  const line = '甲团队为额外工时实际付款。';
+  const data = {
+    ...answer(),
+    rationale: '已有未撤销的额外实付。',
+    pro: [fact('已构成未撤销的增量实付凭据。')],
+  };
+  const unknown = await review(line, data);
+  assert.doesNotMatch(unknown.explore!.roles.business!.findings[0]!.inference, /构成未撤销/);
+  assert.doesNotMatch(unknown.explore!.brief!.rationale, /已有未撤销/);
+  const paid = await review('甲团队为额外工时实际付款，款项未退款。', data);
+  assert.match(paid.explore!.brief!.rationale, /实付/);
+});
+
+test('a cohort assertion for settlements needs an explicit linked scope and cannot merge the following period', async () => {
+  const known = '本期新增实收 20 万美元，对应新增维护费用 30 万元人民币。';
+  const note = '上述两项覆盖同一批客户，尚无实际结汇汇率。';
+  const data = { ...answer(), claim: '本期实收预计能够覆盖成本。', pro: [fact('实收和费用对应同批客户。')] };
+  const result = await review(known + note, data);
+  assert.deepEqual(
+    result.explore!.roles.business!.findings[0]!.refs.map((r) => r.quote),
+    [known, note]
+  );
+  const unrelated = await review(known + note.replace('上述', '下期'), data);
+  assert.equal(unrelated.explore!.roles.business!.findings[0]!.refs.length, 1);
+  assert.doesNotMatch(unrelated.explore!.roles.business!.findings[0]!.inference, /对应同批客户/);
+});
+
+test('currency codes and fiscal labels cannot be laundered as literal product names from filings', async () => {
+  for (const phrase of ['USD120', 'Q3', 'FY25', 'RMB 350']) {
+    const text = 'Our subscription disclosures include ' + phrase + '.';
+    const job = await review(
+      text,
+      { ...answer(), pro: [fact('另一项服务确认收款 ' + phrase + '。')] },
+      { filing: true }
+    );
+    assert.equal(job.status, 'failed', phrase);
+  }
+});
+
+test('an uncited deferral discards numeric product identifiers in an unused signal without producing a draft', async () => {
+  const data = { ...answer(), decision:'defer', pro:[], contra:[], rationale:'没有实付证据。',
+    signal:{...signal,subject:'同一客户的 Nimbus 360 Studio'} };
+  for (const roles of [false, true]) {
+    const job = await review('Nimbus 360 Studio revenue includes bundled services.', data, {roles, filing:true});
+    assert.equal(job.status,'partial');
+    assert.equal(job.explore?.outcome,'insufficient');
+    assert.equal(job.explore?.brief,undefined);
+    assert.equal(job.resumable,false);
+  }
+});

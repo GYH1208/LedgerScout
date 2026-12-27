@@ -28,7 +28,10 @@ async function setup() {
 test('runtime uses real Pi loop and query evidence for exact final facts', async () => {
   const h = await setup(); let turns = 0;
   try {
-    const result = await h.run(async r => ++turns === 1 ? toolCall() : draft(r));
+    const result = await h.run(async r => {
+      assert.equal(r.maxOutputTokens, 16_384);
+      return ++turns === 1 ? toolCall() : draft(r);
+    });
     assert.equal(result.status, 'completed'); assert.match(result.answer, /1\.000000000000000001 ETH/);
     assert.match(result.answer, /区块.*10/); assert.match(result.answer, /q_/);
     assert.equal(result.counts.models, 2); assert.equal(result.counts.http, 3);
@@ -455,7 +458,7 @@ test('tokenizer fallback is recorded even when preflight rejects the estimated c
   const h = await setup();
   try {
     const result = await h.run(async () => { throw new Error('must not call'); }, {
-      counter: async () => { throw new Error('unavailable'); }, limits: { maxContextTokens: 3000 },
+      counter: async () => { throw new Error('unavailable'); }, limits: { maxContextTokens: 3000, reservedOutputTokens: 2000 },
     });
     assert.equal(result.status, 'failed'); assert.equal(result.counts.models, 0);
     assert.ok(result.warnings.some((w: string) => w.includes('本地Token')));

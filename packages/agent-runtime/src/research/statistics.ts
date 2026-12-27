@@ -1,4 +1,4 @@
-import { mentionedColumns } from './intent.js';
+import { mentionedColumns, matchesColumns, metricTargets } from './intent.js';
 import { Amount, asAmount, column, numericColumns, type Row } from './amount.js';
 import type { Source } from './contracts.js';
 
@@ -53,7 +53,7 @@ function shareRows(goal: string, rows: Row[]) {
   const base: typeof current = [];
   for (const row of rows) {
     row.cells.forEach((cell, col) => {
-      if (cell.skipped || asAmount(cell)) return;
+      if (!cell || cell.skipped || asAmount(cell)) return;
       const label = clean(cell.value);
       if (!label) return;
       if (left.endsWith(label) && /(?:^|求|计算|列|[，,。:])$/.test(left.slice(0, -label.length)))
@@ -69,7 +69,7 @@ function shareRows(goal: string, rows: Row[]) {
     current[0]!.row === base[0]!.row
   )
     return;
-  return { currentRow: current[0]!.row, baseRow: base[0]!.row };
+  return { currentRow: current[0]!.row, baseRow: base[0]!.row, labelColumn: column(current[0]!.col) };
 }
 
 // Resolve only after source authorization. Persist the executable parameters so
@@ -104,6 +104,13 @@ export function metricArguments(source: Source, args: Record<string, unknown>, g
       bad.join('、') + ' 不是可计算的数值列。可用数值列为 ' + (numeric.join('、') || '无') + '。' + hint,
     );
   }
+  const targets = goal ? metricTargets(goal) : [];
+  if (targets.length && !targets.some((target) => matchesColumns(target, params)))
+    throw new MetricArgumentError('计算列或基值列与问题不符，请按指定的列重新计算。');
+  if (!validMetricPeriod(source, params, goal))
+    throw new MetricArgumentError(
+      '基期与本期不匹配。请核对 timeColumn 和 currentRow，省略 baseRow 重试，自动匹配上年同期、上月或上季。',
+    );
   return params;
 }
 
@@ -150,6 +157,32 @@ function period(value: string) {
   }
   return { unit, value: year * unit + n };
 }
+function priorPeriod(current: Row, axis: number, metric: string) {
+  const t = period(text(current, axis));
+  if (!t?.unit || (metric === 'mom' && t.unit !== 12) || (metric === 'qoq' && t.unit !== 4)) return;
+  return { unit: t.unit, value: t.value - (metric === 'yoy' ? t.unit : 1) };
+}
+
+// Apply the same calendar rule to explicit rows on new calls and resumed
+// citations. Keep replay of existing snapshots independent of current policy.
+export function validMetricPeriod(source: Source, args: Record<string, unknown>, goal = '') {
+  const p = args as Params;
+  if (!['yoy', 'mom', 'qoq'].includes(p.metric)) return true;
+  const years = goal.match(/(?<!\d)\d{4}(?!\d)/g);
+  const year = years?.length === 1 && /\d{4}\s*年/.test(goal) ? years[0] : undefined;
+  if (!p.baseRow && !year) return true;
+  const { rows, index } = sheet(source, p.sheet);
+  const axis = p.timeColumn ? index(p.timeColumn) : 0;
+  const current = p.currentRow ? rows.find((r) => r.index === p.currentRow) : rows.at(-1);
+  if (!current || (year && !text(current, axis).startsWith(year))) return false;
+  if (!p.baseRow) return true;
+  const base = rows.find((r) => r.index === p.baseRow);
+  if (!base) return false;
+  const expected = priorPeriod(current, axis, p.metric);
+  const actual = period(text(base, axis));
+  return !!expected && actual?.unit === expected.unit && actual.value === expected.value;
+}
+
 export function statistics(name: string, s: Source[], p: Params) {
   if (name === 'compare_tables') return compare(s, p);
   const { rows, index } = sheet(s[0]!, p.sheet);
@@ -161,14 +194,14 @@ export function statistics(name: string, s: Source[], p: Params) {
     let base = p.baseRow ? rows.find((r) => r.index === p.baseRow) : baseCol !== col ? current : rows[0];
     const axis = p.timeColumn ? index(p.timeColumn) : 0;
     if (!p.baseRow && baseCol === col && ['yoy', 'mom', 'qoq'].includes(p.metric)) {
-      const t = period(text(current, axis));
-      if (!t?.unit || (p.metric === 'mom' && t.unit !== 12) || (p.metric === 'qoq' && t.unit !== 4))
-        throw Error('Specify period or base row');
+      const expected = priorPeriod(current, axis, p.metric);
+      if (!expected) throw new MetricArgumentError('无法识别本期，请核对时间列和指标。');
       const candidates = rows.filter((row) => {
         const v = period(text(row, axis));
-        return v?.unit === t.unit && v.value === t.value - (p.metric === 'yoy' ? t.unit : 1);
+        return v?.unit === expected.unit && v.value === expected.value;
       });
-      if (candidates.length !== 1) throw Error('No unique comparable period');
+      if (candidates.length !== 1)
+        throw new MetricArgumentError('无法定位唯一的可比基期，请核对期间和行号。');
       base = candidates[0];
     }
     if (!base) throw new MetricArgumentError('baseRow 不存在，请使用包含表头的原表行号。');
@@ -190,9 +223,18 @@ export function statistics(name: string, s: Source[], p: Params) {
       if (periods <= 0 || a.lte(0) || b.lt(0)) throw Error('Undefined compound rate');
       ratio = ratio.pow(new Amount(1).div(periods));
     }
+    // Only include labels selected by the call or resolved from the question.
+    // Older stored calculations omit this selector and replay byte-for-byte.
+    const label = p.labelColumn ? index(p.labelColumn) : undefined;
     return [
       {
         metric: p.metric,
+        ...(label !== undefined
+          ? {
+              baseLabel: text(base, label).slice(0, 64),
+              currentLabel: text(current, label).slice(0, 64),
+            }
+          : {}),
         baseRow: base.index,
         currentRow: current.index,
         base: a.toFixed(),
@@ -207,7 +249,10 @@ export function statistics(name: string, s: Source[], p: Params) {
     const group = p.groupBy ? index(p.groupBy) : -1,
       label = p.labelColumn ? index(p.labelColumn) : 0;
     const filter = p.filter ? index(p.filter.column) : -1;
-    const groups = new Map<string, Array<{ row: number; value: InstanceType<typeof Amount>; label: string }>>();
+    const groups = new Map<
+      string,
+      Array<{ row: number; value: InstanceType<typeof Amount>; label: string }>
+    >();
     for (const row of rows) {
       if (p.filter && text(row, filter) !== p.filter.value) continue;
       const n = asAmount(row.cells[col]);

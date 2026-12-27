@@ -8,7 +8,7 @@ import type { EquityStore } from './equity-store.js';
 async function freshProfile(store: EquityStore, snapshot: CompanySnapshot, ref: SourceRef) {
   const { symbol, cik, exchange } = snapshot.security;
   if (ref.source !== 'fmp:profile' || !isFreshEquityData(ref.fetchedAt)) return;
-  const proof = await store.readEvidence(ref.id).catch(() => undefined);
+  const proof = await store.readEvidence(ref.id, ref).catch(() => undefined);
   if (!proof) return;
   const raw = proof.data;
   if (
@@ -63,7 +63,7 @@ export function profileCache(store: EquityStore, refs: SourceRef[]) {
 }
 
 export async function canReuseCompany(store: EquityStore, snapshot: CompanySnapshot) {
-  if (!isFreshEquityData(snapshot.fetchedAt)) return false;
+  if (snapshot.financials.requiresRefresh || !isFreshEquityData(snapshot.fetchedAt)) return false;
   const pinned = pinnedProfile(snapshot);
   // Legacy snapshots without a pinned profile still support price-only refresh.
   return !pinned || (await freshProfile(store, snapshot, pinned)) != null;

@@ -70,6 +70,11 @@ export function createResearchRunner(
       if (snapshot.security.symbol !== job.symbol || snapshot.security.kind !== 'common-stock')
         fail(422, '证券身份未通过核验');
       if (!id) throw Error('Snapshot missing');
+      const requested = new Set(job.question.match(/q_[A-Za-z0-9_-]+/g) ?? []);
+      const prior = historical && store.session(job.sessionId)?.turns.reverse().find(turn =>
+        turn.id !== job.id && turn.symbol === job.symbol && turn.queries.some(q => q.queryId === id) &&
+        [...requested].every(ref => turn.queries.some(q => q.queryId === ref)));
+      const savedOnly = Boolean((historical || recovery) && (requested.size || /只复用|仅复用|不刷新|仅用缓存|只用缓存|离线/.test(job.question)));
       if (!recovery)
         job.queries = historical
           ? historical
@@ -96,9 +101,12 @@ export function createResearchRunner(
           data: themeContext.summary,
         });
         for (const d of themeContext.documents) {
-          const text = retrieveChunks(d, job.question, { limit: 3 })
-            .chunks.map((c) => c.text)
-            .join('\n');
+          if (d.symbol !== job.symbol || d.cik !== snapshot.security.cik) throw Error('Disclosure identity mismatch');
+          const anchors = themeContext.anchors.filter(a => d.chunks.some(c => c.id === a.chunkId));
+          const quotes = [...new Set(anchors.map(a => a.quote))].slice(0,5);
+          const text = quotes.length
+            ? quotes.join('\n')
+            : retrieveChunks(d, job.question, { limit: 3 }).chunks.map((c) => c.text).join('\n');
           const proof = await store.evidence(
             job.symbol,
             d.sourceKind === 'sec' ? 'SEC disclosure' : 'Issuer disclosure',
@@ -108,6 +116,7 @@ export function createResearchRunner(
               url: d.url,
               filed: d.publishedAt,
               sourceDocumentId: d.id,
+              quotes,
               document: d,
             }),
           );
@@ -125,7 +134,7 @@ export function createResearchRunner(
       if (recovery || historical) {
         for (const q of job.queries.filter((q) => q.source === 'peer_snapshot'))
           peers.push((await store.readEvidence(q.queryId)).data);
-      } else {
+      } else if (!themeContext) {
         const cached = await store.companies();
         peers = cached
           .filter(
@@ -234,16 +243,19 @@ export function createResearchRunner(
         request,
         signal,
         checkpoint: recovery?.cp,
-        ...(configured().sec ? { readDisclosure } : {}),
+        previousQuestion: prior?.question,
+        ...(configured().sec && !savedOnly && !job.queries.some(q=>q.source==='AI application theme context') ? { readDisclosure } : {}),
         readSavedDisclosure: async (queryId) => {
           if (
             !job.queries.some(
-              (q) => q.queryId === queryId && ['SEC disclosure', 'Issuer disclosure'].includes(q.source),
+              (q) => q.symbol === job.symbol && q.queryId === queryId && ['SEC disclosure', 'Issuer disclosure'].includes(q.source),
             )
           )
             throw Error('UNAUTHORIZED_EVIDENCE');
           const q = await store.readEvidence(queryId);
-          return { queryId, text: String(q.data.text ?? ''), source: q.source, document: q.data.document };
+          if (q.symbol !== job.symbol || !['SEC disclosure','Issuer disclosure'].includes(q.source))
+            throw Error('UNAUTHORIZED_EVIDENCE');
+          return { queryId, text: String(q.data.text ?? ''), source: q.source, document: q.data.document, quotes:q.data.quotes };
         },
         secrets: secrets(),
         saveCheckpoint: async (cp) => {

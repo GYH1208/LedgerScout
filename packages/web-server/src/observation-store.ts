@@ -8,13 +8,24 @@ import {
   parseExplore,
   parseSignal,
   requiredText,
+  type ExploreInput,
   type Observation,
+  type ObservationCheck,
   type ObservationVersion,
   type DecisionInput,
 } from '../../equity-data/src/observation-types.js';
+import { assertBaseline } from './observation-comparison.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const today = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+const beijingDate = (time = Date.now()) => new Date(time + 8 * 3600000).toISOString().slice(0, 10);
+function validDate(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^\d{4}-\d\d-\d\d$/.test(value) &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString().slice(0, 10) === value
+  );
+}
 type Row = Record<string, unknown>;
 function read<T>(row: Row): T {
   const body = String(row.body);
@@ -45,13 +56,7 @@ function decision(raw: unknown): DecisionInput {
     'nextCheck',
     'horizonMonths',
   ]);
-  if (
-    (horizonMonths !== 12 && horizonMonths !== 24) ||
-    typeof nextCheck !== 'string' ||
-    !/^\d{4}-\d\d-\d\d$/.test(nextCheck) ||
-    !Number.isFinite(Date.parse(nextCheck)) ||
-    new Date(nextCheck).toISOString().slice(0, 10) !== nextCheck
-  )
+  if ((horizonMonths !== 12 && horizonMonths !== 24) || !validDate(nextCheck))
     throw Error('Invalid review date');
   return {
     jobId,
@@ -67,8 +72,8 @@ export class ObservationStore {
     private readonly transaction: <T>(fn: () => T) => T,
     private readonly job: (id: string) => DiscoveryJob | undefined
   ) {}
-  migrate(base: string, backup: boolean) {
-    if (backup) {
+  migrate(base: string, schema: 0 | 1 | 2) {
+    if (schema === 1) {
       const path = join(base, 'discovery-before-v2-' + randomUUID() + '.sqlite');
       this.db.exec("VACUUM INTO '" + path.replaceAll("'", "''") + "'");
       const copy = new DatabaseSync(path, { readOnly: true });
@@ -83,16 +88,26 @@ export class ObservationStore {
         copy.close();
       }
     }
-    this.transaction(() =>
-      this.db.exec(`
+    this.transaction(() => {
+      if (schema !== 2)
+        this.db.exec(`
    CREATE TABLE observations(id TEXT PRIMARY KEY,question TEXT NOT NULL,created_at TEXT NOT NULL);
    CREATE TABLE observation_jobs(job_id TEXT PRIMARY KEY REFERENCES discovery_jobs(id),observation_id TEXT NOT NULL REFERENCES observations(id));
    CREATE INDEX observation_by_id ON observation_jobs(observation_id);
    CREATE TABLE observation_versions(observation_id TEXT NOT NULL REFERENCES observations(id),version INTEGER NOT NULL,body TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(observation_id,version));
    CREATE TABLE observation_decisions(job_id TEXT PRIMARY KEY REFERENCES observation_jobs(job_id),body TEXT NOT NULL,hash TEXT NOT NULL);
    PRAGMA user_version=2;
-  `)
-    );
+  `);
+      // Append-only extension for v2 libraries. Previously confirmed bodies and hashes stay intact.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS observation_checks(
+          id INTEGER PRIMARY KEY, observation_id TEXT NOT NULL, version INTEGER NOT NULL,
+          body TEXT NOT NULL, hash TEXT NOT NULL,
+          FOREIGN KEY(observation_id,version) REFERENCES observation_versions(observation_id,version)
+        );
+        CREATE INDEX IF NOT EXISTS checks_by_version ON observation_checks(observation_id,version);
+      `);
+    });
   }
   create(question: string): Observation {
     const item = {
@@ -128,17 +143,21 @@ export class ObservationStore {
       const latestJobId = this.db
         .prepare('SELECT job_id FROM observation_jobs WHERE observation_id=? ORDER BY rowid DESC LIMIT 1')
         .get(item.id)?.job_id;
-      return { ...item, latestJobId, latest: this.version(item.id, item.version) };
+      return { ...item, latestJobId, latest: this.effectiveVersion(item.id, item.version) };
     };
     const due =
       before === Number.MAX_SAFE_INTEGER
         ? this.db
             .prepare(
-              `SELECT observation_id AS id FROM observation_versions v
-    WHERE version=(SELECT max(version) FROM observation_versions WHERE observation_id=v.observation_id)
-    AND json_extract(body,'$.nextCheck')<=? ORDER BY json_extract(body,'$.nextCheck'),rowid DESC LIMIT 20`
+              `SELECT v.observation_id AS id, json_extract(coalesce(c.body,v.body),'$.nextCheck') AS due_date
+               FROM observation_versions v
+               LEFT JOIN observation_checks c ON c.id=(
+                 SELECT max(id) FROM observation_checks WHERE observation_id=v.observation_id AND version=v.version
+               )
+               WHERE v.version=(SELECT max(version) FROM observation_versions WHERE observation_id=v.observation_id)
+               AND due_date<=? ORDER BY due_date,v.rowid DESC LIMIT 20`
             )
-            .all(today())
+            .all(beijingDate())
             .map(summary)
         : [];
     return {
@@ -152,6 +171,25 @@ export class ObservationStore {
       .prepare('SELECT job_id FROM observation_jobs WHERE observation_id=? ORDER BY rowid DESC')
       .all(id)
       .map((r) => String(r.job_id));
+  }
+  reusableDraft(input: ExploreInput) {
+    if (input.mode !== 'verify' || input.web || !input.notes.length) return;
+    const wanted = { ...input, strategy: input.strategy ?? 'roles' };
+    for (const jobId of this.jobsFor(input.observationId)) {
+      const job = this.job(jobId);
+      const prior = job?.input.explore;
+      if (!job || prior?.observationId !== input.observationId) throw Error('Invalid observation history');
+      if (prior.expectedVersion < input.expectedVersion) break;
+      if (
+        !job.symbols.length &&
+        (job.status === 'completed' || job.status === 'partial') &&
+        job.explore?.stage === 'done' &&
+        job.explore.outcome === 'draft' &&
+        job.explore.brief &&
+        isDeepStrictEqual({ ...prior, strategy: prior.strategy ?? 'roles' }, wanted)
+      )
+        return jobId;
+    }
   }
   version(id: string, v: number) {
     if (!v) return;
@@ -169,6 +207,79 @@ export class ObservationStore {
       .prepare('SELECT version FROM observation_versions WHERE observation_id=? ORDER BY version')
       .all(id)
       .map((r) => this.version(id, Number(r.version))!);
+  }
+  checks(id: string, version?: number): ObservationCheck[] {
+    const rows =
+      version === undefined
+        ? this.db.prepare('SELECT * FROM observation_checks WHERE observation_id=? ORDER BY id').all(id)
+        : this.db
+            .prepare('SELECT * FROM observation_checks WHERE observation_id=? AND version=? ORDER BY id')
+            .all(id, version);
+    return rows.map((row) => {
+      const { observationId, ...check } = read<ObservationCheck & { observationId: string }>(row);
+      if (observationId !== id || check.version !== row.version)
+        throw Error('Observation check identity mismatch');
+      return check;
+    });
+  }
+  private review(id: string, version: number) {
+    const saved = this.version(id, version);
+    if (!saved) return;
+    const checks = this.checks(id, version);
+    const last = checks.at(-1);
+    const resolved = new Set(checks.flatMap((c) => c.resolvedGaps));
+    const effective = {
+      ...saved,
+      nextCheck: last?.nextCheck ?? saved.nextCheck,
+      gaps: saved.gaps.filter((gap) => !resolved.has(gap)),
+    };
+    return { effective, last, resolved };
+  }
+  effectiveVersion(id: string, version: number) {
+    return this.review(id, version)?.effective;
+  }
+  check(id: string, raw: unknown): ObservationCheck {
+    const {
+      expectedVersion,
+      nextCheck,
+      resolvedGaps = [],
+    } = fields(raw, ['expectedVersion', 'nextCheck', 'resolvedGaps']);
+    if (
+      typeof expectedVersion !== 'number' ||
+      !Number.isSafeInteger(expectedVersion) ||
+      expectedVersion < 0 ||
+      !validDate(nextCheck) ||
+      !Array.isArray(resolvedGaps) ||
+      new Set(resolvedGaps).size !== resolvedGaps.length
+    )
+      throw Error('Invalid observation check');
+    return this.transaction(() => {
+      if (this.get(id)?.version !== expectedVersion) throw Error('Stale observation version');
+      const prior = this.review(id, expectedVersion);
+      const now = Date.now();
+      if (!prior) throw Error('Invalid observation check');
+      if (nextCheck <= beijingDate(now)) throw Error('Invalid next check date');
+      const { last, effective } = prior;
+      if (
+        last?.nextCheck === nextCheck &&
+        beijingDate(Date.parse(last.checkedAt)) === beijingDate(now) &&
+        isDeepStrictEqual(last.resolvedGaps, resolvedGaps)
+      )
+        return last;
+      const active = new Set(effective.gaps);
+      if (resolvedGaps.some((gap) => !active.has(gap))) throw Error('Invalid resolved gap');
+      const check = {
+        version: expectedVersion,
+        nextCheck,
+        checkedAt: new Date(now).toISOString(),
+        resolvedGaps,
+      };
+      const body = JSON.stringify({ observationId: id, ...check });
+      this.db
+        .prepare('INSERT INTO observation_checks(observation_id,version,body,hash) VALUES(?,?,?,?)')
+        .run(id, expectedVersion, body, hash(body));
+      return check;
+    });
   }
   decisions(id: string) {
     return this.db
@@ -230,6 +341,7 @@ export class ObservationStore {
         this.version(observation.id, observation.version)?.jobId !== input.priorJobId
       )
         throw Error('Stale observation version');
+      if (input.baseline && input.priorJobId) assertBaseline(input, this.job(input.priorJobId));
       this.db.prepare('INSERT INTO observation_jobs VALUES(?,?)').run(job.id, observation.id);
     } else if (
       !old ||
@@ -268,15 +380,25 @@ export class ObservationStore {
         throw Error('Stale observation version');
       let result: ObservationVersion | null = null;
       if (input.decision === 'accept') {
-        if (input.edit.nextCheck <= today()) throw Error('Invalid next check date');
-        const prior = this.version(id, observation.version);
+        const { edit } = input;
+        if (brief.signalWarning &&
+          edit.view === (brief.claim ?? brief.focus).trim() &&
+          (['subject', 'basis', 'period', 'supports', 'weakens'] as const).every(
+            key => edit.signal[key] === brief.signal[key].trim()
+          )
+        ) throw Error('Invalid observation signal');
+        if (input.edit.nextCheck <= beijingDate()) throw Error('Invalid next check date');
+        const prior = this.review(id, observation.version);
+        // A draft can predate a check. Never copy its inherited resolved gaps back
+        // into the next version. This run's collection warnings still apply.
+        const gaps = brief.gaps.filter((gap) => !prior?.resolved.has(gap));
         result = {
           observationId: id,
           version: observation.version + 1,
           jobId: job.id,
           confirmedAt: new Date().toISOString(),
           ...input.edit,
-          gaps: [...new Set([...(prior?.gaps ?? []), ...job.gaps, ...brief.gaps])],
+          gaps: [...new Set([...(prior?.effective.gaps ?? []), ...job.gaps, ...gaps])],
         };
         const body = JSON.stringify(result);
         this.db

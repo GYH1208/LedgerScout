@@ -37,6 +37,10 @@ npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
 
 链上查询按工具使用 Alchemy 和 Etherscan，明确单地址当前 ETH 余额可只用 Alchemy。美股的“估值与对比”使用已有快照，可选最多三家对照公司。数据口径、试算条件和文件上限见[项目说明](../../README.md)。
 
+美股的 [AI 应用发现](http://127.0.0.1:4173/?mode=live&domain=us-equity&tab=discover) 可以从一句观察开始。“只记下来”保存在本机。“先拆解”调用一次模型。有原文时可直接选“用材料验证”，默认单次验证，选择“三方深查”通常调用同一模型四次。未提交的材料在收起后保留，切换观察或刷新页面会清空。联网检索需要单独授权。
+
+复核会将上版判断和检查条件发送给模型。需要对照时，可另外选一条上版引文。对相同设置下重复提交的粘贴材料，页面会提示可复用的结果，点击“重新验证”才会再次付费调用。选择“已检查，维持原判”可以登记下次日期和已解决的缺口，无需模型，也不会新建判断版本。
+
 本地 API 只监听 `127.0.0.1:4174`，页面通过同源代理访问。使用现有 Runtime 的预算、证据保存、取消和显式恢复；不会因失败切回样例。Web 会话、消息和任务索引存于根目录 `runtime-results/web.sqlite`，重启后仍可读取、打开证据和继续追问；底层证据与检查点按类型保存到 `runtime-results/<sessionId>/<runId>/` 或 `runtime-results/research/<sessionId>/<runId>/`。当前最多一个真实查询同时执行。
 
 首次启动会导入本机结构有效的旧终态记录，畸形条目会跳过并提示。启动、刷新、读取旧记录不请求供应商。强制中断的任务会在重启后显示“查询已中断”；检查点和证据通过原 Runtime 校验后可点击恢复，沿用累计预算和原查询范围。没有检查点时可重新提交问题，不会后台自动重试。
@@ -54,13 +58,14 @@ npm run dev -- --host 127.0.0.1 --port 4173 --strictPort
 ```sh
 npm run build
 npm test
-# 以下两项会启动独立的本地测试服务，需要 Chrome 和仓库根目录依赖
+# 以下三项会启动独立的本地测试服务，需要 Chrome 和仓库根目录依赖
 npm run test:research-offline
 npm run test:history-offline
+npm run test:observation-offline
 # 保持 dev server 运行，使用本机安装的 Google Chrome：
 npm run test:ui
 ```
 
-`PROTOTYPE_URL` 可覆盖浏览器检查的目标地址。截图和结果保存在仓库 `docs/design/qa/`。系统剪贴板权限在无头浏览器的隔离会话中授权，不修改用户浏览器配置。
+`test:observation-offline` 使用临时 SQLite、模拟模型和仅限回环的浏览器，结束时输出临时截图目录。其他浏览器检查可用 `PROTOTYPE_URL` 覆盖目标地址。截图和结果保存在仓库 `docs/design/qa/`。系统剪贴板权限在无头浏览器的隔离会话中授权，不修改用户浏览器配置。
 
 打包保留模板自带的静态站点结构；`test:sites` 仅测试打包契约，不发布站点。视觉对照与限制见 [design-qa.md](design-qa.md)。
