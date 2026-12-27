@@ -127,9 +127,14 @@ export function baselineReferences(job) {
   );
 }
 
+function jobCitationIndex(job) {
+  const { roles, brief, context = [], comparison } = job?.explore ?? {};
+  const extra = comparison?.conflict ? [...context, comparison.conflict] : context;
+  return citationIndex(roles, brief, extra);
+}
+
 export function jobReferences(job) {
-  const { roles, brief, context } = job?.explore ?? {};
-  return citationIndex(roles, brief, context).all;
+  return jobCitationIndex(job).all;
 }
 
 function Citation({ reference, open }) {
@@ -180,7 +185,7 @@ export function EvidenceComparison({ previous, previousJob, job, onOpen }) {
   if (!comparison || !previous) return null;
   function quote(source, jobId, reference, label) {
     if (!reference) return null;
-    const { numbered } = citationIndex(source?.explore?.roles, source?.explore?.brief);
+    const { numbered } = jobCitationIndex(source);
     return (
       <section>
         <h3>{label}</h3>
@@ -198,6 +203,7 @@ export function EvidenceComparison({ previous, previousJob, job, onOpen }) {
       <div className="ob-columns">
         {quote(previousJob, previous.jobId, comparison.previous, `v${previous.version} 原文`)}
         {quote(job, job.id, comparison.current, '本轮原文')}
+        {quote(job, job.id, comparison.conflict, '本轮冲突记录')}
       </div>
     </section>
   );

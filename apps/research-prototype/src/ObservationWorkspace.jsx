@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useReducer, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowClockwise, ArrowRight, CaretDown, Paperclip, Plus } from '@phosphor-icons/react';
 import { observationRun } from './discovery-api.js';
@@ -15,7 +15,7 @@ import {
   STAGES,
 } from './ObservationBrief.jsx';
 import { DraftComparison, DraftDecision, ObservationReview } from './ObservationReview.jsx';
-import ObservationMaterials from './ObservationMaterials.jsx';
+import ObservationMaterials, { blankNote } from './ObservationMaterials.jsx';
 import './observation.css';
 
 function ObservationHistory({ api, refresh, selected, choose, reload, pending }) {
@@ -259,6 +259,10 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
   );
 }
 
+function confirmDiscardMaterials() {
+  return window.confirm('离开会清空未提交的材料草稿。确定放弃这些材料吗？');
+}
+
 export default function ObservationWorkspace({
   api,
   state,
@@ -268,6 +272,7 @@ export default function ObservationWorkspace({
   pending,
   sidebar,
   observationId,
+  leaveGuard,
   onSelect,
   onOpen,
   onScan,
@@ -280,11 +285,25 @@ export default function ObservationWorkspace({
   const [draft, setDraft] = useState(null);
   const [editing, setEditing] = useState(false);
   const [materials, setMaterials] = useState(null);
+  // Keep only the typed notes across form resets. Grants stay with the form.
+  const [notes, setNotes] = useState([blankNote]);
+  const hasNotes = notes.some((note) => note.title || note.text);
   const [reused, setReused] = useState(null);
   const [past, setPast] = useState(null);
   const alive = useRef(false);
   const input = useRef(null);
   const active = activeJob?.kind === 'explore' ? activeJob : null;
+
+  useImperativeHandle(leaveGuard, () => (hasNotes ? confirmDiscardMaterials : null), [hasNotes]);
+  useEffect(() => {
+    if (!hasNotes) return;
+    function warn(event) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasNotes]);
 
   useEffect(() => {
     alive.current = true;
@@ -323,6 +342,9 @@ export default function ObservationWorkspace({
   const initialized = !observationId || current;
 
   function choose(id) {
+    const leaving = !id || id !== observationId || !saved;
+    if (leaving && hasNotes && !confirmDiscardMaterials()) return;
+    if (leaving) setNotes([blankNote]);
     clearNotice();
     setDraft(null);
     setEditing(false);
@@ -341,6 +363,7 @@ export default function ObservationWorkspace({
   }
   async function submit(body) {
     if (!question || busy) return;
+    if (body?.mode !== 'verify') setMaterials(null);
     let record = original;
     const ok = await action(async () => {
       if (!saved) {
@@ -359,6 +382,11 @@ export default function ObservationWorkspace({
       setDraft(null);
       setEditing(false);
       setMaterials(null);
+      if (body?.notes) {
+        // A title without text wasn't submitted. Keep it and any edits made in flight.
+        const unsent = notes.filter((note) => note.title && !note.text.trim());
+        setNotes((current) => (current === notes ? (unsent.length ? unsent : [blankNote]) : current));
+      }
       setPast(ok.reused ? ok.jobId : null);
       setReused(ok.reused ? { jobId: ok.jobId, body } : null);
       onSelect(record.id);
@@ -476,7 +504,7 @@ export default function ObservationWorkspace({
                       disabled={busy || !question || saved}
                       onClick={() => submit()}
                     >
-                      只记下来
+                      只存原话
                     </button>
                     <button
                       className="eq-primary"
@@ -491,7 +519,7 @@ export default function ObservationWorkspace({
               </div>
               <div className="ob-row ob-hint">
                 <p role="status">
-                  {saved ? '已保存至本机。' : original ? '改动原话将另存为新观察。' : '只记下来会保存到本机。'}
+                  {saved ? '原话已保存至本机。' : original ? '改动原话将另存为新观察。' : '保存时只将原话写入本机。'}
                   {!configured
                     ? '尚未配置 DeepSeek，配置后可拆解与验证。'
                     : expectedVersion
@@ -534,10 +562,17 @@ export default function ObservationWorkspace({
               </div>
             </>
           )}
+          {hasNotes && (
+            <p className="ob-draft-note" role="status">
+              材料草稿未保存或发送，离开或刷新本页会清空。
+            </p>
+          )}
           {materials && (
             <ObservationMaterials
-              key={expectedVersion}
+              key={saved ? `${observationId}:${expectedVersion}` : 'new'}
               open={materials === 'open'}
+              notes={notes}
+              setNotes={setNotes}
               companies={state.companies ?? []}
               busy={busy}
               ready={Boolean(question) && configured}

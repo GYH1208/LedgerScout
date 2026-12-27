@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
 import type { Signal } from '../../equity-data/src/observation-types.js';
 import { newDiscoveryJob } from '../src/discovery-runtime.js';
+import { compareEvidence } from '../src/observation-comparison.js';
 import { runObservation } from '../src/observation-runtime.js';
 
 const signal: Signal = {
@@ -15,6 +16,20 @@ const signal: Signal = {
 };
 const first = '甲团队本合同席位不变，一季度实际付款80元。';
 const second = '甲团队本合同席位不变，二季度实际付款100元。';
+
+function priorVersion(previous: DiscoveryJob, conditions: Partial<Signal> = {}) {
+  return {
+    observationId: 'obs_quarter',
+    version: 1,
+    jobId: previous.id,
+    view: '核查付款是否继续',
+    signal: { ...signal, ...conditions },
+    nextCheck: '2027-06-30',
+    horizonMonths: 12 as const,
+    confirmedAt: '2026-12-26',
+    gaps: [],
+  };
+}
 
 async function read(text: string, previous?: DiscoveryJob, conditions: Partial<Signal> = {}) {
   const observationId = 'obs_quarter';
@@ -40,17 +55,7 @@ async function read(text: string, previous?: DiscoveryJob, conditions: Partial<S
   await runObservation({
     job,
     previous,
-    prior: previous && {
-      observationId,
-      version: 1,
-      jobId: previous.id,
-      view: '核查付款是否继续',
-      signal: { ...signal, ...conditions },
-      nextCheck: '2027-06-30',
-      horizonMonths: 12,
-      confirmedAt: '2026-12-26',
-      gaps: [],
-    },
+    prior: previous && priorVersion(previous, conditions),
     save: () => {},
     signal: new AbortController().signal,
     secrets: [],
@@ -146,6 +151,105 @@ test('unselected conflicting amounts still matter when either quarter is repeate
   const omitted = await read(first + '\n上期私有备注，另有凭证记载金额为130元。');
   assert.ok(omitted.explore!.passages.every((p) => !p.text.includes('130元')));
   assert.equal((await read(second, omitted)).explore?.comparison?.direction, 'insufficient');
+});
+
+test('a separate payer or an explicit zero refund rate does not veto either quarter', async () => {
+  for (const [before, after] of [
+    ['乙团队本合同席位不变，一季度实际付款60元。', '乙团队本合同席位不变，二季度实际付款60元。'],
+    ['乙团队一季度账单已全额退款。', '乙团队二季度账单已全额退款。'],
+    ['甲团队四季度账单已全额退款。', '甲团队三季度账单已退款。'],
+    ['本季度退款率为零。', '本季度退款率为零。'],
+    ['本季度退款率为0%。', '甲团队退款率为 0.00％。'],
+    ['本季没有发生退款。', '本季未发生任何退款。'],
+  ] as const) {
+    const previous = await read(first + '\n' + before);
+    const job = await read(second + '\n' + after, previous);
+    const result = job.explore!.comparison!;
+    assert.equal(result.direction, 'supports', JSON.stringify([before, after, result]));
+    assert.equal(result.previous?.quote, first);
+    assert.equal(result.current?.quote, second);
+  }
+});
+
+test('separate named companies and explicit contracts keep independent payment records', async () => {
+  for (const [subject, other] of [
+    ['云杉科技', '山海科技'],
+    ['甲团队合同A', '甲团队合同B'],
+  ] as const) {
+    const before = subject + '席位不变，一季度实际付款80元。';
+    const current = subject + '席位不变，二季度实际付款100元。';
+    const previous = await read(before);
+    const prior = { subject, basis: '同一席位下的季度实付' };
+    const job = await read(current + '\n' + other + '席位不变，二季度实际付款60元。', previous, prior);
+    assert.equal(job.explore!.comparison!.direction, 'supports', subject);
+    const conflict = await read(current + '\n' + current.replace('100', '60'), previous, prior);
+    assert.equal(conflict.explore!.comparison!.direction, 'insufficient', subject);
+    const shared = await read(current + '\n' + other + '与' + subject + '二季度账单已全额退款。', previous, prior);
+    assert.equal(shared.explore!.comparison!.direction, 'insufficient', subject);
+  }
+});
+
+test('same-party, joint, and ambiguous adjustments still require reconciliation', async () => {
+  const previous = await read(first);
+  for (const extra of [
+    '甲团队本合同席位不变，二季度实际付款60元。',
+    '甲团队二季度账单已全额退款。',
+    '本季退款率为0.5%。',
+    '本季度退款率为零，但该笔结算已冲销。',
+    '同一团队二季度实际付款60元。',
+    '乙团队代甲团队二季度实际付款60元。',
+    '乙团队的付款记录无误，甲团队二季度账单已全额退款。',
+    '乙团队曾经核对，相关账单已退款。',
+    '乙团队二季度实际付款100元。该笔款项已退回。',
+    '同一合同二季度实付100美元。',
+    '甲团队二季度实付100欧元。',
+    '甲团队三季度账单注明二季度实付60元。',
+    '该款项在三季度已全额退款。',
+    '三季度冲销了二季度账单。',
+  ]) {
+    const job = await read(second + '\n' + extra, previous);
+    assert.equal(job.explore!.comparison!.direction, 'insufficient', extra);
+  }
+});
+
+test('only a conflicting sentence in a current authorized passage can be shown alongside the selected bill', async () => {
+  const previous = await read(first);
+  for (const extra of [second.replace('100', '60'), '甲团队二季度账单已全额退款。']) {
+    const state = (await read(second + '\n' + extra, previous)).explore!;
+    const result = state.comparison!;
+    assert.equal(result.direction, 'insufficient');
+    assert.equal(result.current?.quote, second);
+    assert.equal(result.conflict?.quote, extra);
+    const passage = state.passages.find((p) => p.id === result.conflict?.passageId);
+    assert.ok(passage?.text.includes(extra));
+    assert.equal(state.roles.business!.findings[0]!.refs.length, 1);
+  }
+  const earlier = await read(first + '\n上期私有备注，甲团队一季度已退款。');
+  const checked = await read(second, earlier);
+  assert.equal(checked.explore!.comparison!.direction, 'insufficient');
+  assert.equal(checked.explore!.comparison!.conflict, undefined);
+  assert.doesNotMatch(JSON.stringify(checked.explore!.comparison), /私有备注/);
+  const removed = await read(second + '\n本期私有备注，另有凭证记载金额为130元。', previous);
+  assert.ok(removed.explore!.passages.every((p) => !p.text.includes('130元')));
+  assert.equal(removed.explore!.comparison!.direction, 'insufficient');
+  assert.equal(removed.explore!.comparison!.conflict, undefined);
+  assert.doesNotMatch(JSON.stringify(removed.explore!.comparison), /私有备注|130元/);
+});
+
+test('an ambiguous or overlong conflict can veto a comparison without becoming a citation', async () => {
+  const previous = await read(first);
+  for (const candidate of [
+    { id: 'p_1', text: second.replace('100', '60') },
+    { id: 'p_2', text: '备注'.repeat(510) + '，该笔账单已冲销。' },
+  ]) {
+    const job = await read(second, previous);
+    const state = job.explore!;
+    state.passages.push({ ...state.passages[0]!, ...candidate });
+    const result = compareEvidence(job, priorVersion(previous), state.brief!, state.roles.business!.findings, previous);
+    assert.equal(result.direction, 'insufficient');
+    assert.equal(result.current?.quote, second);
+    assert.equal(result.conflict, undefined);
+  }
 });
 
 test('equivalent actual payment terms and explicit adjacent years preserve the confirmed direction', async () => {

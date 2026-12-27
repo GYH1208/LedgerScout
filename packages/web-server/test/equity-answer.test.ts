@@ -703,6 +703,198 @@ function statementAudit(text: string, refs = ['q_june', 'q_sept']) {
   return { granted: !!r.analysis, gaps: [...gaps] };
 }
 
+test('single amounts must match the cited period, line, segment and scale even without a currency suffix', () => {
+  for (const [text, granted] of [
+    ['2026 年第三季度营收为 1,190 百万美元，净利润为 95。', true],
+    ['2026 Q3 净利润为 0.95 亿美元。', true],
+    ['二季度净利润为205，三季度为95。', true],
+    ['前三季度累计净利润为315百万美元。', true],
+    ['第二季度净利润为95百万美元。', false],
+    ['2025年第三季度净利润为95。', false],
+    ['第三季度净利润为1,190百万美元。', false],
+    ['第三季度净利润为$177 million。', false],
+    ['第三季度净利润为315百万美元。', false],
+    ['第三季度净利润为888。', false],
+    ['第三季度营收为1,190，净利润为177。', false],
+    ['第三季度营收为1,190，净利润为205。', false],
+    ['95百万美元是二季度净利润。', false],
+    ['第三季度净利润为95百万人民币。', false],
+    ['净利润Q3为95。', true],
+    ['没有披露净利润与iPhone 17的关系。', true],
+    ['第三季度 Horizon Cloud 营业利润为177百万美元。', false],
+    ['10-Q 披露第三季度净利润为95，无法据此判断 Office 365 单独盈利。', true],
+  ] as const) {
+    const result = statementAudit(text);
+    assert.equal(result.granted, granted, text + result.gaps.join(' '));
+    assert.equal(result.gaps.length > 0, !granted);
+  }
+});
+
+test('a dollar prefix denotes whole dollars unless the claim explicitly names a scale', () => {
+  for (const [amount, granted] of [
+    ['$95', false],
+    ['USD 95', false],
+    ['95 USD', false],
+    ['$95 million', true],
+    ['USD 95,000,000', true],
+    ['95,000,000 USD', true],
+    ['$95,000,000', true],
+    ['95百万美元', true],
+    ['95', true],
+    ['95美元', false],
+  ] as const) {
+    assert.equal(statementAudit('第三季度净利润为' + amount + '。').granted, granted, amount);
+  }
+  assert.equal(statementAudit('以百万美元为单位，第三季度净利润为$95。').granted, true);
+  assert.equal(statementAudit('以千美元为单位，第三季度净利润为$95。').granted, false);
+});
+
+test('the order and direction of a comparison are checked even when no difference is given', () => {
+  for (const [text, granted] of [
+    ['净利润环比从205百万美元下降至95百万美元。', true],
+    ['净利润环比下降。', true],
+    ['营业利润同比上升，环比下降。', true],
+    ['净利润环比从95百万美元上升至205百万美元。', false],
+    ['净利润从95下降至205。', false],
+    ['净利润环比上升。', false],
+    ['净利润环比显著回升。', false],
+    ['净利润由95 → 205。', false],
+    ['第三季度净利润95百万美元（第二季度为205百万美元），环比下降53.7%。', true],
+    ['营业利润同比下降。', false],
+    ['净利润环比从96降至95。', false],
+    ['净利润从第三季度205降至第二季度95。', false],
+    ['经营利润环比从184降至177，减少95百万美元。', false],
+    ['经营利润环比从184降至177，减少8。', false],
+  ] as const) {
+    const result = statementAudit(text);
+    assert.equal(result.granted, granted, text + result.gaps.join(' '));
+  }
+  assert.equal(statementAudit('净利润环比下降。', ['q_sept']).granted, false);
+  assert.equal(statementAudit('毛利率环比上升。').granted, false);
+  assert.equal(statementAudit('仅凭本期披露无法判断净利润环比是否上升。', ['q_sept']).granted, true);
+});
+
+test('a period before the metric identifies the current side, not the first number after 从', () => {
+  for (const [text, granted] of [
+    ['第三季度净利润环比从205降至95。', true],
+    ['第二季度净利润环比从205降至95。', false],
+    ['第三季度净利润同比下降。', true],
+    ['第三季度净利润同比上升。', false],
+    ['第三季度净利润上升至95百万美元。', false],
+    ['第三季度净利润降至95百万美元。', true],
+    ['第三季度净利润为95百万美元，较上季上升。', false],
+    ['二季度净利润同比上升。', true],
+    ['第三季度净利润为96。', false],
+    ['上年同期第三季度净利润为96。', true],
+    ['本季净利润为205百万美元。', false],
+    ['上季净利润为205百万美元。', true],
+    ['上季净利润为95百万美元。', false],
+    ['第三季度净利润为95，不能据此证明某个产品盈利。', true],
+  ] as const)
+    assert.equal(statementAudit(text).granted, granted, text);
+});
+
+test('descending year columns and thousands retain exact statement labels and do not treat product names as amounts', () => {
+  const j = job('第三季度的收入、净利润和同比变化');
+  j.queries.push({ queryId: 'q_income', symbol, source: 'SEC disclosure', fetchedAt, data: {} });
+  const passages = [
+    {
+      queryId: 'q_income',
+      text:
+        'CONSOLIDATED STATEMENTS OF OPERATIONS\n(in thousands)\nThree Months Ended\nSeptember 30,\n' +
+        '2026\n2025\nRevenues\n$3,000\n$2,000\nCost of revenues\n1,500\n1,200\nNet income\n900\n600',
+    },
+  ];
+  const valid = [
+    '营收同比从200万美金增长至300万美金，增加100万美元。',
+    '第三季度营收为3,000千美元，净利润为900千美元。',
+    '2025年第三季度净利润为600，不能确定iPhone 17盈利。',
+  ];
+  const invalid = [
+    '第三季度营收为1,500千美元。',
+    '第三季度净利润为600千美元。',
+    '净利润同比从900降至600。',
+    '第三季度营收为3,000千美元且净利润为3,000千美元。',
+  ];
+  const claims = [...valid, ...invalid].map((text) => ({ text, sourceRefs: ['q_income'] }));
+  const result = checkedAnalysis({ claims }, j, passages, new Set());
+  assert.deepEqual(
+    result.analysis.split('\n\n'),
+    valid.map((text) => text + ' [q_income]'),
+  );
+});
+
+test('a rate on the only available segment cannot verify a different segment or a dollar line', () => {
+  const j = job('毛利率');
+  j.queries.push({ queryId: 'q_margin', symbol, source: 'SEC disclosure', fetchedAt, data: {} });
+  const passages = [
+    {
+      queryId: 'q_margin',
+      text: 'Gross margin percentage (dollars in millions)\n2026\n2025\nGross margin percentage:\nServices\n61.8%\n60.1%',
+    },
+  ];
+  const claims = [
+    '服务毛利率同比增加1.7个百分点。',
+    '产品毛利率达到61.8%。',
+    '产品毛利率同比上升。',
+    '净利润增幅为61.8%。',
+    '服务毛利率同比增加17个百分点。',
+    '服务毛利率下降。',
+    '服务毛利率同比增加17个基点。',
+    '服务毛利率同比增加170个基点。',
+  ].map((text) => ({ text, sourceRefs: ['q_margin'] }));
+  const result = checkedAnalysis({ claims }, j, passages, new Set());
+  assert.deepEqual(result.analysis.split('\n\n'), [
+    '服务毛利率同比增加1.7个百分点。 [q_margin]',
+    '服务毛利率同比增加170个基点。 [q_margin]',
+  ]);
+});
+
+test('an explicitly named different segment cannot inherit the only segment row', async () => {
+  const f = harness('对比最近两份 10-Q 的 Horizon Cloud 营业利润变化原因。', segment);
+  const result = await f.run(async () => ({
+    content: JSON.stringify({
+      claims: [
+        'Horizon Cloud 营业利润环比上升。',
+        'Retail 营业利润环比上升。',
+        'Retail 营业利润为133百万美元。',
+      ].map((text) => ({ text, sourceRefs: ['q_report1', 'q_report3'] })),
+    }),
+  }));
+  assert.equal(result.answer?.analysis, 'Horizon Cloud 营业利润环比上升。 [q_report1] [q_report3]');
+});
+
+test('percentage points use both dated cells from the same margin row in chronological order', async () => {
+  const f = harness('最新 10-K 如何解释 Services gross margin 的变化？', () =>
+    gross.replace('Services\n61.8', 'Products\n39.4\n%\n38.0\n%\nServices\n61.8'),
+  );
+  const valid = [
+    '服务毛利率从60.1%升至61.8%，增加1.7个百分点。',
+    '2025年服务毛利率为60.1%，2026年为61.8%。',
+    '产品毛利率由38.0%提高至39.4%，上升 1.4 个百分点。',
+  ];
+  const invalid = [
+    '服务毛利率从60.1%升至61.8%，增加17个百分点。',
+    '服务毛利率从61.8%下降至60.1%。',
+    '服务毛利率从60.1%升至61.8%，减少1.7个百分点。',
+    '服务毛利率从60.1%升至61.8%，增加1.7%。',
+    '2026年服务毛利率为60.1%。',
+    '服务毛利率为39.4%。',
+    '服务毛利额为61.8百万美元。',
+  ];
+  const result = await f.run(async () => ({
+    content: JSON.stringify({
+      claims: [...valid, ...invalid].map((text) => ({ text, sourceRefs: ['q_report2'] })),
+    }),
+  }));
+  assert.deepEqual(
+    result.answer?.analysis.split('\n\n'),
+    valid.map((text) => text + ' [q_report2]'),
+  );
+  assert.equal(result.status, 'partial');
+  assert.ok(result.answer?.dataGaps.length);
+});
+
 test('directly reproducible quarter changes use both numbers on the same row with signed amounts and rounded percentages', () => {
   for (const [text, refs] of [
     ['Horizon Cloud 单季营业利润为132百万美元，较上年同期的71百万美元增加61百万美元。', ['q_sept']],
@@ -881,4 +1073,128 @@ test('a year-ago comparison alone cannot support an assertion of a sequential de
   assert.ok(!statementAudit(mixed, ['q_sept']).granted);
   assert.ok(statementAudit('净利润从上年同期的96百万美元降至95百万美元，不能证明环比回落。', ['q_sept']).granted);
   assert.ok(statementAudit('净利润同比从96百万美元降至95百万美元，环比从205百万美元降至95百万美元。').granted);
+});
+
+test('filing dates, reporting dates and parenthesized units play different roles in a statement', () => {
+  for (const [text, granted] of [
+    [
+      '该报告为 2026-10-31 提交的 10-Q，截至 2026 年 9 月 30 日止三个月营收 1,190（百万美元）；Revenues 同期数为 2025 年的 885（百万美元）。',
+      true,
+    ],
+    [
+      '10-Q（2026-10-31 报送）列出截至 9 月 30 日的三个月（单位：百万）：2026 年营收 1190、净利润 95；2025 年营收 885、净利润 96。',
+      true,
+    ],
+    [
+      '截至 2026 年 9 月 30 日止三个月净利润（Net income）为 95（百万美元），2025 年同期为 96（百万美元）。',
+      true,
+    ],
+    ['截至 2026 年 6 月 30 日止三个月净利润（Net income）为 95（百万美元）。', false],
+    ['截至 2026 年 9 月 29 日止三个月净利润为 95（百万美元）。', false],
+    ['截至 2026 年 9 月 30 日止三个月净利润为 95（亿美元）。', false],
+    ['截至 9 月 30 日的三个月（单位：千）：2026 年营收 1190、净利润 95。', false],
+    ['2025 年营收 885、净利润 95。', false],
+    ['净利润为2026。', false],
+  ] as const)
+    assert.equal(statementAudit(text, ['q_sept']).granted, granted, text);
+});
+
+test('explicit dates and repeated endpoints still require the same signed change and magnitude', () => {
+  const start =
+    '净利润环比：截至 2026 年 9 月 30 日止三个月为 95 百万美元，较截至 2026 年 6 月 30 日止三个月的 205 百万美元变为 ';
+  for (const [text, granted] of [
+    [start + '95 百万美元，方向为下降，变化额为 -110 百万美元（减少 110 百万美元）。', true],
+    [start + '205 百万美元，方向为下降，变化额为 -110 百万美元。', false],
+    [start + '95 百万美元，方向为下降，变化额为 +110 百万美元。', false],
+    [start + '95 百万美元，方向为下降，变化额为 -110 百万美元（减少 111 百万美元）。', false],
+    [
+      '净收益由 6 月季度的 205 百万变为 9 月季度的 95 百万，环比方向为下降，变化额为 -110 百万（降幅 110 百万）。',
+      true,
+    ],
+    ['净收益由 9 月季度的 205 百万变为 6 月季度的 95 百万，环比方向为下降，变化额为 -110 百万。', false],
+    [
+      '其他收益（费用）净额分别为：截至 2026 年 9 月 30 日止三个月 -35 百万美元，截至 2026 年 6 月 30 日止三个月 110 百万美元。',
+      true,
+    ],
+    ['截至 2026-09-30 的三个月净利润 205 百万美元。', false],
+  ] as const)
+    assert.equal(statementAudit(text).granted, granted, text);
+});
+
+test('an explicitly shared quarterly value and zero change must be true on both cited dates', async () => {
+  const f = harness('查最近两季 10-Q 的营收和净利润。', income);
+  const claims = [
+    '营收环比：两个相邻单季（截至 2026 年 9 月 30 日止三个月与截至 2026 年 6 月 30 日止三个月）在原表「Revenues」行均列为 125 百万美元，环比持平，变化额为 0 百万美元。',
+    '营收由 6 月季度的 125 百万变为 9 月季度的 125 百万，环比方向为持平（变化额 0 百万）。',
+    '净利润环比：两季均为 26 百万美元，环比持平，变化额为 0 百万美元。',
+    '营收环比：截至 2026 年 9 月 30 日与截至 2026 年 3 月 31 日的单季均为 125 百万美元，变化额为 0 百万美元。',
+    '营收环比：截至 2026 年 9 月 30 日与截至 2026 年 9 月 30 日的单季均为 125 百万美元，变化额为 0 百万美元。',
+    '营收环比：两季均为 125 百万美元，环比持平，变化额为 1 百万美元。',
+  ].map((text) => ({ text, sourceRefs: ['q_report1', 'q_report3'] }));
+  const result = await f.run(async () => ({ content: JSON.stringify({ claims }) }));
+  assert.deepEqual(
+    result.answer?.analysis.split('\n\n'),
+    claims.slice(0, 2).map((c) => c.text + ' [q_report1] [q_report3]'),
+  );
+});
+
+test('table years label ordered rates, and a follow-up point difference stays bound to that row', async () => {
+  const f = harness('最新 10-K 如何解释 Services gross margin 的变化？', () => gross);
+  const years =
+    '据最新 10-K（2026-08-21 提交），2026 与 2025 年度表中，Services gross margin percentage 分别为 ';
+  const change = '；该指标与销售额、毛利额不同。按表头所列年度，本年（2026）较前一年（2025）上升 ';
+  const claims = [
+    years + '61.8% 和 60.1%' + change + '1.7 个百分点。',
+    '10-K（filed 2026-08-21）中的“Gross margin percentage:”分项列示 Services 为 2026 年 61.8%、2025 年 60.1%（表头两列依次为 2026、2025）。',
+    years.replace('2026-08-21', '2026-10-31') + '61.8% 和 60.1%' + change + '1.7 个百分点。',
+    years.replace('2026-08-21 提交', 'filed 2026-08-20') + '61.8% 和 60.1%' + change + '1.7 个百分点。',
+    years + '60.1% 和 61.8%' + change + '1.7 个百分点。',
+    years + '61.8% 和 60.1%' + change + '17 个百分点。',
+    years + '61.8% 和 60.1%。本年（2026）较前一年（2025）下降 1.7 个百分点。',
+    years + '61.8% 和 60.1%。本年（2026）较前一年（2024）上升 1.7 个百分点。',
+    'Products gross margin percentage 分别为 61.8% 和 60.1%。',
+    '“Gross margin percentage:”分项列示 Products 为 2026 年 61.8%、2025 年 60.1%。',
+    '“Gross margin percentage:”分项列示 Services 为 2026 年 61.8%、2025 年 60.1%（表头两列依次为 2025、2026）。',
+  ].map((text) => ({ text, sourceRefs: ['q_report2'] }));
+  const result = await f.run(async () => ({ content: JSON.stringify({ claims }) }));
+  assert.deepEqual(
+    result.answer?.analysis.split('\n\n'),
+    claims.slice(0, 2).map((c) => c.text + ' [q_report2]'),
+  );
+});
+
+test('a year in parentheses after an amount labels that amount within the stated duration', () => {
+  for (const [text, granted] of [
+    [
+      '前九个月累计数据（单位：百万）：营收 1701（2025）与 2199（2026）、净利润 201（2025）与 315（2026）。',
+      true,
+    ],
+    ['前九个月累计数据（单位：百万）：营收 2199（2025）与 1701（2026）。', false],
+    ['三个月单季数据：净利润 201（2025）与 315（2026）。', false],
+    ['前九个月累计数据（单位：百万）：净利润 201（2025）与 888（2026）。', false],
+  ] as const)
+    assert.equal(statementAudit(text, ['q_sept']).granted, granted, text);
+});
+
+test('a bilingual rate attribution cannot rely on the explanation for sales or gross profit dollars', async () => {
+  const f = harness('最新 10-K 如何解释 Services gross margin 的变化？', () => gross);
+  const claims = [
+    'Services gross margin percentage 上升主要来自服务构成的不同，并被更高的成本部分抵消。',
+    'Services gross margin percentage 上升主要来自广告。',
+    'Services gross margin percentage 上升主要来自净销售额增加。',
+  ].map((text) => ({ text, sourceRefs: ['q_report2'] }));
+  const result = await f.run(async () => ({ content: JSON.stringify({ claims }) }));
+  assert.equal(result.answer?.analysis, claims[0]!.text + ' [q_report2]');
+});
+
+test('reporting dates in a comparison note still have to identify the two cited periods', () => {
+  for (const [text, granted] of [
+    ['两份报表对应期间分别截至 9 月 30 日和 6 月 30 日。', true],
+    ['两份报表对应期间分别截至 3 月 30 日和 6 月 30 日。', false],
+    ['两份报表对应期间分别截至 9 月 30 日和 9 月 30 日。', false],
+    ['证据不足以核实净利润环比是否上升。', true],
+    ['净利润环比下降的具体原因证据不足。', true],
+    ['净利润环比上升的具体原因证据不足。', false],
+  ] as const)
+    assert.equal(statementAudit(text).granted, granted, text);
 });

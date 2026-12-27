@@ -49,7 +49,7 @@ function ThesisEditor({ initial, expectedVersion=0, proposalId, themes, busy, sa
   </form>;
 }
 
-function JobDetails({ job, busy, cancel, resume }) {return <section className="eq-card ds-job" aria-live={job.status==='loading'?'polite':undefined}><div className="ds-card-heading"><strong>{{refresh:'数据更新',scan:'主题扫描',review:'观点复核',explore:'观察研究'}[job.kind]} · {STATUS[job.status]??job.status}</strong><span className="eq-muted">{dt(job.createdAt)}</span></div><p>本轮范围：{job.symbols?.join('、')||'无'} · 已完成 {job.completed?.join('、')||'尚无'} · 剩余 {job.remaining?.join('、')||'无'}</p><p className="eq-run-counts">模型 {job.counts?.modelRequests??0} · 工具 {job.counts?.toolCalls??0} · 数据请求 {job.counts?.dataHttpRequests??0} · {((job.counts?.elapsedMs??0)/1000).toFixed(1)} 秒 · Token {job.tokenUsage?.totalTokens??0}{job.tokenUsage?.unknownRequests>0&&`（${job.tokenUsage.unknownRequests} 次用量未知）`}</p>{job.errors?.map((e,i)=><p className="eq-error" key={i}>{e.symbol}：{e.code}</p>)}{job.error&&<p className="eq-error">{job.error}</p>}<TextList items={job.gaps} empty="本轮未额外列出缺口；请结合实际完成范围判断。"/>{job.checks?.length>0&&<details><summary>实际来源检查 · {job.checks.length} 项</summary>{job.checks.map((c,i)=><div className="ds-source-check" key={`${c.sourceId}-${i}`}><b>{c.symbol} · {CHECK[c.status]??c.status}</b><p>{c.reason}</p><p className="eq-muted">检查时间 {dt(c.checkedAt)} · 文档 {c.documentIds?.length??0} 份</p><SourceLink url={c.url}/></div>)}</details>}<div className="eq-inline">{job.status==='loading'&&<button className="eq-button" disabled={busy} onClick={()=>cancel(job.id)}>取消本轮</button>}{job.resumable&&job.status!=='loading'&&<button className="eq-button" disabled={busy} onClick={()=>resume(job.id)}>显式恢复此任务</button>}</div></section>;}
+function JobDetails({ job, busy, cancel, resume }) {return <section className="eq-card ds-job" aria-live={job.status==='loading'?'polite':undefined}><div className="ds-card-heading"><strong>{{refresh:'数据更新',scan:'主题扫描',review:'观点复核',explore:'观察研究'}[job.kind]} · {STATUS[job.status]??job.status}</strong><span className="eq-muted">{dt(job.createdAt)}</span></div><p>本轮范围：{job.symbols?.join('、')||'无'} · 已完成 {job.completed?.join('、')||'尚无'} · 剩余 {job.remaining?.join('、')||'无'}</p><p className="eq-run-counts">模型 {job.counts?.modelRequests??0} · 工具 {job.counts?.toolCalls??0} · 数据请求 {job.counts?.dataHttpRequests??0} · {((job.counts?.elapsedMs??0)/1000).toFixed(1)} 秒 · Token {job.tokenUsage?.totalTokens??0}{job.tokenUsage?.unknownRequests>0&&`（${job.tokenUsage.unknownRequests} 次用量未知）`}</p>{job.errors?.map((e,i)=><p className="eq-error" key={i}>{e.symbol}：{e.code}</p>)}{job.error&&<p className="eq-error">{job.error}</p>}{job.gaps && <TextList items={job.gaps} empty="本轮未额外列出缺口，请结合实际完成范围判断。"/>}{job.checks?.length>0&&<details><summary>实际来源检查 · {job.checks.length} 项</summary>{job.checks.map((c,i)=><div className="ds-source-check" key={`${c.sourceId}-${i}`}><b>{c.symbol} · {CHECK[c.status]??c.status}</b><p>{c.reason}</p><p className="eq-muted">检查时间 {dt(c.checkedAt)} · 文档 {c.documentIds?.length??0} 份</p><SourceLink url={c.url}/></div>)}</details>}<div className="eq-inline">{job.status==='loading'&&<button className="eq-button" disabled={busy} onClick={()=>cancel(job.id)}>取消本轮</button>}{job.resumable&&job.status!=='loading'&&<button className="eq-button" disabled={busy} onClick={()=>resume(job.id)}>显式恢复此任务</button>}</div></section>;}
 
 function OpportunityCard({ opportunity:o, job, theme, open, draft, handoff, busy }) {return <article className="eq-card ds-opportunity"><div className="ds-tags"><span>{theme}</span><span>商业阶段：{STAGE[o.stage]??o.stage}（分析标签）</span></div><h3>{o.title}</h3><h4>变化与传导机制</h4><p>{o.mechanism}</p><h4>为什么现在研究</h4><p>{o.whyNow}</p><h4>支持证据</h4><Claims claims={o.support} open={open} empty="本轮未找到足够支持证据。"/><h4>反对证据</h4><Claims claims={o.opposing} open={open} empty="本轮未找到反对证据，不代表风险已排除。"/><h4>明确未知与缺口</h4><TextList items={o.gaps}/><h4>候选公司及受益机制</h4>{o.candidates.map((c,i)=><div className="ds-candidate" key={`${c.symbol}-${i}`}><div><b>{c.symbol}</b><p>{c.role}</p><small>{SCOPE[c.exposure]}</small></div><button className="eq-button" disabled={busy} onClick={()=>handoff(job.id,o.id,c.symbol)}>进入公司研究</button></div>)}<h4>未来 12–24 个月验证事项</h4><TextList items={o.checks}/><p>下一节点：{o.nextCheck}</p><p>削弱／失效条件：{o.invalidation}</p><p className="eq-muted">本轮授权覆盖：{job.symbols?.join('、')} · 分析版本 {job.id} · {dt(job.createdAt)}。引用的原始发布日期与获取时间可点开查看。</p><button className="eq-button" disabled={busy} onClick={()=>draft(job,o)}>建立观点草稿</button></article>;}
 
@@ -68,19 +68,65 @@ export default function DiscoveryApp({ onCompany, observationProps, view='discov
   const [selected,setSelected]=useState([]),[theme,setTheme]=useState(''),[question,setQuestion]=useState(''),[catalog,setCatalog]=useState(null),[editor,setEditor]=useState(null),[evidence,setEvidence]=useState(null),[history,setHistory]=useState(null);
   const mounted=useRef(false),timer=useRef(),evidenceVersion=useRef(0),historyVersion=useRef(0),inFlight=useRef(false),evidencePanel=useRef(null),editorPanel=useRef(null),historyPanel=useRef(null);
   const busy=pending||isDiscoveryRunning(state), themes=state?.themes??[], members=state?.universe?.members??[];
-  async function read(signal) {const value=await discoveryApi.state(signal);if(mounted.current&&!signal?.aborted){setState(value);setError('');setSelected(old=>old.filter(s=>value.universe.members.some(m=>m.symbol===s)));}return value;}
-  function schedule(data) {clearTimeout(timer.current);if(mounted.current&&isDiscoveryRunning(data))timer.current=setTimeout(async()=>{try{schedule(await read());}catch(e){if(mounted.current)setError(e.message);}},1500);}
-  useEffect(()=>{mounted.current=true;const controller=new AbortController();read(controller.signal).then(schedule).catch(e=>{if(e.name!=='AbortError'&&mounted.current)setError(e.message);});return()=>{mounted.current=false;controller.abort();clearTimeout(timer.current);evidenceVersion.current++;historyVersion.current++;};},[]);
+  const reader = useRef(null);
+  async function refresh(previous) {
+    clearTimeout(timer.current);
+    reader.current?.abort();
+    const controller = new AbortController();
+    reader.current = controller;
+    const { signal } = controller;
+    try {
+      const value = previous ? await discoveryApi.poll(previous, signal) : await discoveryApi.state(signal);
+      if (signal.aborted) return;
+      setState(value);
+      setError('');
+      if (previous?.universe !== value.universe)
+        setSelected(old => old.filter(s => value.universe.members.some(m => m.symbol === s)));
+      if (isDiscoveryRunning(value)) timer.current = setTimeout(() => refresh(value), 1500);
+    } catch (e) {
+      if (!signal.aborted) setError(e.message);
+    }
+  }
+  useEffect(() => {
+    mounted.current = true;
+    refresh();
+    return () => {
+      mounted.current = false;
+      reader.current?.abort();
+      clearTimeout(timer.current);
+      evidenceVersion.current++;
+      historyVersion.current++;
+    };
+  }, []);
   useEffect(()=>{if(evidence?.loading)evidencePanel.current?.scrollIntoView({block:'start'});},[evidence?.loading,evidence?.id,evidence?.chunkId]);
   useEffect(()=>{if(editor)editorPanel.current?.scrollIntoView({block:'start'});},[editor]);
   useEffect(()=>{if(history?.loading)historyPanel.current?.scrollIntoView({block:'start'});},[history?.loading,history?.id]);
-  async function action(fn,message) {if(inFlight.current)return;inFlight.current=true;setPending(true);setNotice('');try{const result=await fn();if(mounted.current){if(message)setNotice(message);schedule(await read());}return result??true;}catch(e){if(mounted.current)setNotice(e.message);return null;}finally{inFlight.current=false;if(mounted.current)setPending(false);}}
+  async function action(fn, message) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setNotice('');
+    try {
+      const result = await fn();
+      if (mounted.current) {
+        if (message) setNotice(message);
+        await refresh(result?.jobId || result?.requested ? state : undefined);
+      }
+      return result ?? true;
+    } catch (e) {
+      if (mounted.current) setNotice(e.message);
+      return null;
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setPending(false);
+    }
+  }
   async function run(kind) {try{const symbols=selectedDiscoverySymbols(selected,kind==='refresh'?5:10);if(kind==='scan'&&symbols.some(symbol=>!state.companies?.some(c=>c.symbol===symbol&&c.documents?.length)))throw Error('主题扫描只能选择已有缓存披露正文的公司；请先显式更新缺失资料。');await action(()=>discoveryApi[kind]({symbols,...(kind==='scan'&&question.trim()?{question:question.trim()}:{})}),kind==='refresh'?'数据更新已提交。下一批需要再次选择并点击。':'主题扫描已提交；仅读取本轮明确选择的缓存公司。');}catch(e){setNotice(e.message);}}
   async function openDocument(id,query='',offset=0,chunkId) {const version=++evidenceVersion.current;setEvidence({id,query,chunkId,loading:true});try{const data=await discoveryApi.document(id,query,offset);if(mounted.current&&version===evidenceVersion.current)setEvidence({id,query,chunkId,...data});}catch(e){if(mounted.current&&version===evidenceVersion.current)setEvidence({id,query,chunkId,error:e.message});}}
   function openCitation(citation) {const id=citationDocumentId(citation.chunkId);if(!id){setNotice('引用缺少有效文档片段定位。');return;}openDocument(id,citation.quote,0,citation.chunkId);}
   async function openHistory(id) {const version=++historyVersion.current;setHistory({id,loading:true});try{const data=await discoveryApi.thesis(id);if(mounted.current&&version===historyVersion.current)setHistory({id,...data});}catch(e){if(mounted.current&&version===historyVersion.current)setHistory({id,error:e.message});}}
   async function handoff(jobId,opportunityId,symbol) {const data=await action(()=>discoveryApi.handoff({jobId,opportunityId,symbol}));if(data&&mounted.current)onCompany?.(data);}
-  const jobs=state?.jobs??[], scanJobs=jobs.filter(j=>j.kind==='scan'), active=state?.activeJob;
+  const active=state?.activeJob, scanJobs=(state?.jobs??[]).filter(j=>j.kind==='scan' && j.id!==active?.id);
   const thesisVersions=state?.theses??[], latest=[...new Map([...thesisVersions].sort((a,b)=>b.version-a.version).map(t=>[t.id,t])).keys()].map(id=>thesisVersions.filter(t=>t.id===id).sort((a,b)=>b.version-a.version)[0]);
   const coverage=state?.coverage;
   const coveragePanel=state&&<><div className="eq-summary-row ds-coverage">{[['目录公司',coverage?.catalog??members.length],['已核验证券',coverage?.verified??0],['有正文证据',coverage?.withEvidence??0],['准备状态',coverage?.prepared?'已准备':'待准备']].map(([label,value])=><div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div><p className="eq-muted">目录 v{state.universe?.version} · {dt(state.universe?.createdAt)} · 当前选中 {selected.length} 家。{coverage?.prepared?'有限范围准备已满足。':'准备要求：至少 5 家已核验证券、3 家有可定位 AI 应用证据、覆盖 2 类主题；实际结果以上方统计与来源为准。'}主题已覆盖：{Array.isArray(coverage?.themesReady)?coverage.themesReady.map(t=>themes.find(x=>x.id===t)?.label??t).join('、')||'尚无':coverage?.themesReady??'尚无'}。</p><p className="eq-muted">浏览与筛选只读本机记录。目录分类不代表已验证受益，不提供收益排名或交易执行。</p>

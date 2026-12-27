@@ -2,6 +2,38 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as api from '../src/discovery-api.js';
 
+test('progress polling keeps the catalog during a run, then reloads the complete state exactly once', async () => {
+  const initial = { companies: [{ symbol:'MSFT' }], busy: false, jobs: [] };
+  const running = { id:'j1', status:'loading', completed:['MSFT'] };
+  const finished = { companies: [{ symbol:'MSFT', documents:['new'] }], busy:false, jobs:[{ id:'j1', status:'completed' }] };
+  const replies = [{ busy:true }, { busy:true, activeJob:running }, { busy:false }, finished];
+  const paths = [];
+  const signal = new AbortController().signal;
+  const client = api.createDiscoveryApi(async (url, options) => {
+    paths.push(url.split('/').pop());
+    assert.equal(options.signal, signal);
+    return {ok:true, json:async () => replies.shift()};
+  });
+  const external = await client.poll(initial, signal);
+  assert.equal(external.busy, true);
+  assert.equal(external.companies, initial.companies);
+  const next = await client.poll(external, signal);
+  assert.deepEqual(next.activeJob, running);
+  assert.equal(next.companies, initial.companies);
+  assert.deepEqual(await client.poll(next, signal), finished);
+  assert.deepEqual(paths, ['state?view=progress', 'state?view=progress', 'state?view=progress', 'state']);
+});
+
+test('a different job between progress polls refreshes the previous result even if the service is still busy', async () => {
+  const initial = { busy:true, activeJob:{ id:'one' }, jobs:[] };
+  const change = { busy:true, activeJob:{ id:'two' } };
+  const latest = { ...change, jobs:[{ id:'one', status:'partial' }] };
+  const client = api.createDiscoveryApi(async url => ({
+    ok:true, json:async () => url.endsWith('state?view=progress') ? change : latest,
+  }));
+  assert.deepEqual(await client.poll(initial), latest);
+});
+
 test('discovery selection normalizes symbols and enforces explicit bounded batches', () => {
   assert.equal(typeof api.parseDiscoverySymbols, 'function');
   assert.deepEqual(api.parseDiscoverySymbols('aapl，MSFT aapl BRK.B'), ['AAPL', 'MSFT', 'BRK.B']);

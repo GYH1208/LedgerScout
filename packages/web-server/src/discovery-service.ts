@@ -131,6 +131,20 @@ export function createDiscoveryService(options:Options){
     const chunks=await chunksFor(companies);
     const support=validateCitations(input.support,chunks),opposing=validateCitations(input.opposing,chunks);if(!support.length||support.length!==input.support.length||opposing.length!==input.opposing.length)fail(400,'观点必须引用本轮有效的原文片段及逐字引文');input.support=support;input.opposing=opposing;
   }
+  const busy = () => Boolean(active) || accepting || Boolean(options.externalBusy?.());
+  function progress() {
+    if (!active) return safe({ busy: busy() });
+    // Poll only the in-memory checkpoint. Full jobs may contain evidence and
+    // projecting an observation can load the previous version of its sources.
+    const { id, kind, status, createdAt, symbols, completed, remaining, counts, tokenUsage, input, explore } = active.job;
+    return safe({
+      busy: true,
+      activeJob: {
+        id, kind, status, createdAt, symbols, completed, remaining, counts, tokenUsage,
+        ...(explore && { observationId: input.explore?.observationId, explore: { stage: explore.stage } }),
+      },
+    });
+  }
   async function state(){
     const universe=store.universe(),unavailable:string[]=[];
     // Only the read-only catalog may degrade. Retry per symbol if the bulk
@@ -156,11 +170,11 @@ export function createDiscoveryService(options:Options){
     const jobs=store.jobs({companiesOnly:true}).map(j=>({...projection(j,store),resumable:canResume(j)}));
     const lightThesis=(t:ReturnType<DiscoveryStore['thesis']>)=>t?{...t,companies:t.companies.map(({snapshot,...c})=>c)}:undefined;
     const warning=unavailable.length?`${unavailable.join('、')} 的本机缓存缺失或未通过校验，已从可用材料中移除。请检查公司缓存。仍可查看观察和使用其他材料。`:undefined;
-    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2,warning},configured:configured(),busy:Boolean(active)||accepting||Boolean(options.externalBusy?.()),activeJob:active?projection(active.job,store):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
+    return safe({themes:THEMES,universe,companies,coverage:{catalog:universe.members.length,verified,withEvidence,themesReady:themes.size,prepared:verified>=5&&withEvidence>=3&&themes.size>=2,warning},configured:configured(),busy:busy(),activeJob:active?projection(active.job,store):undefined,jobs,theses:store.theses().map(lightThesis),proposals:store.proposals().map(p=>({...p,companies:p.companies.map(({snapshot,...c})=>c)}))});
   }
   async function route(method:string,path:string,body:Record<string,unknown>,params:URLSearchParams):Promise<{status:number;value:unknown}>{
     if(closed)fail(503,'发现研究服务正在关闭');
-    if(method==='GET'&&path==='/state')return{status:200,value:await state()};
+    if(method==='GET'&&path==='/state')return{status:200,value:params.get('view')==='progress'?progress():await state()};
     if(method==='GET'&&path.startsWith('/observations'))return observations.route(method,path,body,params);
     const docMatch=/^\/documents\/([a-zA-Z0-9_-]{1,100})$/.exec(path);
     if(method==='GET'&&docMatch){

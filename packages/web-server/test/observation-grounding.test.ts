@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
-import type { Signal } from '../../equity-data/src/observation-types.js';
+import type { Brief, Signal } from '../../equity-data/src/observation-types.js';
 import { newDiscoveryJob } from '../src/discovery-runtime.js';
 import { runObservation } from '../src/observation-runtime.js';
 import { materialKey } from '../src/observation-evidence.js';
+import { premiseIssue } from '../src/observation-grounding.js';
+import { alignPaymentSignal } from '../src/observation-signal.js';
 
 const signal: Signal = {
   subject: '甲团队的额外计费',
@@ -324,6 +326,10 @@ test('pronoun-only receipt citations include their exact preceding line and an u
   assert.match(comparison.reason, /不同|冲突/);
   assert.equal(comparison.current?.quote, second);
   assert.equal(comparison.current?.offset, 0);
+  assert.equal(comparison.conflict?.quote, second.replace('13', '8'));
+  assert.equal(comparison.conflict?.offset, (second + '该笔为续费实付。').length);
+  const reread = await server.get(path + '/jobs/' + updated.id + '/passages/' + comparison.conflict.passageId);
+  assert.equal(reread.text.slice(comparison.conflict.offset), comparison.conflict.quote);
   assert.doesNotMatch(updated.explore.brief.rationale, /已增长|已上升/);
   data.pro.push(fact('另一份结算记录有待核对。', 3));
   const double = await server.run(path, {
@@ -335,7 +341,8 @@ test('pronoun-only receipt citations include their exact preceding line and an u
   });
   assert.equal(double.explore.comparison.direction, 'insufficient');
   assert.match(double.explore.comparison.reason, /不同|冲突/);
-  assert.equal(double.explore.comparison.current, undefined);
+  assert.equal(double.explore.comparison.current?.quote, second);
+  assert.equal(double.explore.comparison.conflict?.quote, second.replace('13', '8'));
 });
 
 test('a settlement expressed only as 实付 remains selectable even if it shares no terms with the question', async () => {
@@ -521,6 +528,386 @@ test('a claimed payment by the wrong party or in the wrong period cannot remain 
   });
   assert.doesNotMatch(JSON.stringify(job.explore!.brief), /乙团队上月已付款/);
   assert.ok(job.explore!.brief?.signalWarning);
+});
+
+test('a prediction of future use by the same team does not assert an observed future payment', async () => {
+  for (const subject of ['同一团队', '云杉科技']) {
+    const quote = '本季' + subject + '为额外测试分钟实际付费。';
+    for (const claim of [
+      subject + '下季还会为额外测试分钟付费。',
+      '我预计' + subject + '下季仍会继续实付。',
+    ]) {
+      const job = await review(quote, { ...answer(), claim, signal: { ...signal, subject } });
+      assert.equal(job.explore!.brief!.claim, claim);
+      assert.equal(job.explore!.brief!.signalWarning, undefined);
+    }
+  }
+});
+
+for (const roles of [false, true]) {
+  const strategy = roles ? 'roles' : 'single';
+  const options = { roles, question: '本季是谁付了服务费？' };
+  const quotedPayment = (claim: string, subject: string) => ({
+    ...answer(),
+    pro: [fact(claim)],
+    claim,
+    rationale: claim,
+    signal: { ...signal, subject },
+  });
+
+  test(strategy + ' accepts the receiver perspective on the same charge and a follow-up hypothesis', async () => {
+    const quote = '云杉科技本季已向山海科技支付云存储费。';
+    const claim = '我预计山海科技向云杉科技收取的云存储费会出现后续期实付或续费凭据，值得追踪。';
+    const inference = '原句显示云杉科技本季已向山海科技实付云存储费，可支持山海科技拥有该产品的直接付款凭据。';
+    const rationale = '云存储有本季实付，优先查后续；单次安装费虽值得查，暂列后查。';
+    for (const subject of ['山海科技向云杉科技收取的云存储费', '云杉科技向山海科技支付的云存储费']) {
+      const job = await review(
+        quote + '山海科技本季已向云杉科技支付安装费。',
+        {
+          ...answer(),
+          claim,
+          rationale,
+          pro: [fact(inference)],
+          signal: {
+            ...signal,
+            subject,
+            supports: '出现后续期独立实付凭据',
+            weakens: '出现冲销、免费延续或不再续费凭据',
+          },
+        },
+        options
+      );
+      const finding = job.explore!.roles.business!.findings[0]!;
+      assert.equal(finding.refs[0]!.quote, quote);
+      assert.equal(finding.inference, inference);
+      assert.equal(finding.attribution, 'customer');
+      assert.equal(job.explore!.brief!.claim, claim);
+      assert.equal(job.explore!.brief!.rationale, rationale);
+      assert.equal(job.explore!.brief!.signalWarning, undefined);
+    }
+  });
+
+  test(strategy + ' keeps a separate reverse charge as background, not as evidence against renewal', async () => {
+    const storage = '云杉科技本季已向山海科技支付云存储费。';
+    const installation = '山海科技本季已向云杉科技支付安装费。';
+    const subject = '山海科技向云杉科技收取的云存储费';
+    for (const [extra, adverse] of [
+      ['安装仅发生一次。', false],
+      ['该安装费将从下季云存储费抵扣。', true],
+      ['云存储费随后已全额退款。', true],
+    ] as const) {
+      const reply = quotedPayment('我预计' + subject + '会在后续结算中再次出现。', subject);
+      reply.contra = [
+        { ...fact('反向付款涉及安装服务。', 2), refs: [2, 3].map((sentence) => ({ passageId: 'p_1', sentence })) },
+      ];
+      const job = await review(storage + installation + extra, reply, options);
+      const state = job.explore!;
+      assert.deepEqual(state.brief?.contra, adverse ? ['challenge:0'] : [], extra);
+      assert.equal(state.roles.challenge!.findings[0]!.refs[0]!.quote, installation);
+    }
+  });
+
+  test(strategy + ' does not switch the fee or direction in a proposed payment check', async () => {
+    const quote = '云杉科技本季已向山海科技支付云存储费。';
+    for (const subject of [
+      '云杉科技向山海科技收取的云存储费',
+      '云杉科技向山海科技支付的安装费',
+      '山海科技已支付云存储费',
+      '云杉科技已支付安装费',
+    ]) {
+      const job = await review(quote, quotedPayment(quote, subject), options);
+      assert.equal(job.explore!.brief!.claim, quote);
+      assert.ok(job.explore!.brief!.signalWarning, subject);
+    }
+  });
+
+  test(strategy + ' keeps a named payer and the exact receipt when settlement words differ', async () => {
+    for (const subject of ['云杉科技', '青松医院', '林晓雨', 'Aurora Labs']) {
+      const quote = subject + '本季已实付服务费。';
+      const claim = subject + '本季已支付服务费。';
+      const job = await review(quote, quotedPayment(claim, subject), options);
+      const brief = job.explore!.brief!;
+      const finding = job.explore!.roles.business!.findings[0]!;
+      assert.equal(finding.refs[0]?.quote, quote);
+      assert.equal(finding.inference, claim);
+      assert.equal(brief.claim, claim);
+      assert.equal(brief.rationale, claim);
+      assert.equal(brief.signalWarning, undefined);
+    }
+  });
+
+  test(strategy + ' corrects an invented payer and requires review without altering the receipt', async () => {
+    for (const [source, wrong] of [
+      ['云杉科技', '山海科技'],
+      ['青松医院', '白桦医院'],
+      ['远山海科技', '山海科技'],
+      ['星港物流', '南岭物流'],
+      ['林晓雨', '张明'],
+      ['Aurora Labs', 'Kepler Labs'],
+      ['该客户', '陈先生'],
+    ] as const) {
+      const quote = source + '本季已实付服务费。';
+      const claim = wrong + '本季已实付服务费。';
+      const job = await review(quote, quotedPayment(claim, wrong), options);
+      const brief = job.explore!.brief!;
+      const finding = job.explore!.roles.business!.findings[0]!;
+      assert.equal(finding.refs[0]?.quote, quote);
+      for (const value of [finding.inference, brief.claim!, brief.rationale])
+        assert.ok(!value.includes(wrong), value);
+      assert.equal(finding.attribution, 'unknown');
+      assert.match(brief.signalWarning ?? '', /主体|付款人|付款方/);
+      assert.equal(job.counts.modelRequests, roles ? 4 : 1);
+      assert.equal(job.counts.dataHttpRequests, 0);
+    }
+  });
+
+  test(strategy + ' binds the transfer direction and payment status to the cited party', async () => {
+    for (const [quote, claim] of [
+      ['云杉科技本季已向山海科技支付服务费。', '山海科技本季已实付服务费。'],
+      ['云杉科技本季已向山海科技支付服务费。', '山海科技本季已向云杉科技支付服务费。'],
+      ['云杉科技本季已支付服务费给山海科技。', '山海科技本季已付款。'],
+      ['云杉科技已付款，山海科技尚未付款。', '山海科技已付款。'],
+      ['山海科技预计本季已付款，云杉科技已付款。', '山海科技本季已付款。'],
+      ['山海科技是收款方，云杉科技已付款。', '付款方是山海科技。'],
+      ['本季服务费由林晓雨支付给张明。', '张明本季已支付服务费。'],
+    ] as const) {
+      const data = quotedPayment(claim, '同一笔服务费');
+      const job = await review(quote, data, options);
+      const brief = job.explore!.brief!;
+      const finding = job.explore!.roles.business!.findings[0]!;
+      assert.equal(finding.refs[0]?.quote, quote);
+      for (const value of [finding.inference, brief.claim!, brief.rationale])
+        assert.notEqual(value, claim, quote);
+      assert.ok(brief.signalWarning, quote);
+    }
+    const quote = '云杉科技本季已向山海科技支付服务费。';
+    const claim = '云杉科技本季已实付服务费。';
+    const verified = await review(quote, quotedPayment(claim, '云杉科技'), options);
+    assert.equal(verified.explore!.brief!.claim, claim);
+    assert.equal(verified.explore!.brief!.signalWarning, undefined);
+  });
+
+  test(strategy + ' flags a check that silently switches a named payer', async () => {
+    const quote = '云杉科技本季已实付服务费。';
+    const job = await review(quote, quotedPayment(quote, '山海科技'), options);
+    assert.equal(job.explore!.brief!.claim, quote);
+    assert.match(job.explore!.brief!.signalWarning ?? '', /主体|对象/);
+  });
+
+  test(strategy + ' checks the fee and both parties on a single transfer clause', async () => {
+    for (const [quote, claim] of [
+      ['云杉科技本季已实付服务费。', '山海科技本季已付服务费。'],
+      ['云杉科技本季已实付服务费。', '山海科技是付款方。'],
+      ['云杉科技本季已实付服务费。', '本季付款方为山海科技。'],
+      ['林晓雨本季实付服务费。', '张明本季实付服务费。'],
+      ['云杉科技已向山海科技支付服务费。', '山海科技已收到林晓雨支付的服务费。'],
+      ['云杉科技已支付服务费，山海科技已支付安装费。', '云杉科技已实付安装费。'],
+      ['云杉科技已支付云存储费。', '云杉科技已实付云主机费。'],
+      ['云杉科技向山海科技支付服务费。', '云杉科技向山海科技支付广告费。'],
+      ['云杉科技向甲公司支付服务费，山海科技向乙公司支付服务费。', '云杉科技向乙公司支付服务费。'],
+    ] as const) {
+      const job = await review(quote, quotedPayment(claim, '服务费'), options);
+      const finding = job.explore!.roles.business!.findings[0]!;
+      assert.equal(finding.refs[0]?.quote, quote);
+      assert.notEqual(finding.inference, claim, quote);
+      assert.notEqual(job.explore!.brief!.claim, claim, quote);
+      assert.notEqual(job.explore!.brief!.rationale, claim, quote);
+      assert.ok(job.explore!.brief!.signalWarning, claim);
+    }
+    const quote = '云杉科技已向山海科技支付服务费。';
+    const sameFee = '云杉科技本季已支付云存储费。';
+    const paid = await review(sameFee.replace('支付', '实付'), quotedPayment(sameFee, '云杉科技'), options);
+    assert.equal(paid.explore!.brief!.claim, sameFee);
+    for (const claim of ['山海科技是收款方。', '山海科技已收到云杉科技支付的服务费。']) {
+      const job = await review(quote, quotedPayment(claim, '同一笔交易'), options);
+      assert.equal(job.explore!.brief!.claim, claim);
+      assert.equal(job.explore!.brief!.signalWarning, undefined);
+    }
+  });
+}
+
+test('a reverse payment for another project cannot supply the missing fee or party for a receipt', () => {
+  const receipts = ['云杉科技本季已向山海科技支付云存储费。', '山海科技本季已向云杉科技支付安装费。'];
+  for (const supported of [
+    '本季云杉科技已向山海科技支付云存储费，支持山海科技取得该项结算收入。',
+    '云杉科技是云存储费的直接付款人，山海科技是收款方。',
+    '山海科技是安装费的直接付款人，云杉科技是收款方。',
+    '山海科技本季从云杉科技收取云存储费。',
+    '我预计云杉科技下季会向山海科技支付云存储费。',
+  ])
+    assert.equal(premiseIssue(supported, receipts), undefined, supported);
+  for (const unsupported of [
+    '山海科技是云存储费的直接付款人，云杉科技是收款方。',
+    '我预计云杉科技向山海科技收取的云存储费会有后续实付。',
+    '我预计山海科技向云杉科技收取的安装费会有后续实付。',
+    '我预计山海科技向云杉科技收取的云主机费会有后续实付。',
+    '我预计山海科技向青松医院收取的云存储费会有后续实付。',
+    '我预计云杉科技下季会向山海科技支付安装费。',
+    '山海科技本季未向云杉科技收取云存储费。',
+  ])
+    assert.ok(premiseIssue(unsupported, receipts), unsupported);
+});
+
+test('a confirmed receipt and an equivalent payment use the same named pair without borrowing another payee', () => {
+  const charges = ['山海科技本季已向云杉科技收取云存储费。', '青松医院本季已向云杉科技收取安装费。'];
+  assert.equal(premiseIssue('云杉科技本季已实付云存储费。', charges), undefined);
+  assert.equal(premiseIssue('云杉科技是云存储费的付款人，山海科技是收款方。', charges), undefined);
+  assert.ok(premiseIssue('云杉科技是云存储费的付款人，青松医院是收款方。', charges));
+  assert.ok(premiseIssue('云杉科技已支付审计费给山海科技。', charges));
+  assert.ok(premiseIssue('云杉科技已实付云存储费。', ['山海科技计划向云杉科技收取云存储费。']));
+  assert.ok(premiseIssue('云杉科技已实付云存储费。', ['山海科技尚未向云杉科技收取云存储费。']));
+});
+
+test('two shortened names need one unambiguous named transfer in the same direction for the exact fee', () => {
+  const storage = '云杉科技本季已向山海科技支付云存储费。';
+  const installation = '山海科技本季已向云杉科技支付安装费。';
+  const cited = [storage, installation];
+  const challenge = '回单支持云杉在本季已向山海支付云存储费，但不证明山海已确认收入或该收费会持续。';
+  assert.equal(premiseIssue(challenge, cited), undefined);
+  assert.equal(
+    premiseIssue('反向工单支持山海在本季已向云杉支付安装费且安装为一次性，但不能据此推断持续收费。', cited),
+    undefined
+  );
+  assert.ok(premiseIssue(challenge, [...cited, '云杉集团本季已向山海科技支付云存储费。']));
+  assert.ok(premiseIssue(challenge, [...cited, '云杉科技本季已向山海集团支付安装费。']));
+  for (const text of [
+    '回单支持山海在本季已向云杉支付云存储费。',
+    '云杉本季已向山海支付安装费。',
+    '云杉本季已支付云存储费。',
+    '云杉本季已向山海付款。',
+    '云杉本季已向山海支付存储费。',
+  ])
+    assert.ok(premiseIssue(text, cited), text);
+});
+
+test('a named payment described as a lead keeps the project even when the fee precedes 实付', () => {
+  const evidence = ['云杉科技本季已向山海科技支付云存储费。', '山海科技本季已向云杉科技支付安装费。'];
+  const rationale = '已有云杉向山海的云存储实付线索，先核续付；安装费仅一次性，暂缓。';
+  assert.equal(premiseIssue(rationale, evidence), undefined);
+  assert.equal(premiseIssue('已有山海向云杉的安装费实付凭据。', evidence), undefined);
+  assert.ok(premiseIssue(rationale, [...evidence, '云杉集团已向山海科技支付云存储费。']));
+  for (const text of [
+    '已有山海向云杉的云存储实付线索。',
+    '已有云杉向山海的安装实付线索。',
+    '已有云杉向星云的云存储实付线索。',
+    '山海科技向云杉科技收取的安装费最值得继续追踪。',
+    '已有云杉向山海的存储实付线索。',
+  ])
+    assert.ok(premiseIssue(text, evidence), text);
+});
+
+test('a bill can identify the payer before a description of the fixed contract and seats', async () => {
+  const quote = '甲团队本合同席位不变，二季度实际付款100元。';
+  const inference = '该账单记录甲团队在合同和席位不变下发生二季度实付，但与其他记录冲突。';
+  const job = await review(quote + quote.replace('100', '60'), {
+    ...answer(),
+    pro: [fact(inference), fact('另一账单也记录同季同口径实付，但所载结果与前者冲突。', 2)],
+  });
+  const finding = job.explore!.roles.business!.findings[0]!;
+  assert.equal(finding.inference, inference);
+  assert.equal(finding.attribution, 'customer');
+  assert.equal(finding.refs[0]!.quote, quote);
+  assert.ok(premiseIssue(inference.replace('甲团队', '乙团队'), [quote]));
+  assert.ok(premiseIssue(inference.replace('二季度', '三季度'), [quote]));
+  assert.equal(premiseIssue('同一合同可能另有补差结算，使季度实际付款增加。', [quote]), undefined);
+});
+
+test('a first receipt can show who paid without claiming an increase over the prior quarter', async () => {
+  const quote = '甲团队本合同席位不变，一季度实际付款80元。';
+  const inference = '原句只表明甲团队本季发生实际付款，不能表明较上季增加。';
+  const job = await review(quote, { ...answer(), pro: [fact(inference)] });
+  assert.equal(job.explore!.roles.business!.findings[0]!.inference, inference);
+  assert.ok(premiseIssue(inference.replace('甲团队', '乙团队'), [quote]));
+  assert.ok(premiseIssue(inference.replace('付款', '收款'), [quote]));
+  assert.ok(premiseIssue(inference.replace('本季', '二季度'), [quote]));
+});
+
+test('a forecast tracing future collections to a payer agrees with the payer-side signal', async () => {
+  const quote = '云杉科技本季已向山海科技支付云存储费。';
+  const inference = '该回单表明云杉科技在本季向山海科技实际支付了云存储费，山海科技是收款方。';
+  const claim = '我预计山海科技来自云杉科技的云存储收入会延续，优先追踪该笔收入。';
+  const rationale = '云存储费已有实际付款，具备追踪基础；安装费属偶发结算，不列优先。';
+  const data = {
+    ...answer(),
+    pro: [fact(inference)],
+    claim,
+    rationale,
+    signal: { ...signal, subject: '云杉科技向山海科技支付的云存储费' },
+  };
+  const job = await review(quote, data);
+  const finding = job.explore!.roles.business!.findings[0]!;
+  assert.equal(finding.inference, inference);
+  assert.equal(finding.refs[0]!.quote, quote);
+  assert.equal(job.explore!.brief!.claim, claim);
+  assert.equal(job.explore!.brief!.rationale, rationale);
+  assert.equal(job.explore!.brief!.signalWarning, undefined);
+  const reverse = await review(quote, {
+    ...data,
+    signal: { ...signal, subject: '山海科技向云杉科技支付的云存储费' },
+  });
+  assert.ok(reverse.explore!.brief!.signalWarning);
+  assert.ok(premiseIssue('云杉科技向山海科技支付云存储费。', ['山海科技来自云杉科技的云存储收入按月确认。']));
+  for (const text of [
+    '该回单表明山海科技在本季向云杉科技实际支付了云存储费。',
+    '我预计云杉科技来自山海科技的云存储收入会延续。',
+    '我预计山海科技来自青松医院的云存储收入会延续。',
+    '我预计山海科技来自云杉科技的云主机收入会延续。',
+    '云主机费已有实际付款。',
+  ])
+    assert.ok(premiseIssue(text, [quote]), text);
+});
+
+test('a missing comparison bill or a hypothesis about increases does not negate the payment itself', () => {
+  const receipts = ['甲团队本合同席位不变，二季度实际付款100元。', '甲团队本季度退款率为零。'];
+  for (const text of [
+    '查上期实付。',
+    '暂缓甲团队合同同席位前期实付账单',
+    '暂缓甲团队付款，查同口径回单',
+    '该账单只记载当季实际付款，未提供上期同口径记录。',
+    '仅说明甲团队当季有实际付款，无法确认付款增加。',
+    '原句显示甲团队当季有实付且没有退款，但仍不能单独证明付款增加。',
+    '当轮只有甲团队当季实付，缺上季同口径原件，无法确认增量，故暂缓。',
+    '我怀疑甲团队本季度实际付款没有增加。',
+    '我怀疑甲团队在合同和席位不变下当季实际付款未较上期增加，需以同口径回单核验。',
+    '我怀疑同合同同席位下甲团队本季实际付款并未增加。',
+  ])
+    assert.equal(premiseIssue(text, receipts), undefined, text);
+  for (const text of [
+    '甲团队本季度未实际付款。',
+    '我怀疑乙团队本季度实际付款没有增加。',
+    '仅说明乙团队当季有实际付款。',
+    '甲团队上季度已实际付款。',
+  ])
+    assert.ok(premiseIssue(text, receipts), text);
+});
+
+test('a hypothesis about a payment not increasing differs from one about no extra payment', () => {
+  for (const [claim, supports, weakens] of [
+    [
+      '我怀疑甲团队在合同和席位不变下当季实际付款未较上期增加，需以同口径回单核验。',
+      '当季同口径实付不高于上期',
+      '当季同口径实付高于上期',
+    ],
+    [
+      '我预计该团队下一结算期的代码助手新增调用仍不形成额外实付。',
+      '仍在同一赠额内且无新增实付，支持未获额外收入',
+      '出现同客户同项目的超量计费实付，削弱未获额外收入',
+    ],
+  ] as const) {
+    const brief: Brief = {
+      ...answer(),
+      claim,
+      decision: 'defer',
+      pro: [],
+      contra: [],
+      signal: { ...signal, supports, weakens },
+    };
+    alignPaymentSignal(brief);
+    assert.equal(brief.claim, claim);
+    assert.equal(brief.signalWarning, undefined);
+    assert.equal(brief.signal.supports, supports);
+    assert.equal(brief.signal.weakens, weakens);
+  }
 });
 
 test('an old frozen multi-role result keeps its spelling and citations when resumed under tighter premise checks', async () => {

@@ -51,6 +51,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
     return TABS.some(([key]) => key === requested) ? requested : 'market';
   });
   const discovering = tab === 'discover';
+  const leaveGuard = useRef(null);
   const [sidebar, setSidebar] = useState(null), [observationId, setObservationId] = useState(null);
   const [prefill, setPrefill] = useState(null);
   const main = useRef(null), tabs = useRef(null);
@@ -95,12 +96,14 @@ export default function EquityApp({ onEthereum, onResearch }) {
   function closePanel() { evidenceVersion.current++; setPanel(null); }
   function setTab(next) {
     if (next !== tab) {
+      if (leaveGuard.current?.() === false) return false;
       closePanel();
       setNotice('');
       main.current?.scrollTo({top:0, behavior:'instant'});
       setCurrentTab(next);
     }
     setNavOpen(false);
+    return true;
   }
   function selectObservation(id) {
     setObservationId(id);
@@ -109,13 +112,13 @@ export default function EquityApp({ onEthereum, onResearch }) {
     main.current?.scrollTo({top:0, behavior:'instant'});
   }
   function companyQuestion(data, fromObservation) {
+    if (!setTab('research')) return;
     setActive(null);
     setSymbol(data.symbol);
     setQuestion(data.question);
     setScreenContext(null);
     setDiscoveryContext(fromObservation ? null : data.discoveryContext);
     setPrefill(fromObservation ? {symbol:data.symbol, gaps:data.gaps, observationId} : null);
-    setTab('research');
   }
   useEffect(() => {
     const closeOnEscape = event => {
@@ -172,7 +175,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
     <aside className={`eq-sidebar ${navOpen ? 'eq-nav-open' : ''}`}>
       <div className="eq-wordmark">LedgerScout</div>
       <p className="eq-sidebar-caption">美股研究 · 本机工作台</p>
-      <div className="eq-domain-nav"><button aria-pressed="true">美股</button><button onClick={onEthereum}>链上 ↗</button></div>
+      <div className="eq-domain-nav"><button aria-pressed="true">美股</button><button onClick={() => { if (leaveGuard.current?.() !== false) onEthereum?.(); }}>链上 ↗</button></div>
       {discovering ? <div className="ob-history-slot" ref={setSidebar}/> : <>
       <button className="eq-primary eq-new" onClick={newResearch}>＋ 新建研究</button>
       <div className="eq-history-label">研究会话</div>
@@ -213,7 +216,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
         {['discover','theses'].includes(tab) && <DiscoveryApp view={tab}
           onCompany={data=>companyQuestion(data, false)}
           observationProps={{
-            sidebar, observationId, onSelect:selectObservation,
+            sidebar, observationId, leaveGuard, onSelect:selectObservation,
             onOpen:(jobId, reference)=>setPanel({kind:'observation', observationId, jobId, reference}),
             onPrefill:data=>companyQuestion(data, true),
           }}/>}

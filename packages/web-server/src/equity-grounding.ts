@@ -1,23 +1,10 @@
-import { quarterlyChanges } from './equity-deltas.js';
+import { filingDates, rounded, unsupportedNumbers } from './equity-deltas.js';
+import { amountScale, metricOf } from './equity-statements.js';
 import type { EquityJob } from './equity-store.js';
 import type { Passage } from './equity-passages.js';
 
 const cleanNumber = (n: string) => Number(n.replaceAll(',', ''));
-const amounts = /([（(]\d[\d,]*(?:\.\d+)?[）)]|-?\d[\d,]*(?:\.\d+)?)\s*(万亿|十亿|百万|千万|亿|万)?美[元金]/g;
-const units: Record<string, number> = { 万: 1e4, 百万: 1e6, 千万: 1e7, 亿: 1e8, 十亿: 1e9, 万亿: 1e12 };
-const currencyPrefix =
-  /(?:\$|\bUSD)\s*(-?\d[\d,]*(?:\.\d+)?)\s*(billion|million|thousand|bn\b|[mbk]\b|万亿|十亿|百万|千万|亿|万)?/gi;
-const amountScale = (unit: string) => {
-  if (/^(?:billions?|bn|b)$/i.test(unit)) return 1e9;
-  if (/^(?:millions?|m)$/i.test(unit)) return 1e6;
-  if (/^(?:thousands?|k)$/i.test(unit)) return 1e3;
-  return units[unit] ?? 1;
-};
 const pct = /(-?\d+(?:\.\d+)?)\s*[%％]/g;
-const rounded = (value: number, display: string) => {
-  const decimals = display.split('.')[1]?.length ?? 0;
-  return Number.isFinite(value) && Math.abs(value - cleanNumber(display)) < 0.5 * 10 ** -decimals + 1e-9;
-};
 
 // An explanation of one series does not automatically explain its spread
 // against a second series. Require the attribution in the same source sentence.
@@ -42,73 +29,82 @@ function unsupportedSpreadAttribution(text: string, source: string) {
 
 /** Reject clear evidence mismatches. This does not establish semantic truth. */
 export function unsupportedClaim(text: string, refs: string[], job: EquityJob, passages: Passage[]) {
-  const quoted = passages.filter((p) => refs.includes(p.queryId));
+  const authorized = new Set(
+    job.queries.filter((q) => q.symbol === job.symbol && refs.includes(q.queryId)).map((q) => q.queryId),
+  );
+  const quoted = passages.filter((p) => authorized.has(p.queryId));
+  if (!quoted.length) return '缺少所研究公司对应的披露原文。';
+  // Submission dates belong to the cited filing, not to its statement columns.
+  // Older stored disclosures may lack this metadata.
+  const dates = [...text.matchAll(filingDates)].map((m) => m[1] ?? m[2]!);
+  if (dates.length) {
+    const filed = job.queries
+      .filter((q) => q.symbol === job.symbol && quoted.some((p) => p.queryId === q.queryId))
+      .map((q) => (q.data as { filed?: unknown })?.filed)
+      .filter((d): d is string => typeof d === 'string' && !!d)
+      .map((d) => d.slice(0, 10));
+    if (filed.length && dates.some((d) => !filed.includes(d))) return '提交日期与所引披露文件不符。';
+  }
   const source = quoted.map((p) => p.text).join('\n');
   if (unsupportedSpreadAttribution(text, source))
     return '披露只解释了单项增速，不能把两个增速的差额说成公司已作归因。';
   const snapshots = job.queries.filter(
     (q) => q.symbol === job.symbol && q.source === 'company_snapshot' && refs.includes(q.queryId),
   );
+  // Narrative figures and snapshot metrics are fallbacks only. They cannot
+  // replace a mismatched cell in a cited, identifiable statement row.
   const metrics = snapshots.flatMap((q) =>
-    Object.values(
+    Object.entries(
       (q.data as { metrics?: Record<string, { value: number | null; unit: string }> })?.metrics ?? {},
     ),
   );
-  const rates = [...source.matchAll(pct)].map((m) => Number(m[1]));
-  const dollars = metrics.filter((m) => m.unit === 'USD' && m.value != null).map((m) => m.value!);
-  rates.push(
-    ...metrics.filter((m) => ['percent', '%'].includes(m.unit) && m.value != null).map((m) => m.value!),
-  );
-  const tableScales = new Set<number>();
-  for (const p of quoted) {
-    const scale = /in (millions|billions|thousands)\b/i.exec(p.text)?.[1]?.toLowerCase();
-    const multiplier = scale ? amountScale(scale) : 0;
-    if (multiplier) tableScales.add(multiplier);
-    if (multiplier)
-      for (const row of p.text.split('\n')) {
-        const val = /^\$?\s*(\(?)(-?\d[\d,]*(?:\.\d+)?)\)?$/.exec(row.trim());
-        if (val) dollars.push((val[1] ? -1 : 1) * cleanNumber(val[2]!) * multiplier);
-      }
-    for (const match of p.text.matchAll(/\$\s*(-?\d[\d,]*(?:\.\d+)?)\s*(billion|million|thousand)?/gi)) {
-      const unit = match[2]?.toLowerCase();
-      dollars.push(cleanNumber(match[1]!) * (unit ? amountScale(unit) : multiplier || 1));
-    }
-  }
-  const { calculated, contradiction, missingQuarter } = quarterlyChanges(quoted, text);
-  if (missingQuarter) return '上年同期数据只能说明同比。环比判断需同时引用相邻两季的依据。';
-  if (contradiction) return '环比方向与已引两份单季数据不符。';
-  // A percentage and a percentage-point change are different quantities.
-  for (const match of text.matchAll(pct)) {
-    if (![...rates, ...calculated(match.index, 'percent')].some((n) => rounded(n, match[1]!)))
-      return '所引片段无法核对百分比。';
-  }
-  for (const match of text.matchAll(amounts)) {
-    const scale = amountScale(match[2] ?? '');
-    const before = text.slice(Math.max(0, match.index - 12), match.index);
-    const loss = /(?:亏损|损失|负(?:数|值|的)?|亏)(?:为|了|约|达|至|合计|为约|约为)?\s*$/.test(before);
-    const value = match[1]!.replace(/^[（(](.+)[）)]$/, '-$1');
-    const amount = loss && !value.startsWith('-') ? '-' + value : value;
+  const issue = unsupportedNumbers(text, quoted, (q, metric) => {
+    if (q.unit === 'points' || q.unit === 'basisPoints') return false;
+    const isRate = q.unit === 'percent';
+    const scale = typeof q.unit === 'number' ? q.unit : 1;
     if (
-      !dollars.some((n) => rounded(n / scale, amount)) &&
-      !calculated(match.index, scale).some((n) => rounded(n, amount))
+      metrics.some(
+        ([key, m]) =>
+          m.value != null &&
+          (!metric || metricOf(key.replace(/([a-z])([A-Z])/g, '$1 $2')) === metric) &&
+          (isRate ? ['percent', '%'].includes(m.unit) : m.unit === 'USD') &&
+          rounded(m.value / scale, q.display),
+      )
     )
-      return '所引片段无法核对金额或单位。';
-  }
-  for (const match of text.matchAll(currencyPrefix)) {
-    const scales = match[2] ? [amountScale(match[2])] : [1, ...tableScales];
-    if (!scales.some((scale) => dollars.some((n) => rounded(n / scale, match[1]!))))
-      return '所引片段无法核对金额或单位。';
-  }
+      return true;
+    for (const p of quoted) {
+      const table = /in (millions|billions|thousands)\b/i.exec(p.text)?.[1];
+      const multiplier = table ? amountScale(table) : 1;
+      for (const line of p.text.split('\n')) {
+        if (metric && metricOf(line) !== metric) continue;
+        if (isRate) {
+          if ([...line.matchAll(pct)].some((m) => rounded(Number(m[1]), q.display))) return true;
+          continue;
+        }
+        const val = table && /^\$?\s*(\(?)(-?\d[\d,]*(?:\.\d+)?)\)?$/.exec(line.trim());
+        if (val && rounded(((val[1] ? -1 : 1) * cleanNumber(val[2]!) * multiplier) / scale, q.display))
+          return true;
+        for (const m of line.matchAll(/\$\s*(-?\d[\d,]*(?:\.\d+)?)\s*(billion|million|thousand)?/gi)) {
+          const unit = m[2] ? amountScale(m[2]) : multiplier;
+          if (rounded((cleanNumber(m[1]!) * unit) / scale, q.display)) return true;
+        }
+      }
+    }
+    return false;
+  });
+  if (issue) return issue;
   if (
     /历史新高|创(?:下)?历史(?:最高|纪录)|all.time high/i.test(text) &&
     !/record high|highest (?:ever|in)|all.time high|historical high/i.test(source)
   )
     return '仅凭所列期间不能确认历史纪录。';
   if (
-    /毛利(?:率|额)?[^。；]{0,52}(?:来自|归因|源于|带动|主要因|由于|主要由|驱动)/.test(text) &&
+    /(?:毛利(?:率|额)?|gross (?:margin|profit))[^。；]{0,52}(?:来自|归因|源于|带动|主要因|由于|主要由|驱动)/i.test(
+      text,
+    ) &&
     !/无法|不足|未(?:取|披露|说明)|不能|假设|推测/.test(text)
   ) {
-    const isRate = /毛利率/.test(text);
+    const isRate = /毛利率|gross (?:margin|profit) (?:percentage|rate)/i.test(text);
     const lines = source
       .split(/[\n。]|\.\s+/)
       .filter(
@@ -118,7 +114,12 @@ export function unsupportedClaim(text: string, refs: string[], job: EquityJob, p
             : /gross (?:margin|profit)|毛利/i
           ).test(s) && /due to|driven|attribut|reflect|primarily (?:by|from)|影响|主要由|归因/i.test(s),
       );
-    if (!lines.length || (/广告/.test(text) && !lines.some((s) => /advertis|广告/i.test(s))))
+    const salesDriver = /(?:来自|归因于?|源于|由于|主要由)\s*(?:净)?销售额/.test(text);
+    if (
+      !lines.length ||
+      (/广告/.test(text) && !lines.some((s) => /advertis|广告/i.test(s))) ||
+      (isRate && salesDriver && !lines.some((s) => /net sales|销售额/i.test(s)))
+    )
       return '毛利归因缺少对应的披露原文，不能用销售额驱动因素替代。';
   }
   if (

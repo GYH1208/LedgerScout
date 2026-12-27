@@ -3,10 +3,12 @@ import { ArrowRight, Plus } from '@phosphor-icons/react';
 import { noteBytes, observationRun } from './discovery-api.js';
 import { baselineReferences, observationTime } from './ObservationBrief.jsx';
 
-const blankNote = { title: '', text: '' };
+export const blankNote = { title: '', text: '' };
 
 export default function ObservationMaterials({
   open,
+  notes,
+  setNotes,
   companies,
   suggestions,
   busy,
@@ -16,7 +18,6 @@ export default function ObservationMaterials({
   verify,
 }) {
   const form = useRef(null);
-  const [notes, setNotes] = useState([blankNote]);
   const [symbols, setSymbols] = useState([]);
   const [strategy, setStrategy] = useState('single');
   const [baseline, setBaseline] = useState(null);

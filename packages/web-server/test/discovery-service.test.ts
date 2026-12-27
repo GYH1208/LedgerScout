@@ -8,6 +8,64 @@ import {EquityStore} from '../src/equity-store.js';
 import {DiscoveryStore} from '../src/discovery-store.js';
 import {buildDocument} from '../../equity-data/src/documents.js';
 import type {CompanySnapshot} from '../../equity-data/src/types.js';
+import {frame} from './observation-support.js';
+
+test('discovery progress tracks a running observation without reading cached documents or returning research records', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'discovery-progress-'));
+  const equity = new EquityStore(directory);
+  const seed = new DiscoveryStore(directory);
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  let externalBusy = false;
+  const service = createDiscoveryService({
+    directory, equity, secrets: () => [], externalBusy: () => externalBusy,
+    config: () => ({fmpKey:'',secUserAgent:'',timeoutMs:1000,maxRetries:0,dailyLimit:200,outputDirectory:directory}),
+    request: async () => { await waiting; return { content: JSON.stringify(frame) }; },
+  });
+  const read = async (query = '') => (await service.route('GET', '/state', {}, new URLSearchParams(query))).value as any;
+  const post = async (path: string, body: Record<string, unknown>) =>
+    (await service.route('POST', path, body, new URLSearchParams())).value as any;
+  try {
+    await seed.saveDocument(buildDocument({
+      id:'d_progress', symbol:'MSFT', cik:'0000789019', sourceKind:'sec',
+      url:'https://www.sec.gov/Archives/edgar/data/789019/progress.htm',
+      publishedAt:'2026-10-30', html:'<p>' + 'Example operations and reporting limitations. '.repeat(10) + '</p>',
+    }));
+    const documents = t.mock.method(DiscoveryStore.prototype, 'document');
+    await read();
+    assert.equal(documents.mock.callCount(), 1);
+    const { id } = await post('/observations', { question: '仅在本机保存的观察原话' });
+    const { jobId } = await post('/observations/' + id + '/run', { mode: 'frame', expectedVersion: 0 });
+    documents.mock.resetCalls();
+    for (let n = 0; n < 3; n++) {
+      const tick = await read('view=progress');
+      assert.equal(documents.mock.callCount(), 0);
+      assert.deepEqual(Object.keys(tick).sort(), ['activeJob', 'busy']);
+      assert.equal(tick.busy, true);
+      assert.equal(tick.activeJob.id, jobId);
+      assert.equal(tick.activeJob.status, 'loading');
+      assert.equal(tick.activeJob.observationId, id);
+      assert.equal(tick.activeJob.counts.modelRequests, 1);
+      assert.deepEqual(tick.activeJob.explore, { stage: 'frame' });
+      assert.doesNotMatch(JSON.stringify(tick), /观察原话|extractions|opportunities/);
+    }
+    release();
+    await service.wait();
+    assert.deepEqual(await read('view=progress'), { busy: false });
+    externalBusy = true;
+    assert.deepEqual(await read('view=progress'), { busy: true });
+    assert.equal(documents.mock.callCount(), 0);
+    assert.equal((await read()).busy, true);
+    assert.equal(documents.mock.callCount(), 1);
+  } finally {
+    release();
+    await service.close();
+    seed.close();
+    equity.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('discovery browsing/catalog edits are offline, batch limits are explicit and research pool stays separate',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'discovery-http-'));const equity=new EquityStore(dir);let calls=0;
   const service=createDiscoveryService({directory:dir,equity,config:()=>({fmpKey:'',secUserAgent:'',timeoutMs:1000,maxRetries:0,dailyLimit:200,outputDirectory:dir}),fetch:async()=>{calls++;throw Error('no network');}});

@@ -33,6 +33,7 @@ const answer = (inference = '本期付款可作为复核依据。') => ({
   gaps: ['还需核对需求是否持续。'],
 });
 type Options = {
+  question?: string;
   reply?: object;
   previous?: DiscoveryJob;
   baseline?: Ref;
@@ -44,6 +45,7 @@ type Options = {
 async function evaluate(
   text: string,
   {
+    question = '甲团队新增付款能持续吗？',
     reply = answer(),
     previous,
     baseline,
@@ -57,7 +59,7 @@ async function evaluate(
     members: [],
     companies: [],
     universeVersion: 0,
-    question: '甲团队新增付款能持续吗？',
+    question,
     explore: {
       mode: 'verify',
       strategy,
@@ -241,6 +243,175 @@ test('denial of supporting evidence and an unanswered question do not assert a f
   for (const inference of ['客户已经赚到钱。', '缺乏成本数据但利润增长。', '虽然没有证据但已盈利。']) {
     assert.equal((await evaluate(receipt, { reply: answer(inference) })).status, 'failed', inference);
   }
+});
+test('a denial of proof and a missing positive source are not reported income', async () => {
+  const quote = '云杉科技本季已向山海科技支付云存储费。';
+  const denial = '回单支持云杉在本季已向山海支付云存储费，但不证明山海已确认收入或该收费会持续。';
+  const gap = '现有材料仅显示赠额内调用且席位价格未变，缺实付与确认收入正证，故暂缓。';
+  for (const strategy of ['single', 'roles'] as const) {
+    const paid = await evaluate(quote, { strategy, business: denial, reply: answer(denial) });
+    assert.equal(paid.status, 'completed', paid.error);
+    assert.equal(paid.explore?.roles.business?.findings[0]?.refs[0]?.quote, quote);
+    const free = await evaluate('新增调用全部在固定席位赠额内，不另收费。', {
+      strategy,
+      business: '仅在赠额内。',
+      reply: { ...answer('仅在赠额内。'), decision: 'defer', rationale: gap },
+    });
+    assert.equal(free.status, 'completed', free.error);
+    assert.equal(free.explore?.brief?.decision, 'defer');
+  }
+  for (const rationale of [
+    '山海已确认收入。',
+    '收入为正。',
+    '本季收入正增长。',
+    '不证明山海已确认收入但已经盈利。',
+    '不证明收费会持续且山海已确认收入。',
+    '山海已确认收入并不证明收费会持续。',
+  ]) {
+    const job = await evaluate(receipt, { reply: { ...answer(), rationale } });
+    assert.equal(job.status, 'failed', rationale);
+  }
+});
+
+test('an unverified payment hypothesis defers the trend without losing validated citations', async () => {
+  const claim = '我怀疑甲团队本季实付较上季未增加，当前付款属于原口径。';
+  const reply = { ...answer(), decision: 'defer', claim, rationale: '只有本期实付，缺上季同口径记录。' };
+  for (const strategy of ['single', 'roles'] as const) {
+    const job = await evaluate(receipt, { strategy, reply });
+    assert.equal(job.status, 'completed', job.error);
+    const state = job.explore!;
+    assert.equal(state.brief?.decision, 'defer');
+    assert.doesNotMatch(state.brief?.claim ?? '', /未增加|属于原口径/);
+    assert.match(state.brief?.reviewNote ?? '', /跨期|上期/);
+    assert.deepEqual(state.brief?.pro, ['business:0']);
+    assert.equal(state.roles.business?.findings[0]?.refs[0]?.quote, receipt);
+    assert.equal(job.counts.modelRequests, strategy === 'single' ? 1 : 4);
+  }
+  for (const change of [
+    { claim: '实际付款较上季增加。' },
+    { claim: '我预计甲团队付款后服务商净利润较上季增加。' },
+    { claim: claim + '已经盈利。' },
+    { claim: claim + '实付100元。' },
+    { claim: '我预计本期收入环比增加。' },
+    { rationale: '较上季付款增加。' },
+    { pro: [finding('对应同一合同。', 3)] },
+  ]) {
+    const invalid = await evaluate(receipt, { reply: { ...reply, ...change } });
+    assert.equal(invalid.status, 'failed', JSON.stringify(change));
+  }
+  const separated = await evaluate(receipt, {
+    reply: { ...reply, claim: '我怀疑，甲团队实际付款较上季度增加。' },
+  });
+  assert.equal(separated.explore?.brief?.decision, 'defer');
+  assert.doesNotMatch(separated.explore?.brief?.claim ?? '', /较上季度增加/);
+});
+
+test('a single cited quarter can be confirmed as a baseline without guessing a previous result', async () => {
+  const question = '在合同和席位不变的条件下，甲团队的季度实际付款有没有增加？应该如何复核？';
+  const reply = {
+    ...answer(),
+    decision: 'defer',
+    claim: '我怀疑甲团队本季实付较上季未增加，当前付款属于原口径。',
+    rationale: '只有本期实付，缺上季同口径记录。',
+    signal: {
+      ...signal,
+      subject: '甲团队同合同同席位季度实付',
+      period: '上季与本季',
+      supports: '两期同口径实付持平或上期不低于本期',
+      weakens: '本期同口径实付高于上期',
+    },
+  };
+  const previous = await evaluate(receipt, { question, reply });
+  const initial = previous.explore!.brief!;
+  assert.equal(initial.decision, 'defer');
+  assert.match(initial.claim ?? '', /下季/);
+  assert.match(initial.reviewNote ?? '', /跨期/);
+  assert.equal(initial.signal.subject, '甲团队');
+  assert.equal(initial.signal.period, '下季度');
+  const baseline = previous.explore!.roles.business!.findings[0]!.refs[0];
+  const after = await evaluate(current, { question, previous, baseline, priorSignal: initial.signal, reply });
+  assert.equal(after.explore?.comparison?.direction, 'supports');
+  assert.match(after.explore!.brief!.rationale, /金额增加/);
+  for (const other of [question.replace('甲团队', '乙团队'), question.replace('季度', '每席位季度')]) {
+    const mismatched = await evaluate(receipt, { question: other, reply });
+    assert.equal(mismatched.explore?.brief?.signal.period, reply.signal.period);
+  }
+  const refunded = await evaluate(receipt + '该笔款项随后已全额退款。', { question, reply });
+  assert.notEqual(refunded.explore?.brief?.signal.period, '下季度');
+});
+
+test('only an opted-in baseline covering the entire old note resolves a missing-source warning', async () => {
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const previous = await evaluate(receipt);
+  const full = await evaluate(current, { previous, baseline });
+  assert.equal(full.status, 'completed', JSON.stringify(full.gaps));
+  assert.equal(full.explore?.comparison?.direction, 'supports');
+  const omitted = await evaluate(current, { previous });
+  assert.equal(omitted.status, 'partial');
+  assert.match(omitted.gaps.join(''), /未完整保留/);
+  const longer = await evaluate(receipt + '该笔款项随后已全额退款。');
+  const excerpt = await evaluate(current, { previous: longer, baseline });
+  assert.equal(excerpt.status, 'partial');
+  assert.match(excerpt.gaps.join(''), /未完整保留/);
+  assert.equal(excerpt.explore?.comparison?.direction, 'insufficient');
+});
+
+test('the brief agrees with the selected baseline and retains original-document checks', async () => {
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const gap = '请核对上季原始账单及退款状态。';
+  const reply = {
+    ...answer(),
+    decision: 'defer',
+    focus: '暂缓甲团队合同同席位前期实付账单',
+    claim: '我怀疑甲团队本季度实际付款没有增加。',
+    rationale: '现有材料仅见甲团队单季实付，缺同口径前期账单，暂无增量凭据，故暂缓。',
+    alternative: '实付可能确有增加，只是单期账单未附可比基线。',
+    signal: { ...signal, period: '补齐上季原始账单时' },
+    gaps: [gap],
+  };
+  for (const [amount, direction, trend] of [
+    ['100', 'supports', '增加'],
+    ['60', 'weakens', '减少'],
+    ['80', 'flat', '相同'],
+  ] as const) {
+    const job = await evaluate(current.replace('100', amount), { previous, baseline, reply });
+    const { comparison, brief } = job.explore!;
+    assert.equal(comparison?.direction, direction);
+    assert.ok(brief?.rationale.includes(trend), JSON.stringify(brief));
+    assert.doesNotMatch(JSON.stringify(brief), /缺同口径前期|仅见甲团队单季|没有增加|未附可比|补齐上季/);
+    assert.ok(brief?.gaps.includes(gap));
+    assert.deepEqual(brief?.signal, signal);
+  }
+  const noOpt = await evaluate(current, { previous, reply });
+  assert.equal(noOpt.explore?.brief?.rationale, reply.rationale);
+  assert.equal(noOpt.explore?.comparison?.direction, 'insufficient');
+  const reversed = { ...signal, supports: signal.weakens, weakens: signal.supports };
+  const negative = await evaluate(current, { previous, baseline, reply, priorSignal: reversed });
+  assert.equal(negative.explore?.comparison?.direction, 'weakens');
+  assert.match(negative.explore!.brief!.rationale, /金额增加/);
+  assert.equal(negative.explore?.brief?.signal.supports, reversed.supports);
+  const conflicting = current.replace('100', '60');
+  const job = await evaluate(current + conflicting, {
+    previous,
+    baseline,
+    reply: {
+      ...reply,
+      signal: { ...reversed, period: '本季' },
+      claim: '我怀疑甲团队在合同和席位不变下当季实际付款未较上期增加，需以同口径回单核验。',
+      pro: [finding('该账单只记载当季实际付款。'), finding('另一账单金额不同。', 2)],
+    },
+  });
+  const { comparison, brief } = job.explore!;
+  assert.equal(comparison?.direction, 'insufficient', job.error);
+  assert.equal(comparison?.current?.quote, current);
+  assert.equal(comparison?.conflict?.quote, conflicting);
+  assert.equal(brief?.decision, 'defer');
+  assert.match(brief?.rationale ?? '', /冲突/);
+  assert.equal(brief?.signal.supports, signal.supports);
+  assert.equal(brief?.signal.weakens, signal.weakens);
+  assert.doesNotMatch(JSON.stringify(brief), /未较上期增加|仅见甲团队单季|未附可比/);
+  assert.equal(job.counts.modelRequests, 1);
 });
 test('only empty or identical copies of nested signal fields may be ignored in a model answer', async () => {
   for (const supports of ['无', signal.supports, '', null, '模型声称已盈利。']) {

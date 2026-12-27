@@ -61,6 +61,7 @@
 .ob-input .ob-actions button,.ob-editor button,.ob-materials .eq-primary {min-height:41px;font-size:14px;padding-inline:20px;}
 .ob-hint {margin:0 3px 20px;align-items:baseline;}
 .ob-hint p {flex:1;min-width:160px;}
+.ob-draft-note {margin:10px 0;padding:8px 12px;border-radius:10px;color:#34506c;background:#f5f8fc;font-size:13px;}
 .ob-verifying h1 {font-size:24px;}
 .ob-verifying .ob-intro {display:none;}
 .ob-verifying .ob-input {margin:13px 0 8px;padding:14px 16px 10px;}

@@ -9,6 +9,7 @@ import {
   type Brief,
   type ObservationVersion,
   type Passage,
+  type Ref,
 } from '../../equity-data/src/observation-types.js';
 import { DiscoveryBudget, discoveryCode } from './discovery-runtime.js';
 import { checkRefs, collectPassages, filingContext, materialKey, materialSentences } from './observation-evidence.js';
@@ -72,11 +73,12 @@ type SourceText = {
   hash?: string;
   visible: string[];
   complete?: string[];
+  selectedWholeNote?: boolean;
 };
 
 // Only local comparison sees the complete note or authorized web receipt.
 // Readers and roles continue to use the bounded, frozen excerpts.
-function sourceTexts(job?: DiscoveryJob): SourceText[] {
+function sourceTexts(job?: DiscoveryJob, baseline?: Ref): SourceText[] {
   const state = job?.explore;
   if (!state) return [];
   const groups = new Map<string, SourceText>();
@@ -110,6 +112,15 @@ function sourceTexts(job?: DiscoveryJob): SourceText[] {
     };
     source.hash = p.hash;
     source.visible.push(...materialSentences(p.text));
+    // A validated, explicitly selected quote can carry a whole pasted note
+    // into the comparison. An excerpt cannot stand in for an omitted source.
+    if (
+      p.kind === 'note' &&
+      p.id === baseline?.passageId &&
+      source.complete?.length === 1 &&
+      source.complete[0] === baseline.quote
+    )
+      source.selectedWholeNote = true;
     groups.set(key, source);
   }
   return [...groups.values()];
@@ -130,7 +141,7 @@ function covered(source: SourceText, other: SourceText) {
 
 function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
   const state = job.explore!;
-  const earlier = sourceTexts(previous);
+  const earlier = sourceTexts(previous, job.input.explore?.baseline);
   // Consume identical pairs once, including when two notes have the same label.
   const unmatched = [...earlier];
   const changed = sourceTexts(job).filter((source) => {
@@ -139,7 +150,9 @@ function compareMaterial(job: DiscoveryJob, previous?: DiscoveryJob) {
     unmatched.splice(index, 1);
     return false;
   });
-  const missing = unmatched.some((old) => !changed.some((source) => covered(old, source)));
+  const missing = unmatched.some(
+    (old) => !old.selectedWholeNote && !changed.some((source) => covered(old, source))
+  );
   // Deleting a line may expose an old thirteenth excerpt. Conversely a new
   // line may have missed selection altogether. Neither is fresh evidence.
   const additions = changed.filter((s) => !unmatched.some((old) => covered(s, old)));

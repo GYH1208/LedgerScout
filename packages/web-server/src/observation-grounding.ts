@@ -1,4 +1,11 @@
 import type { Brief, Passage, Ref } from '../../equity-data/src/observation-types.js';
+import {
+  lookupOnly,
+  parties,
+  paymentPartyWarning,
+  settlementTerms,
+  unsupportedParty,
+} from './observation-parties.js';
 
 // A pricing mechanism or a segment attribution by itself identifies neither
 // a payer nor a settled amount. Require an affirmative settlement in the
@@ -38,8 +45,6 @@ export function withoutProductNames(text: string, sources: string[]) {
 
 export const conditionalFact =
   /^(?:如|若)|假设|如果|或将|可能|预计|预期|计划|拟于|尚待|尚未确认|是否|假如|\b(?:may|could|would|if|forecast|expected)\b/i;
-export const parties = (text: string): string[] =>
-  text.match(/[甲乙丙丁戊己庚辛壬癸](?:团队|公司|客户|医院|工厂|门店|仓库|方|社)/g) ?? [];
 
 export function noReceipt(quotes: string[]) {
   const text = quotes.join(' ');
@@ -87,7 +92,9 @@ export function reviewFinding(inference: string, refs: Ref[], sent: Passage[]) {
 export function premiseIssue(value: string, quotes: string[]) {
   const facts = quotes.flatMap((quote) => quote.split(/[。！？\n]/)).map((line) => line.replace(/\s/g, ''));
   const text = value.replace(/\s/g, '');
-  if (!text || facts.some((f) => f && f.includes(text))) return;
+  if (!text || facts.includes(text.replace(/[。！？]$/, ''))) return;
+  if (unsupportedParty(text, facts)) return paymentPartyWarning;
+  if (facts.some((f) => f && f.includes(text))) return;
   if (
     /(?:有|构成|形成|确认)未(?:撤销|退款)的?(?:另行|增量|新增|额外)?实付/.test(text) &&
     !facts.some((f) => /(?:没有|无|未)(?:发生|被)?(?:退款|撤销|冲销)/.test(f))
@@ -102,7 +109,7 @@ export function premiseIssue(value: string, quotes: string[]) {
     return '仅有用量变化无法确认额外收费情况，需核对同一服务的计费条款。';
   if (
     noReceipt(quotes) &&
-    /(?:已|确认|存在|构成).{0,15}(?:实付|实际付款|实际支付|增量收入)/.test(text) &&
+    /(?:已|确认|存在|构成).{0,15}(?:实付|实际付款|实际支付|已付款|已支付|增量收入)/.test(text) &&
     !/未形成|未实际|并未|无法|不构成|不能|不等于|未产生|不算|尚无|仍无|无新增|没有/.test(text)
   )
     return '引文不能证明同一服务已有实际收款，请核对独立的结算与支付记录。';
@@ -137,25 +144,22 @@ export function premiseIssue(value: string, quotes: string[]) {
   )
     return '交付和验收状态需由履约记录核实，不能凭付款或约定推定。';
   for (const part of text.split(/[，。；]/)) {
-    if (/可能|预计|是否|能否|待核|需要|需查|如果|尚未证实/.test(part)) continue;
+    if (lookupOnly(part) || /可能|预计|是否|能否|待核|需要|需查|如果|尚未证实/.test(part)) continue;
     const status = part.match(
       /(?:尚未|未|已经|已)(?:结算|支付|实付|付款|到账|退款|续费|续约)|实际(?:支付|付款|付费)/
     )?.[0];
     if (!status) continue;
-    const tags = [
-      ...parties(part),
-      ...(part.match(
-        /(?:本|上|下|次)(?:季度?|月|年|期)|(?:推理|审核|算力|运维|接管|安装|服务)(?:费用?|成本|支出)/g
-      ) ?? []),
-    ];
+    const tags = parties(part), matches = settlementTerms(part);
     const paid = /^(?:已(?:经)?|实际)(?:支付|付款|实付|付费)$/.test(status);
     if (
-      tags.length &&
+      (tags.length || matches) &&
       !facts.some(
         (f) =>
           tags.every((t) => f.includes(t)) &&
+          (!matches || matches(f)) &&
           (paid
-            ? /(?<!未|没有|不曾|没有过)(?:已(?:经)?|实际)(?:支付|付款|实付|付费)/.test(f)
+            ? /(?<!未|没有|不曾|没有过)(?:已(?:经)?|实际)(?:向[^，。；]{1,32})?(?:支付|付款|实付|付费)/.test(f) ||
+              (tags.length && /(?:已经?|实际)[向从][^，。；]{1,32}(?:收到|实收|收取)/.test(f))
             : f.includes(status))
       )
     )

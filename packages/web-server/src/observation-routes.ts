@@ -59,7 +59,7 @@ export function projection(job: DiscoveryJob, store: DiscoveryStore) {
     result.brief = { ...result.brief, calculation: { ...calculation, refs: calculation.refs.map(locate) } };
   }
   if (result.comparison) {
-    const { previous, current } = result.comparison;
+    const { previous, current, conflict } = result.comparison;
     const prior = previous && priorJobId ? store.job(priorJobId) : undefined;
     if (previous && prior?.input.explore?.observationId !== observationId)
       throw Error('Invalid observation history');
@@ -67,6 +67,7 @@ export function projection(job: DiscoveryJob, store: DiscoveryStore) {
       ...result.comparison,
       ...(previous ? { previous: locatedRef(previous, prior?.explore?.passages ?? []) } : {}),
       ...(current ? { current: locate(current) } : {}),
+      ...(conflict ? { conflict: locate(conflict) } : {}),
     };
   }
   return {
@@ -79,10 +80,12 @@ export function projection(job: DiscoveryJob, store: DiscoveryStore) {
   };
 }
 
-function cited(job: DiscoveryJob) {
+function cited(job: DiscoveryJob, purpose: 'prefill' | 'evidence') {
   const state = job.explore;
   if (!state) return [];
   const refs = [...Object.values(state.roles).flatMap((r) => r.findings.flatMap((f) => f.refs)), ...(state.context ?? [])];
+  // A conflicting record can be inspected without making its company a research candidate.
+  if (purpose === 'evidence' && state.comparison?.conflict) refs.push(state.comparison.conflict);
   if (!refs.length) return [];
   const ids = new Set(checkStoredRefs(refs, state.passages).map((r) => r.passageId));
   return state.passages.filter((p) => ids.has(p.id));
@@ -137,7 +140,7 @@ export function observationRoutes(o: Options) {
   async function candidates(job: DiscoveryJob) {
     if (job.explore?.outcome !== 'draft' || !['completed', 'partial'].includes(job.status)) return [];
     const result: string[] = [];
-    const references = cited(job);
+    const references = cited(job, 'prefill');
     for (const c of job.input.companies) {
       const claims = references.filter((p) => p.kind === 'filing' && p.symbol === c.symbol);
       if (!claims.length) continue;
@@ -210,7 +213,7 @@ export function observationRoutes(o: Options) {
     }
     if (method === 'GET' && match[3]) {
       const job = store.job(match[3]);
-      const passage = job?.input.explore?.observationId === id && cited(job).find((p) => p.id === match[4]);
+      const passage = job?.input.explore?.observationId === id && cited(job, 'evidence').find((p) => p.id === match[4]);
       if (!job || !passage || !(await original(job, passage)))
         return fail(404, '这轮研究没有可核对的对应引文');
       return { status: 200, value: safe(passage) };

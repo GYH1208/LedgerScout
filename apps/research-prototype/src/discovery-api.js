@@ -91,6 +91,14 @@ export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
     return value;
   }
   const observationPath = id => `observations/${encodeURIComponent(id)}`;
+  const state = signal => request('state', undefined, signal);
+  async function poll(previous, signal) {
+    const progress = await request('state?view=progress', undefined, signal);
+    // A second tab may start a new run before we see the first one finish.
+    const changed = previous.activeJob && previous.activeJob.id !== progress.activeJob?.id;
+    if (changed || !isDiscoveryRunning(progress)) return state(signal);
+    return { ...previous, busy: progress.busy, activeJob: progress.activeJob };
+  }
   return {
     createObservation: question => request('observations', { question }),
     observations: (before, signal) => request('observations' + (before == null ? '' : '?' + new URLSearchParams({before})), undefined, signal),
@@ -102,7 +110,8 @@ export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
     decideObservation: (id, body) => request(`${observationPath(id)}/decisions`, body),
     checkObservation: (id, body) => request(`${observationPath(id)}/checks`, body),
     prefillObservation: (id, jobId, symbol) => request(`${observationPath(id)}/prefill`, { jobId, symbol }),
-    state:signal=>request('state',undefined,signal),document:(id,query='',offset=0)=>request(`documents/${encodeURIComponent(id)}?query=${encodeURIComponent(query)}&offset=${offset}`),thesis:id=>request(`theses/${encodeURIComponent(id)}`),
+    state, poll,
+    document:(id,query='',offset=0)=>request(`documents/${encodeURIComponent(id)}?query=${encodeURIComponent(query)}&offset=${offset}`),thesis:id=>request(`theses/${encodeURIComponent(id)}`),
     universe:body=>request('universe',body),refresh:body=>request('refresh',body),scan:body=>request('scan',body),handoff:body=>request('handoff',body),saveThesis:body=>request('theses',body),review:body=>request('review',body),proposal:(id,body)=>request(`proposals/${encodeURIComponent(id)}`,body),cancel:jobId=>request('cancel',{jobId}),resume:jobId=>request('resume',{jobId})};
 }
 export const discoveryApi = createDiscoveryApi();

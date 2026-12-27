@@ -1,4 +1,5 @@
-import { conditionalFact, noReceipt, parties } from './observation-grounding.js';
+import { conditionalFact, noReceipt } from './observation-grounding.js';
+import { amountChange, changedPaymentTarget, parties } from './observation-parties.js';
 import type { Brief } from '../../equity-data/src/observation-types.js';
 
 // A result supporting the decision to research a product can directly
@@ -6,7 +7,7 @@ import type { Brief } from '../../equity-data/src/observation-types.js';
 // both observations separately. Silence and a request to check are unsigned.
 const payment = /实付|支付|付款|付费|计费|另付|加付|收款|续费|续约|续购|加购|留存|服务费|支出/;
 const denial =
-  /没有|尚无|并无|均无|未(?!来|知|到期|完结)|难以|不足以|无法|不再|不能|不会|不构成|无(?:新增|额外|实际|可核|续购|后续|实付|新付款)/;
+  /没有|尚无|并无|均无|未(?!来|知|到期|完结)|难以|不足以|无法|不再|不能|不会|不构成|不形成|无(?:新增|额外|实际|可核|续购|后续|实付|新付款)/;
 const transitory = /临时|赶工|一次性|偶发|短期/;
 const negativeEvidence =
   /免费|赠额内|额度内|(?:仍|同一|原).{0,8}包年|包年内|退[款回费]|冲销|撤销|作废|停用|终止|取消|放弃|退出|已退/;
@@ -15,7 +16,7 @@ const positiveEvidence =
 const mixed = /但|然而|却|并非|不能排除|不代表|不排除|未必没有/;
 const unsigned = /是否|能否|有无|有没有|可否|尚待|待核实|有待核对/;
 function outcome(condition: string) {
-  return condition.replace(/[，,。]?(?:则|可|将)(?:支持|削弱)[^。]*。?$/, '').trim();
+  return condition.replace(/(?:[，,。](?:则|可|将)?|则|可|将)(?:支持|削弱)[^。]*。?$/, '').trim();
 }
 function sign(text: string) {
   const value = text.replace(/(?:未|没有|无)(?:发生|被)?(?:撤销|退款|冲销|退回|退费|取消|作废)/g, '');
@@ -29,12 +30,8 @@ function sign(text: string) {
 export function alignPaymentSignal(brief: Brief) {
   const { claim, signal } = brief;
   if (!claim) return;
-  const subjects = parties(claim);
-  if (
-    subjects.length &&
-    parties([signal.subject, signal.supports, signal.weakens].join(' ')).some((p) => !subjects.includes(p))
-  ) {
-    brief.signalWarning = '检查对象与判断中的付款主体不一致。请用同一客户核对两种结果。';
+  if (changedPaymentTarget(claim, [signal.subject, signal.supports, signal.weakens])) {
+    brief.signalWarning = '检查对象与判断不一致。请核对付款方、收款方和费用项目。';
     return;
   }
   const supports = outcome(signal.supports),
@@ -44,6 +41,9 @@ export function alignPaymentSignal(brief: Brief) {
     return;
   }
   if (mixed.test(claim)) return;
+  // An amount may not increase even when payment continues. A signed
+  // payment/no-payment check cannot decide a comparison between bills.
+  if (amountChange.test(claim)) return;
   const temporary = transitory.test(claim) && /未必|可能不|难以|不会|未能/.test(claim);
   const notPaid =
     temporary ||
@@ -76,7 +76,7 @@ export function alignPaymentSignal(brief: Brief) {
 // These tests apply only to selected, validated facts. None invents a result
 // or computes a balance across incomparable units.
 export function scopeSignal(brief: Brief, quotes: string[], supporting: string[]) {
-  const payers = parties(supporting.join(' '));
+  const payers = supporting.flatMap(parties);
   const fact = quotes
     .filter(
       (q) =>

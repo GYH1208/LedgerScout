@@ -40,6 +40,7 @@ export type Comparison = {
   reason: string;
   previous?: Ref;
   current?: Ref;
+  conflict?: Ref;
 };
 export type ObservationCheck = {
   version: number;

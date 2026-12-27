@@ -1,5 +1,5 @@
 import { discoveryExcerpts, financialExcerpts, latestFilings } from './equity-excerpts.js';
-import { auditAnswer, closingMessages, compactToolMessages, conciseContext, hasClosing } from './equity-answer.js';
+import { auditAnswer, closingMessages, compactToolMessages, conciseContext, hasClosing, preferCorrection } from './equity-answer.js';
 import { registerTools } from '../../agent-runtime/src/research/registry.js';
 import { filingPassage, readPassages, type Disclosure } from './equity-passages.js';
 import { runPi } from '../../agent-runtime/src/engine/pi.js';
@@ -228,7 +228,7 @@ export async function runEquityResearch(options:Options):Promise<EquityJob>{
       };
       let reply=await send(finalOnly);
       if((finalOnly||!reply.toolCalls?.length)&&job.counts.modelRequests<MAX_MODELS){
-        const audit=auditAnswer(reply.content,messages,job);
+        const audit=auditAnswer(reply.content,messages,job,reply.truncated);
         if(audit.passages.length && (!audit.analysis || reply.truncated || audit.issues.size)){
           finalOnly=true;
           const retry=await prepare(closingMessages(messages,job,[...audit.issues].join('')||'请精简并补齐原文引用。'));
@@ -237,8 +237,8 @@ export async function runEquityResearch(options:Options):Promise<EquityJob>{
             messages=safe(retry.messages);
             try{
               const corrected=await send(true);
-              const next=auditAnswer(corrected.content,messages,job);
-              if(next.analysis && (!audit.analysis || next.issues.size<audit.issues.size || (reply.truncated&&!corrected.truncated)))reply=corrected;
+              const next=auditAnswer(corrected.content,messages,job,corrected.truncated);
+              if(preferCorrection(job.question,audit,next))reply=corrected;
               else messages=previous;
             }catch(error){
               if(signal.aborted)throw error;

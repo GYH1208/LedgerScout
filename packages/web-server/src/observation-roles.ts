@@ -16,10 +16,10 @@ import {
 import type { DiscoveryBudget } from './discovery-runtime.js';
 import { materialSentences } from './observation-evidence.js';
 import { finishAnalysis } from './observation-comparison.js';
+import { parties, paymentPartyWarning, separateReverseCharge } from './observation-parties.js';
 import {
   conditionalFact,
   disclosureOnly,
-  parties,
   premiseIssue,
   reviewFinding,
   withoutProductNames,
@@ -51,7 +51,8 @@ const briefSpec =
   '你要分配下一段研究时间。选择唯一优先方向。存在未撤销的增量实付或确认留存就 investigate，优先查这笔钱。一次性付费也值得查，不能由此断言持续收费。使用方自报收益不能替代付费方续约。若各路径都只有分部归因、收费方式、用量、包年内、免费、预计或付款已撤销，decision=defer，明确暂缓所有路径。缺正证必须 defer。' +
   '按这个顺序输出 {pro,contra,decision:"investigate"|"defer",focus,claim,rationale,alternative,signal:{subject,basis,period,supports,weakens,ifMissing},gaps:["最重要的一项待查材料"]}。' +
   'focus 不超过二十字，用“先查”或“暂缓”开头，点名产品和要查的凭据。claim 写“我预计…”或“我怀疑…”开头的可推翻假设，只写一个有明确方向的预测，直接回答原问题，缺证写进 gaps，不以“证据不足”充当预测。不能把未验证的持续性、归因写成事实。rationale 限四十五字，说明取舍与暂缓其他路径的理由。alternative 限三十字，写一个与该假设相反、却也能解释当前事实的可能原因，勿声称已经发生。' +
-  'signal 六个字段各为简短非空字符串，依次为对象、同一口径的一份可获得原件、下次检查时点、支持变化、削弱变化、缺证处理。只检验 claim 的同一客户、同一时期和同一经济指标。supports 必须让原判断更可信，weakens 必须让它更不可信。负向判断也要按此方向写，例如预计仍未收费，则仍在免费额度内支持，新增实付削弱。两栏写结果，不能写核对动作或是否。若问金额变化，要逐期比较同口径金额，不能只查续费。折扣须追常价付款，覆盖成本要比较同币种实收和全部对应支出。合约已终止时须等新合同验收后实付。缺证不代表反证。只用本轮原文。prior 仅作个人背景，禁止把旧引文当成本轮证据。';
+  'signal 六个字段各为简短非空字符串，依次为对象、同一口径的一份可获得原件、下次检查时点、支持变化、削弱变化、缺证处理。只检验 claim 的同一客户、同一时期和同一经济指标。supports 必须让原判断更可信，weakens 必须让它更不可信。负向判断也要按此方向写，例如预计仍未收费，则仍在免费额度内支持，新增实付削弱。两栏写结果，不能写核对动作或是否。若问金额变化，要逐期比较同口径金额，不能只查续费。折扣须追常价付款，覆盖成本要比较同币种实收和全部对应支出。合约已终止时须等新合同验收后实付。缺证不代表反证。引用只用本轮原文。' +
+  'prior.baseline 是用户选定的上期引文，仅供对照，有引文时区分已有的上期记录和仍待核实的原件。若只有一期或同季金额冲突，请暂缓判断增减，保留可核对的各条记录。跨期方向交给本机比对，不猜本期涨跌。';
 const synthesisSpec =
   '从本轮 findings 选择，pro 仅为 industry 或 business 发现 id 字符串数组，contra 须列出全部 challenge 发现 id 字符串。不要重写引文。在 alternative 中回应反方假设，正反不得重复同一句。';
 function messages(instruction: string, data: unknown): ChatMessage[] {
@@ -87,7 +88,7 @@ function clauses(text: string) {
 const quantity =
   /\p{Nd}|百分之[零一二三四五六七八九十]|[零一二三四五六七八九十百千万亿]+(?:万元|亿元|元|倍|个百分点|成)/u;
 const financialClaim =
-  /(?:利润率|毛利率|利润|盈利|净利|毛利|营收|收入)(?:已|经|同比|环比|实现|确认|实际|为|达到|有|仍|将)*(?:增长|上升|增加|改善|提高|盈利|为?[正负]|转正|下降|下滑|翻[倍了]|达)|(?:已确认|实现|获得|增加了)(?:产品)?(?:收入|利润|盈利)|(?:已|已经|开始|成功|实现|持续|仍在|正在)(?:盈利|赚钱|赚到|获利)|扭亏|赚到了?钱|(?:profit|margin|revenue)s?(?:grew|increased|rose|waspositive)|(?:is|became|was)profitable/i;
+  /(?:利润率|毛利率|利润|盈利|净利|毛利|营收|收入)(?:已|经|同比|环比|实现|确认|实际|为|达到|有|仍|将)*(?:增长|上升|增加|改善|提高|盈利|正(?!证)|负|转正|下降|下滑|翻[倍了]|达)|(?:已确认|实现|获得|增加了)(?:产品)?(?:收入|利润|盈利)|(?:已|已经|开始|成功|实现|持续|仍在|正在)(?:盈利|赚钱|赚到|获利)|扭亏|赚到了?钱|(?:profit|margin|revenue)s?(?:grew|increased|rose|waspositive)|(?:is|became|was)profitable/i;
 const uncertain =
   /是否|未知|尚未|无法|未披露|未显示|未表明|未证实|不能|难以|不太可能|不意味着|不代表|不等于|不足以|有待|待核|若|如果|能否|暂缓(?:对|判断)|(?:削弱|质疑|无法证明|不支持|并未体现|未见)(?:了|对)?(?:收入|营收|利润|盈利)|(?:渠道|管理层|公司|报告)预计|(?:增长|改善|提高)(?:依赖|取决于|有赖于|的前提)/;
 const overclaim =
@@ -109,6 +110,7 @@ function qualitative(text: string) {
 function qualifiedAnalysis(clause: string) {
   const last = clause.split(/但(?:是)?|然而|却|仍然/).at(-1)!;
   return (
+    /^(?:这|这笔付款|该笔付款|回单|原文|材料)?并?不(?:证明|表明|说明)[^且并又而]{1,60}$/.test(last) ||
     /^(?:未见|无法确认|没有证据证明)(?:同口径|单一?|本季|该|每|同一|客户|产品|项目|分部){1,5}(?:收入|营收|利润|净利|毛利)(?:改善|上升|增加|提高|增长)$/.test(
       last
     ) ||
@@ -122,7 +124,8 @@ function qualifiedAnalysis(clause: string) {
   );
 }
 
-function checkAnalysis(values: string[], quotes: string[], conditional = false) {
+function checkAnalysis(values: string[], quotes: string[], kind: 'fact' | 'hypothesis' | 'signal' = 'fact') {
+  let deferComparison = false;
   const sentences = quotes.flatMap(materialSentences);
   // A number after "if" or a forecast is not evidence of an actual result.
   const facts = sentences.filter(
@@ -139,14 +142,24 @@ function checkAnalysis(values: string[], quotes: string[], conditional = false) 
       // Check a finding before freezing its role. A synthesis retry cannot
       // fix an unsupported trend in a previously completed role.
       if (
-        !conditional &&
-        /环比|较上(?:期|季|月)|比上(?:期|季|月)|与上(?:期|季|月)相比/.test(clause) &&
+        kind !== 'signal' &&
+        /环比|[较比]上一?个?(?:期|季|月)|与上一?个?(?:期|季度?|月)相比/.test(clause) &&
         /上升|增加|增长|下降|提高|下滑|减少|持平|不变|走高|降低/.test(clause) &&
         !qualifiedAnalysis(clause)
-      )
-        throw Error('INVALID_COMPARISON');
+      ) {
+        // A tentative payment comparison can be dropped from the draft.
+        // Still validate the rest of this clause and every subsequent clause.
+        if (
+          kind !== 'hypothesis' ||
+          !/^我(?:怀疑|预计)/.test(value) ||
+          !/付款|支付|实付|付费/.test(clause) ||
+          /利润|净利|盈利|毛利|收入|营收/.test(clause)
+        )
+          throw Error('INVALID_COMPARISON');
+        deferComparison = true;
+      }
       if (
-        !conditional &&
+        kind !== 'signal' &&
         financialClaim.test(clause) &&
         !qualifiedAnalysis(clause) &&
         !restatements.has(clause)
@@ -154,6 +167,7 @@ function checkAnalysis(values: string[], quotes: string[], conditional = false) 
         throw Error('INVALID_CLAIM');
     }
   }
+  return deferComparison;
 }
 
 function resolveReference(raw: unknown, sent: Passage[]): Ref {
@@ -250,15 +264,11 @@ function findings(raw: unknown, role: Role, sent: Passage[], validate: CheckRefs
     const unverifiedIssuer =
       attribution === 'issuer' &&
       refs.some((ref) => sent.find((p) => p.id === ref.passageId)?.kind !== 'filing');
+    const issue = !frozen ? premiseIssue(inference, refs.map((r) => r.quote)) : undefined;
     return {
       id: role + ':' + index,
-      attribution: unverifiedIssuer ? 'unknown' : attribution,
-      inference: frozen
-        ? inference
-        : (premiseIssue(
-            inference,
-            refs.map((r) => r.quote)
-          ) ?? inference),
+      attribution: unverifiedIssuer || issue === paymentPartyWarning ? 'unknown' : attribution,
+      inference: issue ?? inference,
       refs,
     };
   });
@@ -387,6 +397,15 @@ function parseBrief(
   const contra = unique.filter((f) => {
     if (decision !== 'investigate' || !claim) return true;
     if (f.refs.some((r) => supporting.has(r.quote) && sharedLimitation(r.quote))) return true;
+    if (
+      supporting.size === 1 &&
+      separateReverseCharge(
+        claim + signal.subject,
+        [...supporting][0]!,
+        f.refs.map((r) => r.quote)
+      )
+    )
+      return false;
     const quote = f.refs.map((r) => r.quote).join(' ');
     if (!/赠额|包年内|额度内/.test(quote) || /替代|退出|转用|退款|(?:本|该|此)项/.test(quote)) return true;
     const target = [signal.subject, claim, ...supporting].join(' ');
@@ -406,8 +425,9 @@ function parseBrief(
     .filter((r) => sent.find((p) => p.id === r.passageId)?.kind === 'filing')
     .map((r) => r.quote);
   const mask = (text: string) => withoutProductNames(text, names);
-  checkAnalysis([focus, claim ?? '', alternative, rationale, ...missing].map(mask), quotes);
-  checkAnalysis(Object.values(signal).map(mask), [], true);
+  checkAnalysis([focus, alternative, rationale, ...missing].map(mask), quotes);
+  const deferComparison = claim && checkAnalysis([mask(claim)], quotes, 'hypothesis');
+  checkAnalysis(Object.values(signal).map(mask), [], 'signal');
   if (!refs.length) {
     // Earlier multi-role runs could produce a research question without a
     // signed claim. Retain a gap-only checklist for this legacy shape.
@@ -423,7 +443,7 @@ function parseBrief(
     };
   }
   if (contra.length !== challenges.length)
-    missing.push('相同付款或其他项目的额度条款未另计作反证，保留原句备查。');
+    missing.push('重复的付款记录或其他项目的条款未另计作反证，保留原句备查。');
   if (!contra.length) missing.push('未找到有原文支持的反证，风险仍需核查。');
   const sources = refs.map((r) => sent.find((p) => p.id === r.passageId)!);
   if (
@@ -444,12 +464,18 @@ function parseBrief(
     signal,
     gaps: [...new Set([...missing, ...inherited])],
   };
-  if (premiseIssue(focus, quotes)) brief.focus = '先核对原件中的付款主体和结算范围';
+  if (premiseIssue(focus, quotes)) brief.focus = '先核对原件中的付款方和结算范围';
   if (premiseIssue(alternative, quotes)) brief.alternative = '原记录也可能对应不同客户、期间或费用项目。';
   const issue = claim && premiseIssue(claim, quotes);
   if (issue) {
     brief.claim = '需核对原文后再判断实际付款情况。';
     brief.signalWarning = issue;
+  }
+  if (deferComparison) {
+    brief.decision = 'defer';
+    brief.focus = '暂缓判断，核对两期实付记录';
+    brief.claim = '需对照同口径的最终付款记录，才能判断实付变化。';
+    brief.reviewNote = '已保留核对过的原文，移除了未经核实的跨期推测。';
   }
   if (decision === 'investigate' && noReceipt(pro.flatMap((f) => f.refs.map((r) => r.quote))))
     rejectUnpaid(brief);
