@@ -48,9 +48,12 @@ function cited(brief: Brief, items: Finding[]) {
 const hypothetical =
   /预计|估算|假设|如果|可能|将|计划|未签|预测|约为|大约|至少|至多|补贴|取消|冲销|退回|已退|更正|作废|不含|不包括|不一致|(?:不|难以)可?比|口径变更/;
 const quarter = /(?:(\d{4})年?)?(?:第?([一二三四1234])季度?|Q([1-4]))/i;
-const billQuarter = new RegExp(quarter.source + '的?账单', 'i');
+// “同一季度” is relative, whereas “本合同一季度实付” names Q1.
+const relativeQuarter = /(?:上一|下一|这一|前一|(?<!合)同一)季度?/g;
+const quarterLabel = new RegExp(quarter.source + '的?', 'i');
+const billQuarter = new RegExp(quarterLabel.source + '账单', 'i');
 function period(text: string) {
-  const match = quarter.exec(text);
+  const match = quarter.exec(text.replace(relativeQuarter, ''));
   if (!match) return;
   const q = match[2] ?? match[3]!;
   return { year: match[1], q: Number(q) || '一二三四'.indexOf(q) + 1 };
@@ -60,20 +63,29 @@ function normalize(text: string) {
   return text
     .normalize('NFKC')
     .replace(/\s/g, '')
-    .replace(/(?:实际(?:付款|支付|付费)|实付|付款|支付|付费)(?:总金额|金额|总额|额)?/g, '实付')
+    .replace(/(?:实际(?:付款|支付|付费)|实付款?|付款|支付|付费)(?:总金额|金额|总额|额)?/g, '实付')
     .replace(/[。.]$/, '');
 }
 
-const paidAmount = /实付(?:为|了|共计|合计|:)?(?:人民币)?(\d{1,15}(?:\.\d{1,4})?)(万元|元|美元|亿元)(?=[,;]|$)/;
+// Parse one complete monetary token. Grouping is optional, never discard a
+// sign or accept only the last three digits of a conflicting bill.
+const decimal = /^(?:\d{1,15}|\d{1,3}(?:,\d{3}){1,4})(?:\.\d{1,4})?$/;
+const paidAmount = /已?实付(?:为|了|共计?|合计|:)?(?:人民币|¥)?(\d[\d,.]*)(万元|元|美元|亿元)(?=[,;]|$)/;
 function amount(text: string) {
   const s = normalize(text);
   const time = period(s);
   const m = paidAmount.exec(s);
-  if (!time || !m || hypothetical.test(s) || /没有|未|并非|不曾|减免|退款|返还|含税价调整|调整后/.test(s))
+  if (
+    !time ||
+    !m ||
+    !decimal.test(m[1]!) ||
+    hypothetical.test(s) ||
+    /没有|未|并非|不曾|减免|退款|返还|含税价调整|调整后/.test(s)
+  )
     return;
-  const scope = s.replace(quarter, '').replace(m[0], '').replace(/[,;:]/g, '');
+  const scope = s.replace(quarterLabel, '').replace(m[0], '').replace(/[,;:]/g, '');
   if (!scope || quarter.test(scope) || /[0-9]/.test(scope)) return;
-  return { ...time, unit: m[2]!, scope, value: new Decimal(m[1]!) };
+  return { ...time, unit: m[2]!, scope, value: new Decimal(m[1]!.replaceAll(',', '')) };
 }
 type Payment = NonNullable<ReturnType<typeof amount>>;
 
@@ -89,21 +101,31 @@ function sign(condition: string, subject: string) {
   return 0;
 }
 
+const differentMetric =
+  /同比|人均|户均|每(?:个|位|一)?(?:席|人|户|次|笔|月|年|日|单|客户|用户)|单价|增速|增幅|降幅|比例|比率|客户数|用户数|笔数|次数|至少|至多|门槛|超过|(?:且|同时).{0,20}(?:成本|费用|支出|收入|利润)/;
+
 function signalDirection(signal: ObservationVersion['signal'], point: Payment) {
   const subject = normalize(signal.subject).replace(/的?(?:季度)?实付$/, '');
   const basis = normalize(signal.basis).replace(subject, '');
-  const when = normalize(signal.period).replace(/(?:末|结束时)$/, '');
-  const target = period(when);
-  if (target) {
-    if (when.replace(quarter, '') || target.q !== point.q || (target.year && target.year !== point.year))
+  const when = normalize(signal.period).replace(/(?:末|结束时|结算时)$/, '');
+  // Check relative language first. The 一 in 下一季度 is not a quarter number.
+  if (!/^(?:下一?个?|次|本|每个?)季度?$/.test(when)) {
+    const target = period(when);
+    if (
+      !target ||
+      when.replace(quarter, '') ||
+      target.q !== point.q ||
+      (target.year && target.year !== point.year)
+    )
       return 0;
-  } else if (!/^(?:下一?个?|次|本|每个?)季度?$/.test(when)) return 0;
+  }
 
   // A generic word such as "团队" must not match the end of "甲团队".
   const qualifiers =
     /同一份?|相同|本|原|该|合同|合约|席位数?|口径|范围|不变|固定|保持|季度|账单|结算单|记录|显示|的|在|下|和|与|及|、|,/g;
   if (
     !subject ||
+    differentMetric.test(subject) ||
     !point.scope.startsWith(subject) ||
     point.scope.slice(subject.length).replace(qualifiers, '') ||
     basis.replace(qualifiers, '') !== '实付' ||
@@ -123,15 +145,42 @@ function billScope(scope: string) {
   if (!payer || other || !scope.startsWith(payer)) return;
   const rest = scope.slice(payer.length).replaceAll(',', '');
   const terms = /^的?(?:(?:同一份?|本|原|该)?(?:合同|合约)([A-Za-z]+)?)?(?:席位数?(?:不变|固定)?)?$/.exec(rest);
-  if (terms) return { payer, contract: terms[1] };
+  if (terms) {
+    const basis = rest
+      .replace(/^的/, '')
+      .replace(/^(?:同一份?|本)(?=合同|合约)/, '本')
+      .replace(/席位数/, '席位')
+      .replace(/席位固定$/, '席位不变');
+    return { payer, contract: terms[1], basis };
+  }
+}
+
+function sameScope(a: Payment, b: Payment) {
+  if (a.scope === b.scope) return true;
+  const first = billScope(a.scope);
+  const second = billScope(b.scope);
+  return !!first && first.payer === second?.payer && first.basis === second.basis;
+}
+
+function adjacent(before: Payment, after: Payment) {
+  return (
+    sameScope(before, after) &&
+    before.unit === after.unit &&
+    (before.year && after.year
+      ? (+after.year - Number(before.year)) * 4 + after.q - before.q === 1
+      : !before.year && !after.year && after.q === before.q + 1)
+  );
 }
 
 function separateBill(text: string, target: ReturnType<typeof billScope>, outsidePeriod: boolean) {
   if (!target) return false;
   const scope = text
-    .replace(quarter, '')
+    .replace(quarterLabel, '')
+    .replace(/最终(?=已?实付)/, '')
     .replace(paidAmount, '')
-    .replace(/(?:账单|款项|结算)?(?:已经?)?(?:全额|部分)?(?:退款|退费|退回|冲销|作废)$/, '');
+    .replace(/退[款费]率(?:为|是|:|=)?\d+(?:\.\d+)?%$/, '')
+    .replace(/(?:最终)?(?:没有|未曾?|无)?实付(?:为?零元|未发生)?$/, '')
+    .replace(/(?:账单|款项|结算|实付口径|口径)?(?:已经?)?(?:全额|部分)?(?:退款|退费|退回|冲销|作废|重述|重列|变更|调整|改变|变化)$/, '');
   const bill = billScope(scope);
   if (!bill) return false;
   // A later refund date can still refer to the bill under review. Only
@@ -142,25 +191,81 @@ function separateBill(text: string, target: ReturnType<typeof billScope>, outsid
   return !!(bill.contract && target.contract && bill.contract !== target.contract);
 }
 
+// A separately labelled deposit is not part of an itemized service fee.
+// A net total, an unspecified refund or a joint adjustment remains ambiguous.
+function separateDeposit(s: string, scope: string) {
+  if (!/费用?$/.test(scope) || /保证金|押金/.test(scope) || !/保证金|押金/.test(s)) return false;
+  const clause = s.replace(quarterLabel, '').replace(/^(?:次日|随后)/, '');
+  const [payer, other] = parties(clause);
+  if (other) return false;
+  const charge = payer && clause.startsWith(payer) ? clause.slice(payer.length) : clause;
+  const item = charge.replace(/(保证金|押金)(?:人民币)?\d+(?:\.\d+)?(?:万元|元)/, '$1');
+  return /^(?:另一笔|另)?(?:(?:保证金|押金)(?:已经?)?(?:全额)?(?:退回|退还|退款)|(?:已经?)?(?:全额)?(?:退回|退还)(?:保证金|押金))$/.test(item);
+}
+
 const adjustment =
-  /退[款费回还]|已退|返还|冲[销回抵正账减]|撤[回销]|贷项|贷记|抵扣|抵免|减免|作废|重[列述]|更正|口径变更|范围变更|不可比|refund|revers(?:ed|al)|chargeback|credit(?:ed|issued|memo)|restat(?:ed|ement)|corrected/i;
+  /退[款费回还至清票]|已退|返还|冲[销回抵正账减]|撤[回销]|贷项|贷记|抵扣|抵免|减免|作废|更正|(?:交易|款项|实付)(?:已经?)?取消|refund|revers(?:ed|al)|chargeback|credit(?:ed|issued|memo)|corrected/i;
 const noAdjustment =
-  /(?:无|(?:未|没有)(?:发生)?)(?:任何)?(?:退款|退费|冲销|更正)(?!率)|(?:退款|退费)率(?:为|是|:|=)(?:零|0(?:\.0+)?%?)(?=[,;]|$)/g;
+  /(?:无|(?:未|没有)(?:被|有|发生过?)?)(?:任何)?(?:退款|退费|退回|退还|冲销|冲正|更正|重述|重列)(?!率)|(?:退款|退费)(?:率|金额|额)?(?:为|是|:|=)?(?:零|0(?:\.0+)?)(?:%|元)?(?=[,;]|$)/g;
+const denied =
+  /(?:没有|未曾?|并非|不曾|无)(?:发生|进行|完成)?(?:实付|实收|收款|扣款|到账|付)(?!记录|凭据|证明|回单|增加|增长)/;
+const failedPayment =
+  /(?:实付|实收|收款|扣款|款项)(?:尚|并|后来|凭证)?(?:未发生|未到账|未执行|未成功|不存在|不成立|失败|被(?:银行)?(?:拒绝|驳回))|拒付/;
+const estimatedPayment = /(?:实付|款项|金额).{0,12}(?:只是|仅是|仅为|是)(?:预计|计划|暂估|预估)/;
+const scopeChanged =
+  /(?:口径|范围|合同|合约|席位数?)(?:已经?|发生|有)?(?:不同|变化|变更|调整|改变|切换|更换|翻倍|增加|减少)|不可比|notcomparable|changein(?:scope|basis|methodology)/i;
+const termsChanged =
+  /席位数?(?:已经?)?(?:从|由)[^,;]{1,12}(?:调|变|改|增加|减少)|(?<!未|没有)调整了?(?:结算|计费)?范围|已改为按[^,;]{1,10}计[价费]/;
+const restated = /重列|重述|更正披露|restat(?:ed|ement)/i;
+
+function revision(s: string) {
+  if (scopeChanged.test(s) || termsChanged.test(s)) return 'not-comparable';
+  if (restated.test(s)) return 'restated';
+}
+
+// Classify only the selected new sentences. An unselected sentence may
+// separately veto a trend in settlementConflict, never add visible evidence.
+export function materialChange(sentences: string[], baseline?: Ref) {
+  const point = baseline && amount(baseline.quote);
+  const target = point && billScope(point.scope);
+  let changed = false;
+  for (const text of sentences) {
+    const s = normalize(text).replace(noAdjustment, '');
+    const hint = revision(s);
+    if (!hint || separateBill(s, target, false)) continue;
+    if (hint === 'not-comparable') return hint;
+    changed = true;
+  }
+  return changed ? 'restated' : 'new';
+}
+
+const settlementNumber =
+  /([负+−-]?)([¥$€]?)([负+−-]?\d[\d,.]*|[零〇一二三四五六七八九十百千]+)(万元|元|美元|亿元|欧元|日元|港元|英镑|万美元)?/g;
 
 function conflictReason(text: string, own: Payment, other: Payment, target: ReturnType<typeof billScope>) {
   const s = text.replace(noAdjustment, '');
-  const adjusted = adjustment.test(s);
-  if (!adjusted && !/实付|实收|收款|账单|结算|款项|金额/.test(s)) return;
+  const adjusted = adjustment.test(s) || revision(s);
+  const unpaid = denied.test(s) || failedPayment.test(s) || estimatedPayment.test(s);
+  if (!adjusted && !unpaid && !/实付|实收|收款|账单|结算|款项|金额/.test(s)) return;
   const time = period(s);
   if (time && quarter.test(s.replace(quarter, ''))) return '同一条记录涉及多个季度，请分别核实每季的最终账单。';
   const expected = time
     ? [own, other].find((p) => p.q === time.q && (!time.year || !p.year || p.year === time.year))
     : own;
-  if (separateBill(s, target, !expected)) return;
+  if (separateBill(s, target, !expected) || separateDeposit(s, own.scope)) return;
   if (adjusted) return '有退款、更正或口径变化的记录，请先核对最终结算。';
   if (!expected) return;
-  for (const match of s.matchAll(/(\d{1,15}(?:\.\d{1,4})?)(万元|元|美元|亿元|欧元|日元|港元|英镑|万美元)/g)) {
-    if (expected.unit !== match[2] || !expected.value.eq(match[1]!))
+  if (unpaid) return '有关是否实付的记录冲突，请核对最终结算单。';
+  for (const [, sign, symbol, value, unit] of s.matchAll(settlementNumber)) {
+    if (!unit && !symbol) continue;
+    if (
+      sign ||
+      !value ||
+      !decimal.test(value) ||
+      expected.unit !== unit ||
+      (symbol && (symbol !== '¥' || unit === '美元')) ||
+      !expected.value.eq(value.replaceAll(',', ''))
+    )
       return '存在不同的结算金额或单位，请核对同一季度的最终账单。';
   }
 }
@@ -213,7 +318,7 @@ export function compareEvidence(
   const refs = cited(brief, items),
     state = job.explore!;
   if (state.change === 'not-comparable' || state.change === 'restated') {
-    const current = refs.find((r) => /变更|不可比|重列|重述|更正/.test(r.quote));
+    const current = refs.find((r) => revision(normalize(r.quote).replace(noAdjustment, '')));
     return {
       direction: 'not-comparable',
       reason:
@@ -236,14 +341,7 @@ export function compareEvidence(
       '缺少可配对的季度实付金额，需核对同一主体、期间与单位。',
       candidates.length === 1 ? candidates[0] : undefined
     );
-  const eligible = possible.filter(
-    ({ point: p }) =>
-      p.scope === before.scope &&
-      p.unit === before.unit &&
-      (p.year && before.year
-        ? (+p.year - Number(before.year)) * 4 + p.q - before.q === 1
-        : !p.year && !before.year && p.q === before.q + 1)
-  );
+  const eligible = possible.filter(({ point }) => adjacent(before, point));
   const conflicting = eligible.find(({ point }) => !point.value.eq(eligible[0]!.point.value));
   if (conflicting)
     return insufficient(
@@ -251,7 +349,9 @@ export function compareEvidence(
       eligible[0]!.ref,
       conflicting.ref
     );
-  if (eligible.length !== 1)
+  // Equivalent renderings (e.g. 100 and 100.00) supply one comparable
+  // value. Keep the actual first citation and all original role findings.
+  if (!eligible.length)
     return insufficient(
       '未唯一匹配同主体、同口径和相邻季度的实付记录。',
       possible.length === 1 ? possible[0]!.ref : undefined
@@ -284,31 +384,40 @@ export function compareEvidence(
 // The model only sees an opt-in excerpt of the previous bill. It can still
 // ask for originals, but its missing-baseline guess must not override a
 // verified pair or turn conflicting amounts into a directional conclusion.
-function reconcileBrief(brief: Brief, comparison: Comparison, prior: ObservationVersion) {
-  if (!comparison.previous || !comparison.current || brief.calculation) return;
-  const point = amount(comparison.current.quote);
+function reconcileBrief(brief: Brief, comparison: Comparison, prior: ObservationVersion, support: Ref[]) {
+  if (!comparison.previous || brief.calculation) return;
+  const before = amount(comparison.previous.quote);
+  if (!before) return;
+  const point = comparison.current && amount(comparison.current.quote);
   const good = point && signalDirection(prior.signal, point);
-  if (comparison.conflict) {
+  if (comparison.direction === 'not-comparable' || comparison.direction === 'insufficient') {
+    // A veto in an earlier or unselected original cannot become a citation.
+    // Its absence from the citation list does not make this pair usable.
+    if (
+      comparison.direction === 'insufficient' &&
+      !comparison.conflict &&
+      !(point && good && adjacent(before, point))
+    )
+      return;
     brief.decision = 'defer';
     brief.focus = '暂缓判断，先核实最终结算单';
-    brief.claim = '本期记录存在分歧，实付增减仍待核实。';
+    brief.claim = '两期结算记录仍需核实，暂不判断实付增减。';
     brief.rationale = comparison.reason;
-    brief.alternative = '记录可能对应不同结算版本，需核对更正、退款及生效时间。';
+    brief.alternative = '记录可能对应不同结算版本，需核对范围、更正、退款及生效时间。';
     if (good) {
       brief.signal = { ...prior.signal, period: '取得本季最终结算单时' };
       brief.reviewNote = (brief.reviewNote ?? '') + '记录冲突时沿用已确认的增减条件，不选取任一金额判断方向。';
     }
     return;
   }
-  if (!good || comparison.direction === 'insufficient' || comparison.direction === 'not-comparable') return;
-  const missingBaseline =
-    /(?:缺|未见|没有|补齐|未附|未提供).{0,12}(?:上[一期季]|前[期季]|基准|基线)|(?:仅见|只有).{0,10}(?:单季|本期|当季)/;
-  const fields = [brief.focus, brief.rationale, brief.alternative, brief.signal.period];
-  const guessesTrend = /(?:本季度?|本期|当季).{0,18}(?:实付|实际付款).{0,8}(?:增[加长]|减少|下降|持平)/;
-  if (!fields.some((text) => missingBaseline.test(text)) && !guessesTrend.test(brief.claim ?? '')) return;
+  // The confirmed test, not the wording of the next model response, supplies
+  // the sign. Carry it forward only for a verified pair and preserve all gaps.
+  if (!good) return;
   const increased = comparison.direction === (good > 0 ? 'supports' : 'weakens');
   const trend = comparison.direction === 'flat' ? '相同' : increased ? '增加' : '减少';
-  const investigate = increased && brief.pro.length > 0;
+  const investigate =
+    increased &&
+    support.some((r) => r.passageId === comparison.current?.passageId && r.quote === comparison.current.quote);
   brief.decision = investigate ? 'investigate' : 'defer';
   brief.focus = investigate ? '先查实付增加能否持续' : '暂缓判断持续性，复核下季实付';
   brief.rationale = '两期引文显示同口径实付金额' + trend + '，仍需核对完整账单与退款记录。';
@@ -318,20 +427,30 @@ function reconcileBrief(brief: Brief, comparison: Comparison, prior: Observation
   brief.reviewNote = (brief.reviewNote ?? '') + '已按选定的上期引文和本轮原句复核增减，沿用已确认的支持与削弱条件。';
 }
 
-// A first bill can anchor a future check without implying anything about
-// the past. Accept reordered contract/seat qualifiers only for a unique payer.
-function firstBillScope(job: DiscoveryJob, support: Ref[], question: string) {
-  if (support.length !== 1) return;
-  const point = amount(support[0]!.quote);
-  if (!point || settlementConflict(job, point, point)) return;
+// Only replace a first draft's test if the whole question asks for this
+// specific bill's simple quarterly increase or decrease. Unknown modifiers,
+// payees, thresholds and additional metrics must survive unchanged.
+function firstBillScope(job: DiscoveryJob, support: Ref[], signal: Brief['signal']) {
+  const points = support.flatMap((r) => amount(r.quote) ?? []);
+  if (points.length !== 1) return;
+  const point = points[0]!;
+  const question = normalize(job.input.question);
+  const checks = [question, signal.subject, signal.basis, signal.supports, signal.weakens];
+  if (checks.some((s) => differentMetric.test(s))) return;
+  const trend =
+    /实付(?:下一?季度?)?(?:是否|有没有|会不会|能否)?(?:会|能)?(?:继续)?(?:环比)?(增长|增加|上升|减少|下降)(?:吗|呢)?(?:[?,。](?:应该?|该)?(?:如何|怎么)复核)?[?。]?$/.exec(question);
+  if (!trend || !/季度|下季|环比/.test(question)) return;
   const target = billScope(point.scope);
-  if (!target || target.contract) return;
-  const names = parties(question);
-  if (names.length !== 1 || names[0] !== target.payer) return;
+  const subject = target && !target.contract ? target.payer : point.scope;
+  const prefix = question.slice(0, trend.index);
+  if (!prefix.includes(subject) || parties(subject).length !== 1) return;
+  const qualifiers =
+    /同一份?|相同|本|原|该|合同|合约|席位数?|同口径|不变|固定|保持|后续|下季(?:度)?|季度|条件|时|的|在|下|和|与|及|、|,/g;
+  if (prefix.replace(subject, '').replace(qualifiers, '')) return;
   for (const term of ['合同', '合约', '席位'])
     if (question.includes(term) !== point.scope.includes(term)) return;
-  if (/合同[A-Za-z0-9]|合约[A-Za-z0-9]/.test(question)) return;
-  return { subject: target.payer, terms: point.scope.slice(target.payer.length) };
+  if (settlementConflict(job, point, point)) return;
+  return { subject, terms: point.scope.slice(subject.length), down: /下降|减少/.test(trend[1]!) };
 }
 
 export function finishAnalysis(
@@ -354,38 +473,24 @@ export function finishAnalysis(
   // A paid renewal may be smaller than the preceding quarter. Only generate
   // a signed amount test for one precisely identified scope and an explicit
   // request to track successive quarterly amounts, never counts or rates.
-  const question = normalize(job.input.question);
-  const firstBill = !prior && brief.decision === 'defer' && !brief.signalWarning && brief.pro.length > 0;
-  if (
-    (brief.decision === 'investigate' || firstBill) &&
-    !brief.calculation &&
-    /季度|下季|环比/.test(question) &&
-    /实付.{0,10}(?:增长|增加|上升|减少|下降)/.test(question) &&
-    !/同比|增速|人均|每|客户数|用户数|比例|率|单价/.test(question)
-  ) {
-    const scopes = new Set(support.map((r) => amount(r.quote)?.scope).filter(Boolean));
-    const baseline = firstBill ? firstBillScope(job, support, question) : undefined;
-    const subject = firstBill ? baseline?.subject : [...scopes][0];
-    if (
-      subject &&
-      scopes.size === 1 &&
-      (firstBill || question.replaceAll('的', '').includes(subject.replaceAll('的', '')))
-    ) {
-      const down = /实付.{0,10}(?:下降|减少)/.test(firstBill ? question : brief.claim ?? question);
-      brief.claim = firstBill
+  if (!prior && !brief.calculation && brief.pro.length && !brief.signalWarning) {
+    const baseline = firstBillScope(job, support, brief.signal);
+    if (baseline) {
+      const { subject, terms, down } = baseline;
+      const deferred = brief.decision === 'defer';
+      brief.claim = deferred
         ? '下季度核验同口径实付是否' + (down ? '减少。' : '增加。')
         : '我预计' + subject + '下季度同口径实付环比' + (down ? '减少。' : '增加。');
       brief.alternative = '即便继续续费，用量、单价或折扣的变化仍可能使实付金额走向相反。';
       brief.signal = {
         subject,
-        basis: baseline ? (baseline.terms ? baseline.terms + '，' : '') + '季度实付' : subject + '实付',
+        basis: (terms ? terms + '，' : '') + '季度实付',
         period: '下季度',
         supports: down ? '实付环比减少' : '实付环比增加',
         weakens: down ? '实付环比增加' : '实付环比减少',
         ifMissing: '缺少同口径金额或记录冲突时，索取双方确认的最终付款单，暂不判断增减。',
       };
-      delete brief.signalWarning;
-      brief.reviewNote = (brief.reviewNote ?? '') + (firstBill
+      brief.reviewNote = (brief.reviewNote ?? '') + (deferred
         ? '本期实付可作为下季度的比较基准，尚不能判断此前的增减。'
         : '本机按同一主体的季度实付金额设置检查。仅有续费记录无法判断金额增减。');
     }
@@ -393,6 +498,6 @@ export function finishAnalysis(
   if (prior) {
     const comparison = compareEvidence(job, prior, brief, items, previousJob);
     job.explore!.comparison = comparison;
-    reconcileBrief(brief, comparison, prior);
+    reconcileBrief(brief, comparison, prior, support);
   }
 }

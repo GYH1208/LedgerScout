@@ -1198,3 +1198,99 @@ test('reporting dates in a comparison note still have to identify the two cited 
   ] as const)
     assert.equal(statementAudit(text).granted, granted, text);
 });
+
+test('a one-sided comparison cannot cancel a separately cited cumulative figure', async () => {
+  const f = harness('对比最近两份 10-Q 的净利润环比，另列最新一期前九个月累计净利润。', income);
+  const fact = '前九个月累计净利润为166百万美元。';
+  const r = await f.run(async () => ({
+    content: JSON.stringify({
+      claims: [
+        { text: fact, sourceRefs: ['q_report1'] },
+        { text: '两份报告的净利润均有增长。', sourceRefs: ['q_report1'] },
+      ],
+    }),
+  }));
+  assert.equal(r.status, 'partial');
+  assert.equal(r.answer!.analysis, fact + ' [q_report1]');
+  assert.match(r.answer!.dataGaps.join(''), /双方|两期/);
+  assert.ok(!r.answer!.sourceRefs.includes('q_report3'));
+});
+
+test('a neighbouring citation cannot validate another claim about two filings', async () => {
+  const f = harness('对比最近两份 10-Q 的净利润。', income);
+  const r = await f.run(async () => ({
+    content: JSON.stringify({
+      claims: [
+        { text: '两期均出现相同的业务风险。', sourceRefs: ['q_report1'] },
+        { text: '第三季度净利润为26百万美元。', sourceRefs: ['q_report1'] },
+        { text: '第二季度净利润为115百万美元。', sourceRefs: ['q_report3'] },
+      ],
+    }),
+  }));
+  assert.equal(r.status, 'partial');
+  assert.doesNotMatch(r.answer!.analysis, /相同的业务风险/);
+  assert.match(r.answer!.analysis, /26百万美元.*q_report1/s);
+  assert.match(r.answer!.analysis, /115百万美元.*q_report3/s);
+});
+
+test('requested quarterly changes outrank unrequested prior-year detail during correction', async () => {
+  const f = harness('对比最近两份 10-Q 的净利润环比，列出单季金额和变动额。', income);
+  const refs = ['q_report1', 'q_report3'];
+  let attempt = 0;
+  const r = await f.run(async () => ({
+    content: JSON.stringify({
+      claims: [
+        { text: '净利润从第二季度115百万美元降至第三季度26百万美元。', sourceRefs: refs },
+        ...(++attempt === 1
+          ? [
+              { text: '第三季度净利润同比从34百万美元降至26百万美元。', sourceRefs: ['q_report1'] },
+              {
+                text: '净利润从第二季度115百万美元降至第三季度26百万美元，环比减少333百万美元。',
+                sourceRefs: refs,
+              },
+            ]
+          : [
+              {
+                text: '净利润从第二季度115百万美元降至第三季度26百万美元，环比减少89百万美元。',
+                sourceRefs: refs,
+              },
+            ]),
+      ],
+    }),
+  }));
+  assert.equal(r.counts.modelRequests, 2);
+  assert.match(r.answer!.analysis, /减少89百万美元/);
+  assert.doesNotMatch(r.answer!.analysis, /333/);
+});
+
+test('a joint margin question sends both businesses’ rate explanations with the source table', async () => {
+  const source = [
+    'Products and Services gross margin percentages (dollars in millions)',
+    '2026',
+    '2025',
+    'Gross margin percentage:',
+    'Products',
+    '33%',
+    '30%',
+    'Services',
+    '48.4%',
+    '51%',
+    'Products gross margin percentage increased primarily due to lower material costs.',
+    'Services gross margin percentage declined primarily due to higher hosting costs, partially offset by improved capacity utilization.',
+    'Services gross margin increased primarily due to higher net sales.',
+  ].join('\n');
+  for (const names of ['Products 和 Services', '服务和产品']) {
+    const f = harness('最新 10-K 的' + names + '毛利率分别如何变化？各自原因是什么？', () => source);
+    const r = await f.run(async () => markdown('产品毛利率为33%。', ['q_report2']));
+    const excerpts = r.answer!.passages!.map((p) => p.text);
+    assert.ok(excerpts.some((text) => /33%[\s\S]*48.4%/.test(text)));
+    assert.ok(excerpts.some((text) => text.includes('lower material costs')));
+    assert.ok(
+      excerpts.some((text) =>
+        text.includes('higher hosting costs, partially offset by improved capacity utilization.'),
+      ),
+    );
+    assert.ok(!excerpts.some((text) => text.includes('higher net sales')));
+    assert.equal(r.counts.modelRequests, 1);
+  }
+});

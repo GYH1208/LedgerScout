@@ -1,19 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { CompanySnapshot } from '../../equity-data/src/types.js';
-import { runEquityResearch } from '../src/equity-runtime.js';
-import type { EquityJob } from '../src/equity-store.js';
+import { replayFiling } from './fixtures/filing.js';
 
-const symbol = 'ACME';
-const fetchedAt = '2026-02-12T00:00:00Z';
-const snapshot: CompanySnapshot = {
-  security: {
-    symbol, name: 'Test issuer', cik: '0000000001', exchange: 'NASDAQ',
-    currency: 'USD', country: 'US', kind: 'common-stock',
-  },
-  financials: { annual: [], quarterly: [], warnings: [] },
-  metrics: {}, sourceRefs: [], filings: [], warnings: [], fetchedAt,
-};
 const report = [
   'Gross margin percentages (dollars in millions)',
   '2025', '2024', 'Gross margin percentage:',
@@ -33,32 +21,11 @@ async function retry(
   second: string[],
   options: { text?: string; question?: string; truncated?: boolean } = {},
 ) {
-  const queryId = 'q_filing';
-  const job: EquityJob = {
-    id: 'j_test', sessionId: 's_test', runId: 'r_test', researchDomain: 'us-equity',
-    symbol, question: '复用已保存的 q_filing，' + (options.question ?? question),
-    createdAt: fetchedAt, status: 'loading',
-    counts: { modelRequests: 0, toolCalls: 0, dataHttpRequests: 0, elapsedMs: 0 },
-    tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, unknownRequests: 0 },
-    queries: [{ queryId, symbol, source: 'SEC disclosure', fetchedAt, data: {} }],
-  };
-  let sent = 0;
-  const result = await runEquityResearch({
-    job, snapshot, peers: [],
-    saveCheckpoint: async () => {},
-    readSavedDisclosure: async () => ({ queryId, source: 'SEC disclosure', text: options.text ?? report }),
-    request: async () => {
-      const lines = ++sent === 1 ? first : second;
-      return {
-        content: JSON.stringify({ claims: lines.map((text) => ({ text, sourceRefs: [queryId] })) }),
-        truncated: sent === 2 && options.truncated,
-      };
-    },
-  });
+  const { result } = await replayFiling(first, second, { question, text: report, ...options });
   assert.equal(result.counts.modelRequests, 2);
   assert.equal(result.counts.toolCalls, 1);
   assert.equal(result.counts.dataHttpRequests, 0);
-  assert.deepEqual(result.answer?.sourceRefs, [queryId]);
+  assert.deepEqual(result.answer?.sourceRefs, ['q_filing']);
   return result.answer!;
 }
 
@@ -149,4 +116,125 @@ test('a newly truncated correction is not an improvement even if it removes the 
   const answer = await retry([explanation, unsupported], [rephrased, comparison], { truncated: true });
   assert.equal(answer.analysis, explanation + ' [q_filing]');
   assert.ok(!answer.dataGaps.some((gap) => /模型输出或请求预算/.test(gap)));
+});
+
+const quarterlyMargins = [
+  'Gross margin percentages (dollars in millions)',
+  'Three Months Ended',
+  'Nine Months Ended',
+  'September 30,',
+  '2026',
+  '2025',
+  '2026',
+  '2025',
+  'Gross margin percentage:',
+  'Services',
+  '48%',
+  '45%',
+  '49%',
+  '48%',
+  'Products',
+  '28%',
+  '26%',
+  '29%',
+  '27%',
+].join('\n');
+
+test('a cumulative comparison cannot replace the requested quarterly difference', async () => {
+  const current = '第三季度服务毛利率同比提高3个百分点。';
+  const cumulative = '前九个月累计服务毛利率同比提高1个百分点。';
+  for (const candidate of [[cumulative], [cumulative, '前九个月累计服务毛利率为49%。', unsupported]]) {
+    const answer = await retry([current, unsupported], candidate, {
+      question: '第三季度服务毛利率同比变化了几个百分点？',
+      text: quarterlyMargins,
+    });
+    assert.equal(answer.analysis, current + ' [q_filing]');
+  }
+});
+
+test('a correction must preserve each requested business, in either order', async () => {
+  const facts = ['第三季度服务毛利率为48%。', '第三季度产品毛利率为28%。'];
+  for (const names of ['产品毛利率和服务毛利率', '服务毛利率和产品毛利率']) {
+    for (const kept of facts) {
+      const answer = await retry([...facts, unsupported], [kept], {
+        question: '第三季度' + names + '各是多少？',
+        text: quarterlyMargins,
+      });
+      for (const fact of facts) assert.ok(answer.analysis.includes(fact));
+    }
+  }
+});
+
+test('complementary verified rows can be combined without adopting a rejected claim', async () => {
+  const revenue = '本年营收为200百万美元。';
+  const profit = '本年净利润为50百万美元。';
+  const answer = await retry([revenue, '净利润为555百万美元。'], [profit], {
+    question: '本年营收和净利润各是多少？',
+    text: statement,
+  });
+  assert.match(answer.analysis, /营收为200百万美元。 \[q_filing\]/);
+  assert.match(answer.analysis, /净利润为50百万美元。 \[q_filing\]/);
+  assert.doesNotMatch(answer.analysis, /555/);
+});
+
+test('separate quarter and cumulative requests each protect the corresponding margin', async () => {
+  const quarter = '第三季度服务毛利率为48%。';
+  const cumulative = '前九个月累计服务毛利率为49%。';
+  for (const kept of [quarter, cumulative]) {
+    const answer = await retry([quarter, cumulative, unsupported], [kept], {
+      question: '第三季度服务毛利率和前九个月累计服务毛利率各是多少？',
+      text: quarterlyMargins,
+    });
+    assert.ok(answer.analysis.includes(quarter) && answer.analysis.includes(cumulative));
+  }
+});
+
+test('an optional attribution for another segment cannot prevent a complete response', async () => {
+  const answer = await retry(['产品毛利率提高主要由于材料成本下降。', unsupported], [comparison], {
+    text: report + '\nProducts gross margin percentage increased due to lower material costs.',
+    question: '服务毛利率两年各为多少？相差多少个百分点？',
+  });
+  assert.match(answer.analysis, /44%.*47%.*3个百分点/);
+  assert.doesNotMatch(answer.analysis, /材料成本/);
+});
+
+test('a question naming both years protects both endpoints regardless of their order', async () => {
+  const current = '2025年服务毛利率为47%。';
+  const prior = '2024年服务毛利率为44%。';
+  for (const years of ['2024年和2025年', '2025年和2024年']) {
+    for (const kept of [prior, current]) {
+      const answer = await retry([prior, current, unsupported], [kept], {
+        question: years + '服务毛利率各是多少？',
+      });
+      assert.ok(answer.analysis.includes(current) && answer.analysis.includes(prior));
+    }
+  }
+});
+
+test('relative percentage growth cannot replace a requested percentage-point change', async () => {
+  const endpoints = '第三季度服务毛利率从45%提高到48%';
+  const answer = await retry([endpoints + '，提高3个百分点。', unsupported], [endpoints + '，增长6.67%。'], {
+    question: '第三季度服务毛利率同比提高几个百分点？',
+    text: quarterlyMargins,
+  });
+  assert.match(answer.analysis, /提高3个百分点/);
+  assert.doesNotMatch(answer.analysis, /6\.67%/);
+  const revised = await retry([endpoints + '，增长6.67%。', unsupported], [endpoints + '，提高3个百分点。'], {
+    question: '第三季度服务毛利率同比提高几个百分点？',
+    text: quarterlyMargins,
+  });
+  assert.match(revised.analysis, /提高3个百分点/);
+});
+
+test('individually cited amounts for the same period and row cannot be merged when they conflict', async () => {
+  const answer = await retry(
+    ['本年营收为200百万美元。', '净利润为555百万美元。'],
+    ['本年营收为220百万美元。'],
+    {
+      question: '本年营收和净利润各是多少？',
+      text: statement + '\nRevenues\n220\n165',
+    },
+  );
+  assert.match(answer.analysis, /200百万美元/);
+  assert.doesNotMatch(answer.analysis, /220百万美元/);
 });

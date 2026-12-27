@@ -1,5 +1,5 @@
 import { discoveryExcerpts, financialExcerpts, latestFilings } from './equity-excerpts.js';
-import { auditAnswer, closingMessages, compactToolMessages, conciseContext, hasClosing, preferCorrection } from './equity-answer.js';
+import { auditAnswer, closingMessages, complementaryAnswer, compactToolMessages, conciseContext, hasClosing, preferCorrection } from './equity-answer.js';
 import { registerTools } from '../../agent-runtime/src/research/registry.js';
 import { filingPassage, readPassages, type Disclosure } from './equity-passages.js';
 import { runPi } from '../../agent-runtime/src/engine/pi.js';
@@ -239,7 +239,14 @@ export async function runEquityResearch(options:Options):Promise<EquityJob>{
               const corrected=await send(true);
               const next=auditAnswer(corrected.content,messages,job,corrected.truncated);
               if(preferCorrection(job.question,audit,next))reply=corrected;
-              else messages=previous;
+              else {
+                messages=previous;
+                const combined=complementaryAnswer(job,audit,next,messages);
+                if(combined){
+                  reply={...reply,content:combined};
+                  for(const issue of audit.issues)gaps.add(issue);
+                }
+              }
             }catch(error){
               if(signal.aborted)throw error;
               if(!audit.analysis) {

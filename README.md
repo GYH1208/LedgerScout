@@ -166,11 +166,12 @@ npm run ui:dev -- --host 127.0.0.1 --port 4173 --strictPort
 
 ### 离线验收与持续集成
 
-安装根目录与前端依赖后运行下列命令。最后两项需要本机 Chrome，使用临时 SQLite、真实本地 HTTP 及模拟的模型和搜索响应，不调用供应商。
+安装根目录与前端依赖后运行下列命令。最后三项需要本机 Chrome，使用临时 SQLite、真实本地 HTTP 及模拟的模型和搜索响应，不调用供应商。
 
 ```sh
 npm run typecheck
 npm test
+npm run quality:research
 npm run ui:build
 npm --prefix apps/research-prototype test
 npm --prefix apps/research-prototype run test:research-offline
@@ -179,6 +180,8 @@ npm --prefix apps/research-prototype run test:observation-offline
 ```
 
 [`checks.yml`](.github/workflows/checks.yml) 在推送至 main、发起拉取请求或手动触发时运行。在 Ubuntu 和 Windows 上分别使用 Node.js 22.19.0 与 24.x 测试并构建，24.x 额外运行三项离线浏览器验收。离线测试用于验证流程、引用和恢复，真实模型质量与供应商权限需单独验收。
+
+`npm run quality:research` 用固定的合成账单、财报和模型回复离线回放单次验证、三方深查和财报纠错。它逐题检查关键数值、简报与跨季结论是否一致、判断条件是否正确，以及纠错是否补回缺失数值并保留原有正确数值。任一检查失败时退出码非零。请求数为模拟调用次数，三方深查的分工调用单独计入请求量，不计入纠错次数。它不读取个人历史或消耗模型额度。
 
 ### v0.4 质量评测
 

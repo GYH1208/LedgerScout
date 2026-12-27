@@ -3,6 +3,7 @@ import { alignPaymentSignal, scopeSignal } from './observation-signal.js';
 import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
 import type { Brief, Ref } from '../../equity-data/src/observation-types.js';
 import { checkRefs, materialSentences } from './observation-evidence.js';
+import { charge, parties } from './observation-parties.js';
 
 // Accept only a single actual receipt followed by its listed costs and an
 // explicit common scope. The arithmetic has no access to unselected documents.
@@ -12,13 +13,13 @@ const cost = new RegExp('^新增([\\p{Script=Han}]{1,10}?(?:费用|成本|支出
 const excluded =
   /预计|估算|假设|如果|可能|计划|未签|预测|约为|大约|至少|至多|补贴|取消|冲销|冲回|退回|退费|退还|退款|已退|更正|作废|不含|不包括|不一致|不同|未核实|未确认|(?:不|难以)可?比|口径变更|每|人均|户均|日均|月均|单价|单位|分摊|[\/／%％]|美元|欧元/;
 const scopePattern =
-  /^(?:新增实收无退款[，,])?(?:以上|上述)?([二两三四五])项(?:均|全部)?(?:覆盖|对应|来自|属于)(?:同一批|同批|相同一批)客户[。.]?$/;
+  /^(?:新增实收无退款[，,])?(?:以上|上述)?([二两三四五])项(?:均|全部)?(?:覆盖|对应|来自|属于)(?:同一批|同批|相同一批)客户(?:[，,](?:账款|款项)?均?已结清(?:且|[，,])(?:没有|无|未发生)退款)?[。.]?$/;
 function contribution(job: DiscoveryJob, refs: Ref[]) {
   const income = refs.filter((r) => r.quote.includes('新增实收') && /\d/.test(r.quote));
   if (income.length !== 1) return;
   const target = income[0]!,
     doc = job.explore!.passages.find((p) => p.id === target.passageId);
-  if (!doc || excluded.test(doc.text.replace(/无退款|未发生退款/g, ''))) return;
+  if (!doc || excluded.test(doc.text.replace(/(?:没有|无|未发生)退款(?=[，,。.;；\s]|$)/g, ''))) return;
   const lines = materialSentences(doc.text);
   const index = lines.indexOf(target.quote);
   if (index < 0) return;
@@ -63,15 +64,56 @@ function contribution(job: DiscoveryJob, refs: Ref[]) {
 }
 
 const reversed =
-  /(?:已|全额|全部)(?:被|经)?(?:全额)?(?:退回|退还|退费|退款|撤销|冲销|作废)|实际(?:支付|收款)\s*(?:0(?:\.0+)?|零)\s*元/;
+  /(?:已|全额|全部)(?:被|经)?(?:全额)?(?:退回|退还|退费|退款|撤销|冲销|作废)|(?:实际(?:支付|收款|付款)|实付)(?:为)?\s*(?:0(?:\.0+)?|零)\s*元/;
 const uncertainPayment =
   /若|如果|假如|假设|预计|预期|可能|计划|拟|待确认|尚未|并未|未曾|没有|并非|不是|否认|是否/;
-function confirmedReversal(text: string) {
-  return (
-    reversed.test(text) &&
-    !uncertainPayment.test(text) &&
-    !/部分|另一|其他|另笔|未|不曾|未必|并不|非全额|待核|申请|可(?:以)?全额/.test(text)
-  );
+function paidReplacement(text: string) {
+  return text
+    .split(/[，,；;]/)
+    .some(
+      (s) =>
+        /更正|重开|重新|再次/.test(s) &&
+        /已(?:付款|支付|到账)|实际(?:付款|支付)|实付/.test(s) &&
+        !uncertainPayment.test(s) &&
+        !/未|将|尚|撤销|退回|冲销|作废/.test(s)
+    );
+}
+
+function confirmedReversal(text: string, receipt?: string) {
+  const match = reversed.exec(text);
+  if (!match) return false;
+  // “未再扣款” describes what happened after the refund. Keep conditional
+  // and partial refunds out, including a condition before the comma.
+  const head = text.slice(0, match.index + match[0].length);
+  if (
+    uncertainPayment.test(head) ||
+    /部分|另一|其他|另笔|未|不曾|并不|非全额|待核|申请|(?:可以?|将会?)全额/.test(head)
+  )
+    return false;
+  const tail = text.slice(head.length);
+  if (/^的?申请|部分|非全额|待核|尚待|可能|未生效|未核实|未确认/.test(tail)) return false;
+  // A fresh, completed charge can replace the reversed one. Reissuing an
+  // invoice alone, or predicting another payment, is insufficient.
+  if (paidReplacement(tail) && !reversed.test(tail)) return false;
+  const context =
+    receipt ??
+    head
+      .split(/[，,；;]/)
+      .slice(0, -1)
+      .join('，');
+  if (!context) return true;
+  const clause = head.split(/[，,；;]/).at(-1)! + tail.split(/[，,；;]/)[0]!;
+  if (/(?:原|旧|首笔)(?:账单|单|款|付款)/.test(clause) && paidReplacement(context)) return false;
+  const deposit = /保证金|押金/.exec(clause);
+  if (deposit && !context.includes(deposit[0])) return false;
+  const fee = /(?:退回|退还|退款)([\p{Script=Han}]{1,24}费)用?[。.]?$/u.exec(clause)?.[1];
+  if (fee && !context.includes(fee)) return false;
+  const bill = /[本上下当](?:季度?|月|期)(?=账单)/.exec(clause);
+  if (bill && !context.includes(bill[0])) return false;
+  const subject = clause.replace(/^(?:次日|随后)/, '').split(/已|全额|全部/)[0]!;
+  const item = charge(context);
+  if (item && /费用?$/.test(subject) && !subject.endsWith(item)) return false;
+  return parties(subject).every((name) => context.includes(name));
 }
 
 // Keep the history and the original citations readable even if all cited
@@ -83,7 +125,7 @@ function superseded(job: DiscoveryJob, reference: Ref) {
   const sentences = materialSentences(passage.text);
   const i = sentences.indexOf(reference.quote);
   const next = i < 0 ? undefined : sentences[i + 1];
-  return !!next && /^(?:该笔|此笔|这笔|次日|随后)/.test(next) && confirmedReversal(next);
+  return !!next && /(?:该笔|此笔|这笔)|^(?:次日|随后)/.test(next) && confirmedReversal(next, reference.quote);
 }
 
 // Do not let a narrative guess override a verified balance or turn a
@@ -111,21 +153,26 @@ export function applyEconomics(job: DiscoveryJob, brief: Brief, refs: Ref[], sup
   if (result) {
     brief.calculation = result.calculation;
     if (brief.decision === 'investigate') {
-      const positive = result.net.gt(0);
+      const shortfall = result.net.lt(0);
       brief.reviewNote = '根据引文中的实收、支出和客户范围在本机核算。检查条件只适用于列出的项目。';
       brief.focus = '先查同批客户下期的实收与新增支出';
-      brief.claim = '待验证的判断是，同一批客户的新增实收扣除所列新增支出后可以持续结余。';
+      brief.claim = shortfall
+        ? '我预计下期同一批客户的新增实收仍不足以覆盖所列新增支出。'
+        : '我预计下期同一批客户的新增实收仍能覆盖所列新增支出。';
       brief.rationale =
-        (positive ? '本期实收高于' : '本期实收未超过') + '所列新增支出。还需核对其他成本和后续结算。';
-      brief.alternative = positive
-        ? '本期差额可能来自暂时的成本优惠。'
-        : '本期可能集中承担了一次性支出，下期缺口可能缩小。';
+        (shortfall ? '本期新增实收不足以覆盖' : '本期新增实收能覆盖') +
+        '所列新增支出。还需核对其他成本和后续结算。';
+      brief.alternative = shortfall
+        ? '本期可能集中承担了一次性支出，下期实收或可覆盖支出。'
+        : '本期差额可能来自暂时的成本优惠。';
+      const covered = '下期新增实收扣除所列新增支出的差额为零或为正。';
+      const uncovered = '下期新增实收扣除所列新增支出的差额为负。';
       brief.signal = {
         subject: '同批客户的实收与所列支出差额',
         basis: '同一批客户、同一产品、相同费用项目的结算台账',
         period: '下一结算期',
-        supports: '实收扣除所列支出后的差额为正，并在后续期间保持。',
-        weakens: '差额为零或为负，或需要持续补贴才能覆盖支出。',
+        supports: shortfall ? uncovered : covered,
+        weakens: shortfall ? covered : uncovered,
         ifMissing: '缺少同口径的实收或任一费用，保留问题。',
       };
     }

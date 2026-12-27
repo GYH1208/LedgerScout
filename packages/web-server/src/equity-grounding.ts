@@ -1,5 +1,5 @@
 import { filingDates, rounded, unsupportedNumbers } from './equity-deltas.js';
-import { amountScale, metricOf } from './equity-statements.js';
+import { amountScale, marginBusiness, metricOf } from './equity-statements.js';
 import type { EquityJob } from './equity-store.js';
 import type { Passage } from './equity-passages.js';
 
@@ -27,6 +27,48 @@ function unsupportedSpreadAttribution(text: string, source: string) {
   });
 }
 
+function unsupportedMarginAttribution(text: string, source: string) {
+  const lines = source.split(/[\n。]|\.\s+/);
+  // Keep the driver in the same business and statement as the margin.
+  // Examples include a lower input cost and an offsetting utilization gain.
+  const claims = text.split(/[。；;]|，(?=\s*(?:products|services|产品|服务)\s*(?:毛利|gross))/i);
+  return claims.some((claim) => {
+    if (
+      !/(?:毛利(?:率|额)?|gross (?:margin|profit))[^。；]{0,52}(?:来自|归因|源于|带动|主要因|由于|主要由|驱动|原因是|因为)/i.test(
+        claim,
+      ) ||
+      /无法|不足|未(?:取|披露|说明)|不能|假设|推测/.test(claim)
+    )
+      return false;
+    const scope = marginBusiness(claim);
+    const rate = /毛利率|gross (?:margin|profit) (?:percentage|rate)/i.test(claim);
+    const sales = /(?:来自|归因于?|源于|由于|主要由)\s*(?:净)?销售额/.test(claim);
+    return !lines.some((line) => {
+      if (scope && marginBusiness(line) !== scope) return false;
+      if (!/due to|driven|attribut|reflect|primarily (?:by|from)|影响|主要由|归因/i.test(line)) return false;
+      if (
+        !(
+          rate
+            ? /gross (?:margin|profit)(?: percentage| rate|.*?\d+%)|毛利率/i
+            : /gross (?:margin|profit)|毛利/i
+        ).test(line)
+      )
+        return false;
+      if (rate && sales && !/net sales|销售额/i.test(line)) return false;
+      if (/广告/.test(claim) && !/advertis|广告/i.test(line)) return false;
+      if (/零售/.test(claim) && !/retail|零售/i.test(line)) return false;
+      if (/(?:算力|计算)成本/.test(claim) && !/comput(?:ing|e) costs?|(?:算力|计算)成本/i.test(line))
+        return false;
+      if (/材料成本/.test(claim) && !/material costs?|材料成本/i.test(line)) return false;
+      if (/托管成本/.test(claim) && !/hosting costs?|托管成本/i.test(line)) return false;
+      if (/利用率/.test(claim) && !/utilization|利用率/i.test(line)) return false;
+      if (/成本(?:增加|上升|上涨)/.test(claim) && /lower (?:\w+ )?costs?/i.test(line)) return false;
+      if (/成本(?:减少|下降|降低)/.test(claim) && /higher (?:\w+ )?costs?/i.test(line)) return false;
+      return true;
+    });
+  });
+}
+
 /** Reject clear evidence mismatches. This does not establish semantic truth. */
 export function unsupportedClaim(text: string, refs: string[], job: EquityJob, passages: Passage[]) {
   const authorized = new Set(
@@ -36,7 +78,9 @@ export function unsupportedClaim(text: string, refs: string[], job: EquityJob, p
   if (!quoted.length) return '缺少所研究公司对应的披露原文。';
   // Submission dates belong to the cited filing, not to its statement columns.
   // Older stored disclosures may lack this metadata.
-  const dates = [...text.matchAll(filingDates)].map((m) => m[1] ?? m[2]!);
+  const dates = [...text.matchAll(filingDates)].map(
+    (m) => m[1] ?? m[2] ?? [m[3], m[4]!.padStart(2, '0'), m[5]!.padStart(2, '0')].join('-'),
+  );
   if (dates.length) {
     const filed = job.queries
       .filter((q) => q.symbol === job.symbol && quoted.some((p) => p.queryId === q.queryId))
@@ -58,11 +102,13 @@ export function unsupportedClaim(text: string, refs: string[], job: EquityJob, p
       (q.data as { metrics?: Record<string, { value: number | null; unit: string }> })?.metrics ?? {},
     ),
   );
-  const issue = unsupportedNumbers(text, quoted, (q, metric) => {
+  const issue = unsupportedNumbers(text, quoted, (q, metric, statement) => {
     if (q.unit === 'points' || q.unit === 'basisPoints') return false;
     const isRate = q.unit === 'percent';
     const scale = typeof q.unit === 'number' ? q.unit : 1;
+    const business = marginBusiness(statement);
     if (
+      !business &&
       metrics.some(
         ([key, m]) =>
           m.value != null &&
@@ -77,6 +123,7 @@ export function unsupportedClaim(text: string, refs: string[], job: EquityJob, p
       const multiplier = table ? amountScale(table) : 1;
       for (const line of p.text.split('\n')) {
         if (metric && metricOf(line) !== metric) continue;
+        if (business && marginBusiness(line) !== business) continue;
         if (isRate) {
           if ([...line.matchAll(pct)].some((m) => rounded(Number(m[1]), q.display))) return true;
           continue;
@@ -98,30 +145,8 @@ export function unsupportedClaim(text: string, refs: string[], job: EquityJob, p
     !/record high|highest (?:ever|in)|all.time high|historical high/i.test(source)
   )
     return '仅凭所列期间不能确认历史纪录。';
-  if (
-    /(?:毛利(?:率|额)?|gross (?:margin|profit))[^。；]{0,52}(?:来自|归因|源于|带动|主要因|由于|主要由|驱动)/i.test(
-      text,
-    ) &&
-    !/无法|不足|未(?:取|披露|说明)|不能|假设|推测/.test(text)
-  ) {
-    const isRate = /毛利率|gross (?:margin|profit) (?:percentage|rate)/i.test(text);
-    const lines = source
-      .split(/[\n。]|\.\s+/)
-      .filter(
-        (s) =>
-          (isRate
-            ? /gross (?:margin|profit)(?: percentage| rate|.*?\d+%)|毛利率/i
-            : /gross (?:margin|profit)|毛利/i
-          ).test(s) && /due to|driven|attribut|reflect|primarily (?:by|from)|影响|主要由|归因/i.test(s),
-      );
-    const salesDriver = /(?:来自|归因于?|源于|由于|主要由)\s*(?:净)?销售额/.test(text);
-    if (
-      !lines.length ||
-      (/广告/.test(text) && !lines.some((s) => /advertis|广告/i.test(s))) ||
-      (isRate && salesDriver && !lines.some((s) => /net sales|销售额/i.test(s)))
-    )
-      return '毛利归因缺少对应的披露原文，不能用销售额驱动因素替代。';
-  }
+  if (unsupportedMarginAttribution(text, source))
+    return '毛利归因缺少对应的披露原文，不能用销售额驱动因素替代。';
   if (
     /(?:按|根据|基于|以|依据)\s*(?:各分部的?)?相对毛利率|相对毛利率.{0,8}分[配摊]/.test(text) &&
     /relative gross margin(?! percentage| rate)/i.test(source) &&

@@ -2,10 +2,11 @@
 // elsewhere in a quote (especially the counterparty) is not sufficient.
 export const paymentPartyWarning = '原文无法确认这笔付款，请核对付款方、收款方和费用项目。';
 
-const period = /(?:\d{4}年)?(?:第?[一二三四1-4]季度?|Q[1-4])|[本上下当次](?:季度?|月|年|期)/gi;
+const period = /同一?季度?|(?:\d{4}年)?(?:第?[一二三四1-4]季度?|Q[1-4])|[本上下当次](?:季度?|月|年|期)/gi;
 const clauseBreak = /[，,。；;！？\n]|但(?:是)?|然而/;
 const introduction =
-  /^(?:我预计|我怀疑|我认为|先查|核对|核实|仅说明|当轮只有|现有材料仅见|(?:该|本)?(?:原文|原句|账单|记录|回单|(?:反向)?工单)[只仅]?(?:显示|支持|说明|记录|记载|表明)|确认|已确认|由)/;
+  /^(?:我预计|我怀疑|我认为|先查|核对|核实|仅说明|当轮只有|现有材料仅见|(?:该|本)?(?:原文|原句|句|账单|记录|回单|(?:反向)?工单)[只仅]?(?:显示|支持|说明|记录|记载|表明|提供|证明)|确认|已确认|由)/;
+const roleLabel = /^(?:(?:银行)?回单)?(付款|支付|收款)[人方](?:是|为|:)(.+)$/;
 const negative = /未(?!来)|没有|不曾|否认|并非/;
 const anonymous = /[甲乙丙丁戊己庚辛壬癸](?:团队|公司|客户|医院|工厂|门店|仓库|方|社)/g;
 const organization =
@@ -35,7 +36,7 @@ function namedCharge(part: string) {
 
 const feeFirst = /^([\p{Script=Han}A-Za-z]{1,24}费)(?:已有|已经有|存在|有)(?:实际)?(?:付款|支付|实付)/u;
 
-function charge(part: string) {
+export function charge(part: string) {
   // Keep explicit project names intact, including a fee inside a forecast.
   return (
     namedCharge(part)?.item ??
@@ -56,9 +57,12 @@ export function settlementTerms(part: string, forecast = false) {
     const source = charge(line);
     if (item && (source ? item !== source : !line.includes(item))) return false;
     if (!fees.every((fee) => line.includes(fee))) return false;
-    return periods.every((tag) =>
-      line.includes(tag) || (/^(?:本|当)季度?$/.test(tag) && /第?[一二三四1-4]季度?|Q[1-4]/i.test(line))
-    );
+    // “同一季度” is relative. It must never turn into the first quarter.
+    return periods.every((tag) => {
+      if (/^同一?季/.test(tag)) return /同一?季|第?[一二三四1-4]季度?|Q[1-4]/i.test(line);
+      if (/^(?:本|当)季度?$/.test(tag) && /同一?季|第?[一二三四1-4]季度?|Q[1-4]/i.test(line)) return true;
+      return line.replace(/同一?季度?/g, '').includes(tag);
+    });
   };
 }
 
@@ -70,6 +74,8 @@ function leadingName(text: string) {
   const prefix = text
     .replace(introduction, '')
     .replace(period, '')
+    .replace(roleLabel, '$2')
+    .replace(/^(?:合同|合约)(?:与|和|及)?席位(?:条件)?不变时/, '')
     .replace(/^(?:同一?(?:合同|合约|席位|口径)(?:和|及|、)?)+下/, '');
   if (generic.test(prefix)) return;
   const name = organization.exec(prefix)?.[0];
@@ -84,7 +90,10 @@ function actor(text: string, explicit = false) {
     .replace(/在(?=[本上下当次](?:季度?|月|年|期))/g, '')
     .replace(period, '')
     .replace(introduction, '')
-    .replace(/(?:已经|尚未|没有|实际|确认|完成|发生|单独|另行|额外|新增|继续|已|未|仍|会|将|有)+$/, '');
+    .replace(
+      /(?:已经|尚未|没有|实际|确认|完成|发生|单独|另行|额外|新增|继续|直接|重新|再次|存在|季度|已|未|仍|会|将|有)+$/,
+      ''
+    );
   if (generic.test(name)) return;
   if (/^(?:使|令|导致|致使)?(?:单季|月度|季度|年度)$/.test(name)) return;
   const org = leadingName(name);
@@ -102,7 +111,7 @@ function transfer(part: string): Transfer | undefined {
     return { payer: named.payer, payee: named.payee, label: named.incoming, denied: negative.test(part) };
   if (feeFirst.test(part)) return { denied: false };
   const plain = part.replace(period, '');
-  const first = /^(付款|支付|收款)[人方](?:是|为|:)(.+)$/.exec(plain);
+  const first = roleLabel.exec(plain);
   const last = /^(.+?)(?:是|为)(?:.{1,24}?费的)?(?:直接)?(付款|支付|收款)[人方]$/.exec(plain);
   if (first || last) {
     const name = actor((first?.[2] ?? last?.[1])!, true);
@@ -119,17 +128,52 @@ function transfer(part: string): Transfer | undefined {
   const denied = negative.test(before);
   if (/实收|收款|收到|收取/.test(verb[0])) {
     const [receiver, sender] = before.split(/[从向]/);
-    const from = sender ?? /^(?:了|来自)?(.+?)(?:实付|支付|付款)的?/.exec(after)?.[1];
+    // The noun “实付款” after 收到的是 describes the receipt. Neither the
+    // product name before it nor the final two characters name a sender.
+    const from = sender ?? /^(?:了|来自)?(.+?)(?:实付|支付|(?<!实)付款)(?!款)的?/.exec(after)?.[1];
     return { denied, payee: actor(receiver!, !!from), payer: from && actor(from, true) };
   }
   const [sender, receiver] = before.split(/[向给]/);
   const target = receiver ?? after.split('给')[1];
-  const explicit = !!receiver || before.includes('由') || /^\p{Script=Han}{1,12}费/u.test(after);
+  const explicit = !!receiver || before.includes('由') || /^(?!因|由于)\p{Script=Han}{1,12}费/u.test(after);
+  // In “A 委托 B 向 C 支付” the remitter is B. A can be the user of the
+  // service without ever having paid C directly.
+  const remitter = sender!
+    .split(/由|委托/)
+    .at(-1)!
+    .replace(/代为$/, '');
+  const [agent, user] = remitter.split(/[代替]/);
+  const onBehalf = user && leadingName(user) && leadingName(agent!);
   return {
     denied,
-    payer: actor(sender!.split('由').at(-1)!, explicit),
+    payer: onBehalf || actor(remitter, explicit),
     payee: target && actor(target, true),
   };
+}
+
+// Restore a shortened fee name only on a uniquely identified re-payment.
+// Ordinary charge comparisons still require the exact item, and the
+// expanded text is checked against the source again by premiseIssue.
+export function rebilledCharge(text: string, quotes: string[]) {
+  const line = text.split(clauseBreak)[0]!;
+  const item = charge(line);
+  if (!item || item.length < 3 || !/重新实际支付/.test(line)) return text;
+  const claim = transfer(line);
+  if (!claim?.payer || !claim.payee) return text;
+  const charges = quotes.flatMap((q) => q.split(clauseBreak)).filter((s) => charge(s));
+  if (charges.length !== 1) return text;
+  const source = charges[0]!;
+  const fee = charge(source)!;
+  const paid = transfer(source);
+  if (
+    !/更正|重开/.test(source) ||
+    !/重新实际支付/.test(source) ||
+    !fee.endsWith(item) ||
+    paid?.payer !== claim.payer ||
+    paid.payee !== claim.payee
+  )
+    return text;
+  return text.replace('重新实际支付' + item, '重新实际支付' + fee);
 }
 
 // A second payment in the opposite direction for a different service does
@@ -211,21 +255,50 @@ export function parties(text: string) {
   return [...names];
 }
 
-export function unsupportedParty(text: string, facts: string[]) {
+// Authorization is not settlement. Bind a delegated payment to its own
+// sentence's bank receipt; a receipt from another case cannot complete it.
+function settlementClauses(fact: string) {
   // A compact bill can put the scope before a comma and the dated amount
   // immediately after. Do not carry an actor over another named subject.
-  const lines = facts.flatMap((fact) =>
-    fact.normalize('NFKC')
-      .replace(/((?:合同|合约)(?:席位数?)?(?:不变|固定)),(?=(?:\d{4}年?)?(?:第?[一二三四1-4]季|Q[1-4]))/gi, '$1')
-      .split(clauseBreak)
-  );
-  const names = new Set<string>();
-  const candidates = lines.map((line) => {
+  const lines = fact
+    .normalize('NFKC')
+    .replace(
+      /((?:合同|合约)(?:席位数?)?(?:不变|固定)),(?=(?:\d{4}年?)?(?:第?[一二三四1-4]季|Q[1-4]))/gi,
+      '$1'
+    )
+    .split(clauseBreak);
+  const remitters = lines
+    .filter((line) => /^(?:银行)?回单(?:付款|支付)[人方]/.test(line))
+    .map((line) => transfer(line)?.payer);
+  return lines.map((line) => {
     const source = transfer(line);
+    const delegated = /委托.+向.+(?:支付|实付|付款)/.test(line);
+    const pending =
+      /(?:将会?|计划|拟)(?:向.{1,32})?(?:支付|实付|付款)/.test(line) ||
+      (delegated &&
+        (remitters.length
+          ? !source?.payer || remitters.some((p) => p !== source.payer)
+          : !/实际(?:支付|付款)|实付|已到账/.test(line)));
+    return { line, source, pending };
+  });
+}
+
+export function instructionsOnly(quotes: string[]) {
+  if (!quotes.some((q) => /委托|将|计划|拟/.test(q))) return false;
+  const candidates = quotes.flatMap((q) => q.split(/[。！？\n]/).flatMap(settlementClauses));
+  return (
+    candidates.some((c) => c.pending) &&
+    !candidates.some(({ source, pending }) => source && !source.label && !source.denied && !pending)
+  );
+}
+
+export function unsupportedParty(text: string, facts: string[]) {
+  const names = new Set<string>();
+  const candidates = facts.flatMap(settlementClauses);
+  for (const { source } of candidates) {
     if (source?.payer) names.add(source.payer);
     if (source?.payee) names.add(source.payee);
-    return { line, source };
-  });
+  }
   const parts = text.normalize('NFKC').split(clauseBreak);
   for (const [index, part] of parts.entries()) {
     if (lookupOnly(part) || /是否|能否|待核|需查|尚未证实|无法|未见|没有证据/.test(part)) continue;
@@ -244,10 +317,11 @@ export function unsupportedParty(text: string, facts: string[]) {
     // match the evidence, not a payment that has yet to happen.
     const future = /预计|怀疑|可能|将|会/.test(part) && !/已|实际/.test(part);
     const matches = settlementTerms(part, future);
-    const supported = candidates.some(({ line, source }) => {
-      if (/预计|估计|预测|如果|假设|可能|计划|拟于|是否/.test(line)) return false;
+    const supported = candidates.some(({ line, source, pending }) => {
+      if (pending || /预计|估计|预测|如果|假设|可能|计划|拟于|是否/.test(line)) return false;
       if (matches && !matches(line)) return false;
       if (!source) return future && !claim.payee && claim.payer === leadingName(line);
+      if (claim.label && source.denied) return false;
       if (!future && !claim.label && (source.label || source.denied !== claim.denied)) return false;
       if ((!claim.payer || claim.payer === source.payer) && (!claim.payee || claim.payee === source.payee))
         return true;

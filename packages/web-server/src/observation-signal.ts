@@ -18,8 +18,13 @@ const unsigned = /是否|能否|有无|有没有|可否|尚待|待核实|有待�
 function outcome(condition: string) {
   return condition.replace(/(?:[，,。](?:则|可|将)?|则|可|将)(?:支持|削弱)[^。]*。?$/, '').trim();
 }
+// A negated reversal is not a negated payment. Apply the same reading to
+// the hypothesis and to both conditions before deciding whether to swap.
+function withoutDeniedReversals(text: string) {
+  return text.replace(/(?:未|没有|无)(?:发生|出现|被)?(?:全额)?(?:撤销|退款|冲销|退回|退费|取消|作废)/g, '');
+}
 function sign(text: string) {
-  const value = text.replace(/(?:未|没有|无)(?:发生|被)?(?:撤销|退款|冲销|退回|退费|取消|作废)/g, '');
+  const value = withoutDeniedReversals(text);
   if (mixed.test(value) || unsigned.test(value)) return 0;
   const absent = denial.test(value);
   const positive = positiveEvidence.test(value) && !absent;
@@ -48,10 +53,9 @@ export function alignPaymentSignal(brief: Brief) {
   const notPaid =
     temporary ||
     (/仅有|只有|仅见/.test(claim) && /已撤销|已退款/.test(claim)) ||
-    claim.split(/[，。；]/).some((part) => {
-      const clean = part.replace(/未(?:撤销|退款|冲销|退回)/g, '');
-      return denial.test(clean) && payment.test(clean);
-    });
+    withoutDeniedReversals(claim)
+      .split(/[，。；]/)
+      .some((part) => denial.test(part) && payment.test(part));
   if (temporary && transitory.test(brief.alternative)) {
     brief.alternative = '日常需求可能也在增加，即使临时项目结束，客户仍会重复采购。';
   }

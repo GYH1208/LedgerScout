@@ -97,6 +97,18 @@ export function readPassages(messages: ChatMessage[], job: EquityJob): Passage[]
   return result;
 }
 
+export type CitedClaim = { text: string; sourceRefs: string[] };
+
+// A single 10-Q can show its own prior-year column. An adjacent-quarter
+// comparison must cite the actual pair, even if other claims cite both.
+function comparesFilings(text: string) {
+  const positive = text.replace(
+    /(?:并?非|不是|不(?:构成|能|代表)|未(?:能|作|披露)|无法|缺少)[^。；，]{0,20}环比(?:变化|变动)?的?(?:原因|解释|归因)/g,
+    '',
+  );
+  return /环比|[两双]期|两份|两季(?:度)?(?:均|都|分别|对照)|相邻[两二]?个?单?季|(?:较|比)上[一个]?季|跨期|quarter[- ]over[- ]quarter|\bqoq\b/i.test(positive);
+}
+
 export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[], gaps: Set<string>) {
   const handoff = job.queries.some(q => q.source === 'AI application theme context');
   const allowed = new Set(job.queries
@@ -112,6 +124,14 @@ export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[
     : [{ text: draft?.analysis, sourceRefs: draft?.sourceRefs }];
   const refs = new Set<string>(),
     lines: string[] = [];
+  const retained: CitedClaim[] = [];
+  const pairs = new Map<string, Set<string>>();
+  for (const passage of passages) {
+    if (!passage.comparison) continue;
+    if (!pairs.has(passage.comparison)) pairs.set(passage.comparison, new Set());
+    pairs.get(passage.comparison)!.add(passage.queryId);
+  }
+  const missingPair = '两期对照缺少双方已读原文引用，未采用本次对照分析。';
   for (const claim of claims) {
     const ids: unknown[] = Array.isArray(claim?.sourceRefs) ? claim.sourceRefs : [];
     const text = typeof claim?.text === 'string' ? claim.text.trim() : '';
@@ -127,6 +147,11 @@ export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[
       gaps.add('部分论点缺少已读取的披露依据。');
       continue;
     }
+    if (pairs.size && comparesFilings(text) &&
+        ![...pairs.values()].some(pair => pair.size === 2 && [...pair].every(id => ids.includes(id)))) {
+      gaps.add(missingPair);
+      continue;
+    }
     const conflict = unsupportedClaim(text,ids as string[],job,passages);
     if (conflict) { gaps.add(conflict); continue; }
     const missing = ids.filter((id) => !inline.includes(id));
@@ -136,19 +161,13 @@ export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[
       break;
     }
     lines.push(line);
+    retained.push({ text, sourceRefs: ids as string[] });
     for (const id of ids) refs.add(String(id));
-  }
-  const pairs = new Map<string, Set<string>>();
-  for (const passage of passages) {
-    if (!passage.comparison) continue;
-    if (!pairs.has(passage.comparison)) pairs.set(passage.comparison, new Set());
-    pairs.get(passage.comparison)!.add(passage.queryId);
   }
   for (const pair of pairs.values()) {
     if (pair.size !== 2 || ![...pair].every((id) => refs.has(id))) {
-      gaps.add('两期对照缺少双方已读原文引用，未采用本次对照分析。');
-      return { analysis: '', refs: [] };
+      gaps.add(missingPair);
     }
   }
-  return { analysis: lines.join('\n\n'), refs: [...refs] };
+  return { analysis: lines.join('\n\n'), refs: [...refs], claims: retained };
 }

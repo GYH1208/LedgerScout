@@ -38,6 +38,13 @@ export function metricOf(text: string) {
   if (first) return (Object.keys(names) as Metric[]).find((key) => names[key].test(first));
 }
 
+export function marginBusiness(text: string) {
+  const label = /(products|services|产品|服务)\s*(?:分部|业务)?的?\s*(?:毛利|gross (?:margin|profit))/i.exec(
+    text,
+  )?.[1];
+  if (label) return /产品|products/i.test(label) ? 'products' : 'services';
+}
+
 // Only the whole row label can identify a line item. In particular "cost of
 // revenues" must not populate "revenue", nor can an EPS row populate net income.
 function rowMetric(label: string) {
@@ -64,12 +71,21 @@ export type Cell = {
   value: number;
 };
 
-const months = 'january february march april may june july august september october november december'.split(
-  ' ',
-);
-const durations: Record<string, number> = { three: 3, six: 6, nine: 9, twelve: 12 };
+export const months =
+  'january february march april may june july august september october november december'.split(' ');
+export const durations: Record<string, number> = { three: 3, six: 6, nine: 9, twelve: 12 };
 const cell = /^\$?\s*(\(?-?\d[\d,]*(?:\.\d+)?\)?)(%)?$/;
 const unitHeader = /\bin (millions|billions|thousands)\b/i;
+
+// Dates may occupy the whole header cell instead of sharing a month/day
+// line above separate year labels.
+function columnDate(line: string) {
+  const m = /^(?:([a-z]+)\s+(\d{1,2}),?\s+)?(20\d\d)$/i.exec(line);
+  if (!m) return;
+  const month = m[1] ? months.indexOf(m[1].toLowerCase()) + 1 : undefined;
+  if (month === 0) return;
+  return { year: Number(m[3]), month, day: m[2] ? Number(m[2]) : undefined };
+}
 
 /** Extract the cells of a cited table, retaining their source row and column.
  * A following six-/nine-month column must never become a single-quarter value.
@@ -80,14 +96,10 @@ export function statementCells(p: Passage): Cell[] {
     .split('\n')
     .map((s) => s.trim())
     .filter((s) => s && s !== '$');
-  const yearStart = lines.findIndex((s, i) => /^20\d\d$/.test(s) && /^20\d\d$/.test(lines[i + 1] ?? ''));
-  const years: number[] = [];
-  if (yearStart >= 0) {
-    for (const line of lines.slice(yearStart)) {
-      if (!/^20\d\d$/.test(line)) break;
-      years.push(Number(line));
-    }
-  }
+  const labels = lines.map(columnDate);
+  const yearStart = labels.findIndex((label, i) => label && labels[i + 1]);
+  const dates: NonNullable<ReturnType<typeof columnDate>>[] = [];
+  for (let i = yearStart; i >= 0 && labels[i]; i++) dates.push(labels[i]!);
   const header = lines
     .slice(0, yearStart < 0 ? 3 : yearStart)
     .join(' ')
@@ -97,12 +109,17 @@ export function statementCells(p: Passage): Cell[] {
   const periods = [...header.matchAll(/(three|six|nine|twelve) months? ended/g)].map((m) => durations[m[1]!]);
   const month = months.findIndex((m) => header.includes(m + ' ')) + 1;
   const date = month ? new RegExp(months[month - 1] + ' (\\d{1,2})\\b').exec(header) : null;
-  const columns = years.length / Math.max(1, periods.length);
+  const columns = dates.length / Math.max(1, periods.length);
   if (!Number.isInteger(columns)) return [];
+  const ends = dates.map(({ year, month, day }) => year * 10000 + (month ?? 0) * 100 + (day ?? 0));
+  const latest = ends.map((end, i) => {
+    const start = Math.floor(i / columns) * columns;
+    return end === Math.max(...ends.slice(start, start + columns));
+  });
   const result: Cell[] = [];
   let section: Metric | undefined;
   if (/segment operating (?:income|profit|loss)/.test(header)) section = 'operating';
-  for (let i = Math.max(0, yearStart + years.length); i < lines.length; i++) {
+  for (let i = Math.max(0, yearStart + dates.length); i < lines.length; i++) {
     const label = lines[i]!.toLowerCase().replace(/\s*\((?:dollars )?in \w+\):?$/, '');
     if (cell.test(label) || !/^[a-z]/.test(label)) continue;
     const named = rowMetric(label);
@@ -115,11 +132,12 @@ export function statementCells(p: Passage): Cell[] {
     const scope = named || /^total\b/.test(label) ? '' : label;
     for (let column = 0; i + 1 + column < lines.length; column++) {
       const value = cell.exec(lines[i + 1 + column]!);
-      if (!value || (years.length && column >= years.length)) break;
+      if (!value || (dates.length && column >= dates.length)) break;
       const percent = value[2] || metric === 'margin';
       if (!percent && !scale) continue;
       const group = columns ? Math.floor(column / columns) : 0;
-      const year = years[column];
+      const period = dates[column];
+      const year = period?.year;
       const duration = periods[group] ?? (year && !periods.length ? 12 : undefined);
       result.push({
         passage: p,
@@ -128,10 +146,10 @@ export function statementCells(p: Passage): Cell[] {
         metric: percent && metric === 'gross' ? 'margin' : metric,
         scope,
         year,
-        month: month || undefined,
-        day: date ? Number(date[1]) : undefined,
+        month: period?.month ?? (month || undefined),
+        day: period?.day ?? (date ? Number(date[1]) : undefined),
         duration,
-        current: !year || year === Math.max(...years.slice(group * columns, (group + 1) * columns)),
+        current: latest[column] ?? true,
         unit: percent ? 'percent' : amountScale(scale!),
         value: Number(value[1]!.replaceAll(',', '').replace('(', '-').replace(')', '')),
       });

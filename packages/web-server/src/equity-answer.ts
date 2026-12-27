@@ -1,9 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { ChatMessage } from '../../agent-runtime/src/types.js';
 import type { EquityJob } from './equity-store.js';
-import { checkedAnalysis, readPassages } from './equity-passages.js';
-import { amountChangePrefix, financialParts, matchesCell, matchesPeriod, scopedCells } from './equity-deltas.js';
-import { metricNames, metricOf, statementCells } from './equity-statements.js';
+import { checkedAnalysis, readPassages, type CitedClaim } from './equity-passages.js';
+import {
+  changeKind,
+  comparisons,
+  financialParts,
+  hasExplicitPeriod,
+  matchedComparisons,
+  matchedRows,
+  matchesCell,
+  matchesPeriod,
+  scopedCells,
+  type Pair,
+} from './equity-deltas.js';
+import { metricNames, metricOf, statementCells, type Cell } from './equity-statements.js';
 
 const closing =
   '现在结束检索。仅返回一个合法 JSON 对象，禁止代码围栏、前言和尾注。格式 {"claims":[{"text":"一句证据能够支持的中文解释或明确的证据缺口","sourceRefs":["从本次披露正文工具结果逐字复制的 queryId"]}]}。每条结论各附原文编号。文中没有的信息要说证据不足。若做跨期对比，须引两份披露。区分销售额、毛利额和毛利率。分摊依据需保留原词，未指明 percentage 或 rate 时不要自行解释为百分比。按表头确认期间与单位，括号为负数。分清单季与累计、同比与环比，不能把同期归因换成环比归因。不得把相关性写成因果或从公司推断产品盈亏。只回答目标公司，缺口也引实际读过的披露。';
@@ -20,7 +31,7 @@ export function closingMessages(input: ChatMessage[], job: EquityJob, repair?: s
   const scope = job.queries.some((q) => q.source === 'AI application theme context')
     ? `仅核验 ${job.symbol}，其他公司只列为证据缺口。单项增速的原因不能解释两项增速的差额。`
     : '';
-  const periods = passages.some(p => p.comparison)
+  const periods = passages.some((p) => p.comparison)
     ? '两季对照先按同一报表行分别列示相邻单季数值，沿用原表单位和正负号。环比结论同时引两期。管理层同比解释单列。'
     : '';
   const content = closing + periods + scope + refs + (repair ? '\n请重新作答。' + repair.slice(0, 240) : '');
@@ -68,50 +79,108 @@ export function auditAnswer(content: string, messages: ChatMessage[], job: Equit
 
 type Audit = ReturnType<typeof auditAnswer>;
 
-// Only consider retained, cited claims. Count distinct statement values in the
-// requested rows, so another unit, precision or paraphrase earns no credit.
-function financialCoverage(question: string, audit: Audit) {
-  const cells = audit.passages.flatMap(statementCells);
-  const comparison =
-    /变化|变动|相差|差[额值异]|同比|环比|百分点|基点|两[年季期]|前一年|比较|对比|change|difference/i.test(question);
-  const requested = new Set(
-    [...question.matchAll(metricNames)].flatMap(([name]) => {
-      const rows = scopedCells(cells, { text: question, metric: metricOf(name) });
-      return comparison ? rows : rows.filter((row) => matchesPeriod(row, question, rows));
-    }),
-  );
-  const values = new Set<string>();
-  const reasons = new Set<string>();
-  if (!requested.size) return { values, reasons };
-  for (const claim of audit.analysis.split('\n\n')) {
-    const refs = new Set(claim.match(/q_[\w-]+/g));
-    const cited = cells.filter((c) => refs.has(c.passage.queryId));
-    for (const { part, values: figures, rows } of financialParts(claim, cited)) {
-      if (/无法|不足|未披露|缺少|尚无|是否/.test(part.text)) continue;
-      // Attribution can be a separate sentence without a repeated metric.
-      // Preserve it, but never use more prose alone to win a tie.
-      const reason = /由于|主要由|来自|归因|驱动|带动|源于|due to|driven by|attribut/i.test(part.text);
-      if (reason) for (const ref of refs) reasons.add(ref);
-      const subject = rows.find((row) => requested.has(row));
-      if (!subject) continue;
-      const key = subject.metric + ':' + subject.scope;
-      if (reason) reasons.add(key);
-      for (const q of figures) {
-        const points = q.unit === 'points' || q.unit === 'basisPoints';
-        const growth = q.unit === 'percent' && subject.unit !== 'percent';
-        if (points || growth || amountChangePrefix.test(q.before)) {
-          if (comparison) values.add(key + (growth ? ':growth' : ':difference'));
-          continue;
-        }
-        const matched = rows.filter((row) => matchesCell(q, row.value, row.unit));
-        const row = matched[0];
-        if (!row || matched.some((c) => !requested.has(c) || c.value !== row.value || c.unit !== row.unit))
-          continue;
-        values.add(key + ':' + (row.unit === 'percent' ? row.value + '%' : row.value * row.unit));
+// The same amount reported for different periods is not interchangeable.
+// Conversely, equivalent units, precision, and repeated citations count once.
+function periodKey(row: Cell) {
+  return [row.metric, row.scope, row.year, row.month, row.day, row.duration].join(':');
+}
+
+function cellKey(row: Cell) {
+  const value = row.unit === 'percent' ? row.value + '%' : row.value * row.unit;
+  return periodKey(row) + ':' + value;
+}
+
+function pairKey({ base, current, relation }: Pair) {
+  return [relation, cellKey(base), cellKey(current)].join('/');
+}
+
+function* questionParts(question: string) {
+  for (const sentence of question.split(/[。；;！!？?\n]/)) {
+    const parts = sentence.replace(/(20\d\d)(?=[和与及、]20\d\d年)/g, '$1年').split(/以及|另列|[和与及、，]/);
+    // A single shared period applies to all named businesses. Separate
+    // periods with their own subjects instead apply to their own clauses.
+    const dated = parts.filter(hasExplicitPeriod);
+    if (dated.filter(metricOf).length > 1) {
+      for (const part of parts) yield { text: part, periods: [part] };
+    } else {
+      yield { text: sentence, periods: dated.length > 1 ? dated : [sentence] };
+    }
+  }
+}
+
+function requestedFacts(question: string, cells: Cell[]) {
+  const requested = new Set<Cell>();
+  const changes = new Set<string>();
+  const compare =
+    /变化|变动|相差|差[额值异]|同比|环比|百分点|基点|两[年季期]|前一年|比较|对比|change|difference/i;
+  for (const { text, periods } of questionParts(question)) {
+    for (const name of new Set(text.match(metricNames))) {
+      const rows = scopedCells(cells, { text, metric: metricOf(name) });
+      const wanted = (row: Cell) => periods.some((period) => matchesPeriod(row, period, rows));
+      for (const row of rows) if (wanted(row)) requested.add(row);
+      if (!compare.test(question)) continue;
+      const relations = new Set(text.match(/环比|同比/g));
+      for (const pair of comparisons(rows)) {
+        if (relations.size && !relations.has(pair.relation)) continue;
+        if (!wanted(pair.current)) continue;
+        changes.add(pairKey(pair));
+        requested.add(pair.base);
+        requested.add(pair.current);
       }
     }
   }
-  return { values, reasons };
+  return { requested, changes };
+}
+
+const attribution = /由于|主要由|增长由|原因是|来自|归因|驱动|带动|源于|due to|driven by|attribut/i;
+
+function financialCoverage(question: string, audit: Audit) {
+  const cells = audit.passages.flatMap(statementCells);
+  const { requested, changes } = requestedFacts(question, cells);
+  const values = new Set<string>();
+  const reasons = new Set<string>();
+  const standalone = new Map<string, CitedClaim>();
+  if (!requested.size) return { values, reasons, standalone };
+  for (const claim of audit.claims) {
+    const cited = cells.filter((c) => claim.sourceRefs.includes(c.passage.queryId));
+    for (const { part, values: figures, rows } of financialParts(claim.text, cited)) {
+      if (/无法|不足|未披露|缺少|尚无|是否/.test(part.text)) continue;
+      // An attribution can be a separate sentence without a repeated metric.
+      if (attribution.test(part.text)) {
+        if (rows.length && !rows.some((row) => requested.has(row))) continue;
+        for (const ref of claim.sourceRefs) reasons.add(ref);
+        for (const row of rows) if (requested.has(row)) reasons.add(row.metric + ':' + row.scope);
+      }
+      if (!figures.length || !rows.some((row) => requested.has(row))) continue;
+      const pairs = matchedComparisons(part, figures, rows);
+      for (const q of figures) {
+        const kind = changeKind(q, rows[0]!);
+        if (kind) {
+          if (kind === 'growth' && /百分点|基点/.test(question) && !/增速|增长率|增幅|相对/.test(question))
+            continue;
+          if (pairs.length === 1 && changes.has(pairKey(pairs[0]!)))
+            values.add(pairKey(pairs[0]!) + ':' + kind);
+          continue;
+        }
+        const matches = pairs.length
+          ? pairs.flatMap((p) => [p.base, p.current]).filter((row) => matchesCell(q, row.value, row.unit))
+          : matchedRows(part, q, rows);
+        const keys = new Set(matches.map(cellKey));
+        if (keys.size !== 1 || !matches.every((row) => requested.has(row))) continue;
+        const key = cellKey(matches[0]!);
+        values.add(key);
+        if (
+          !pairs.length &&
+          figures.length === 1 &&
+          !attribution.test(claim.text) &&
+          /^[^。；，！？\n]{1,100}(?:元|%|％)。?$/.test(claim.text) &&
+          !cells.some((c) => periodKey(c) === periodKey(matches[0]!) && cellKey(c) !== key)
+        )
+          standalone.set(key, claim);
+      }
+    }
+  }
+  return { values, reasons, standalone };
 }
 
 export function preferCorrection(question: string, first: Audit, next: Audit) {
@@ -128,6 +197,22 @@ export function preferCorrection(question: string, first: Audit, next: Audit) {
     (first.truncated && !next.truncated) ||
     revised.values.size > prior.values.size
   );
+}
+
+// Repair may return just the missing line. Only import independently verified
+// figures. Re-audit against the first context before using any of them.
+export function complementaryAnswer(job: EquityJob, first: Audit, next: Audit, messages: ChatMessage[]) {
+  if (!first.analysis || !next.analysis || next.truncated || next.issues.size) return;
+  const prior = financialCoverage(job.question, first);
+  const additions = [...financialCoverage(job.question, next).standalone].filter(
+    ([key]) => !prior.values.has(key),
+  );
+  if (!additions.length) return;
+  const content = JSON.stringify({ claims: [...first.claims, ...additions.map(([, claim]) => claim)] });
+  const merged = auditAnswer(content, messages, job);
+  if (merged.issues.size || merged.claims.length !== first.claims.length + additions.length) return;
+  const verified = financialCoverage(job.question, merged);
+  if (additions.every(([key]) => verified.standalone.has(key))) return content;
 }
 
 export function compactToolMessages(messages: ChatMessage[], textBytes: number): ChatMessage[] {

@@ -1,8 +1,10 @@
 import type { Brief, Passage, Ref } from '../../equity-data/src/observation-types.js';
 import {
+  instructionsOnly,
   lookupOnly,
   parties,
   paymentPartyWarning,
+  rebilledCharge,
   settlementTerms,
   unsupportedParty,
 } from './observation-parties.js';
@@ -47,6 +49,7 @@ export const conditionalFact =
   /^(?:如|若)|假设|如果|或将|可能|预计|预期|计划|拟于|尚待|尚未确认|是否|假如|\b(?:may|could|would|if|forecast|expected)\b/i;
 
 export function noReceipt(quotes: string[]) {
+  if (instructionsOnly(quotes)) return true;
   const text = quotes.join(' ');
   const guarantee = /保证金|押金/.test(text) && /无权动用|不抵扣|不得动用|全额返还/.test(text);
   const evidence = text.replace(/(?:未|没有|无)(?:发生|被)?(?:退款|撤销|冲销)/g, '');
@@ -74,11 +77,24 @@ export function rejectUnpaid(brief: Brief) {
     weakens: '存在独立服务费实付且退款后仍有收款。',
     ifMissing: '缺少付款依据时暂缓判断，补查服务费回单。',
   };
-  brief.reviewNote = '本机未将免费、未付款或可退担保款列为有效服务费。';
+  brief.reviewNote = '本机未将付款安排、免费、未付款或可退担保款列为有效服务费。';
 }
 
 export function reviewFinding(inference: string, refs: Ref[], sent: Passage[]) {
-  if (!disclosureOnly(refs, sent)) return inference;
+  if (!disclosureOnly(refs, sent)) {
+    // A single dated bill establishes that payment, not how its quarter
+    // relates to an absent comparison bill. Drop only the relative label.
+    if (
+      refs.length === 1 &&
+      /\d{4}年第?[一二三四1-4]季度?/.test(refs[0]!.quote) &&
+      /不能(?:说明|判断|确认)本季/.test(inference)
+    )
+      return inference.replace(/上季度?(?=存在实际付款)/, '');
+    return rebilledCharge(
+      inference,
+      refs.map((r) => r.quote)
+    );
+  }
   // Do not relax the validator for unsupported margins, amounts or trends.
   // An attributed revenue driver can be retained as background only.
   return inference
@@ -146,7 +162,7 @@ export function premiseIssue(value: string, quotes: string[]) {
   for (const part of text.split(/[，。；]/)) {
     if (lookupOnly(part) || /可能|预计|是否|能否|待核|需要|需查|如果|尚未证实/.test(part)) continue;
     const status = part.match(
-      /(?:尚未|未|已经|已)(?:结算|支付|实付|付款|到账|退款|续费|续约)|实际(?:支付|付款|付费)/
+      /(?:没有|尚未|未|不曾)实际(?:支付|付款|付费)|(?:尚未|未|已经|已)(?:结算|支付|实付|付款|到账|退款|续费|续约)|实际(?:支付|付款|付费)/
     )?.[0];
     if (!status) continue;
     const tags = parties(part), matches = settlementTerms(part);

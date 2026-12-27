@@ -68,6 +68,7 @@ export function financialExcerpts(doc: DiscoveryDocument, question: string) {
     ),
   ];
   if (/服务/.test(question)) terms.push('services');
+  if (/产品/.test(question)) terms.push('products');
   const matches = (s: string) => terms.filter((t) => s.toLowerCase().includes(t)).length;
   const following = (l: Line, limit: number) => doc.text.slice(l.start, l.start + limit);
   const choose = (pattern: RegExp, rank: (l: Line) => number) => {
@@ -100,8 +101,16 @@ export function financialExcerpts(doc: DiscoveryDocument, question: string) {
   const within = (line: Line, chars: number) =>
     lines.slice(line.i, line.i + 130).filter((l) => l.start < line.start + chars);
   const quarter = (s: string) => /three (?:months|and|month)|quarter ended/i.test(s);
-  const narrative = (re: RegExp) =>
+  const narrative = (re: RegExp, scope?: string) =>
     choose(re, (l) => {
+      if (
+        scope &&
+        !l.text
+          .toLowerCase()
+          .split(/\bgross (?:margin|profit)/, 1)[0]!
+          .includes(scope)
+      )
+        return -1;
       const n = lines[l.i + 1]?.text ?? '';
       if (!changes.test(l.text) && !causes.test(l.text)) return -1;
       return (
@@ -120,6 +129,7 @@ export function financialExcerpts(doc: DiscoveryDocument, question: string) {
     );
   };
   if (wantsGross) {
+    const businesses = new Set<string>();
     const header = choose(/gross (?:margin|profit)/i, (l) => {
       const body = following(l, 700);
       if (!/in (?:millions|thousands|billions)/i.test(l.text) || !/20\d\d/.test(body)) return -1;
@@ -131,15 +141,26 @@ export function financialExcerpts(doc: DiscoveryDocument, question: string) {
         (l) =>
           /^.{1,100}$/.test(l.text) && !numerals.test(l.text) && numerals.test(lines[l.i + 1]?.text ?? ''),
       );
+      for (const row of rows) {
+        const name = row.text.trim().toLowerCase();
+        if (terms.includes(name) && /%/.test(following(row, 50))) businesses.add(name);
+      }
       const row =
         rows.filter((l) => matches(l.text) && /%/.test(following(l, 50))).at(-1) ??
         rows.find((l) => /gross margin percentage/i.test(l.text));
       tableThrough(header, row);
     }
-    const margin = narrative(/gross (?:margin|profit)/i);
-    explain(margin);
-    const ratio = narrative(/gross (?:margin|profit) (?:percentage|rate)|gross margin.*?\d+%/i);
-    if (ratio !== margin) explain(ratio);
+    const rate = /gross (?:margin|profit) (?:percentage|rate)|gross margin.*?\d+%/i;
+    if (businesses.size > 1 && /毛利率|percentage|rate/i.test(question)) {
+      for (const business of businesses) {
+        explain(narrative(rate, business));
+        if (/毛利额|gross profit amount/i.test(question))
+          explain(narrative(/gross (?:margin|profit)\b(?! (?:percentage|rate))/i, business));
+      }
+    } else {
+      explain(narrative(/gross (?:margin|profit)/i));
+      explain(narrative(rate));
+    }
     if (/风险|risk|持续|outlook/i.test(question))
       add(
         choose(
