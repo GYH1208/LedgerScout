@@ -11,10 +11,12 @@ function cli(args: string[], env: Record<string, string> = {}) {
 test('CLI missing model key fails before creating a run and reports a safe action', () => {
   const r = cli(['查余额']); assert.equal(r.status, 1); assert.match(r.stderr, /DEEPSEEK_API_KEY/);
 });
-test('CLI config only reports presence booleans and never credentials', () => {
-  const r = cli(['--config'], { DEEPSEEK_API_KEY: 'offline-deepseek-secret' });
+test('CLI config reports input limits and credential presence without credentials', () => {
+  const r = cli(['--config'], { DEEPSEEK_API_KEY: 'offline-deepseek-secret',
+    LEDGERSCOUT_MAX_INPUT_TOKENS:'48000', LEDGERSCOUT_MAX_CONTEXT_BYTES:'120000' });
   assert.equal(r.status, 0); assert.ok(!r.stdout.includes('offline-deepseek-secret'));
   const data = JSON.parse(r.stdout); assert.equal(data.deepseekKeyPresent, true); assert.equal(data.provider, 'deepseek');
+  assert.equal(data.maxInputTokens,48000); assert.equal(data.maxContextBytes,120000);
 });
 test('CLI supports help without credentials and rejects traversal sessions', () => {
   assert.equal(cli(['--help']).status, 0);

@@ -6,6 +6,7 @@ import DiscoveryApp from './DiscoveryApp.jsx';
 import { ObservationEvidence } from './ObservationBrief.jsx';
 import { discoveryApi } from './discovery-api.js';
 import EquityComparison from './EquityComparison.jsx';
+import { MemoryEntry } from './MemoryEntry.jsx';
 
 const TABS = [['market', '市场概览'], ['screen', '股票池筛选'], ['compare', '估值与对比'], ['research', '个股研究'], ['discover','AI 应用发现'], ['theses','研究观点']];
 const JOB_LABEL = { market:'市场更新', stocks:'股票更新', refresh:'数据更新', scan:'主题扫描', review:'观点复核', explore:'观察研究' };
@@ -52,6 +53,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
   });
   const discovering = tab === 'discover';
   const leaveGuard = useRef(null);
+  const observationQuestion = useRef(null);
   const [sidebar, setSidebar] = useState(null), [observationId, setObservationId] = useState(null);
   const [prefill, setPrefill] = useState(null);
   const main = useRef(null), tabs = useRef(null);
@@ -189,6 +191,12 @@ export default function EquityApp({ onEthereum, onResearch }) {
           onClick={history.moreSessions}>{history.paging === 'sessions' ? '正在读取…' : '加载更多会话'}</button>}
       </nav></>}
       <div className="eq-sidebar-footer">
+        <MemoryEntry getContext={() => {
+          if (discovering) return { domain: 'observation', id: observationId, question: observationQuestion.current || '' };
+          if (tab !== 'research') return { domain: tab === 'theses' ? 'discovery' : 'us-equity', question: '' };
+          const prompt = question.trim() || (symbol.trim() ? DEFAULT_QUESTION : '');
+          return { domain: 'us-equity', id: active, label: session?.title, question: [symbol.trim(), prompt].filter(Boolean).join(' ') };
+        }} />
         {typeof state?.capabilities?.thinking === 'boolean' && <>
           <div>DeepSeek · 思考模式{state.capabilities.thinking ? '已开启' : '已关闭'}</div>
           {state.capabilities.maxOutputTokens && <div title="单次输出上限包含思考和正式回答，实际用量以服务商返回为准">
@@ -216,7 +224,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
         {['discover','theses'].includes(tab) && <DiscoveryApp view={tab}
           onCompany={data=>companyQuestion(data, false)}
           observationProps={{
-            sidebar, observationId, leaveGuard, onSelect:selectObservation,
+            sidebar, observationId, observationQuestion, leaveGuard, onSelect:selectObservation,
             onOpen:(jobId, reference)=>setPanel({kind:'observation', observationId, jobId, reference}),
             onPrefill:data=>companyQuestion(data, true),
           }}/>}

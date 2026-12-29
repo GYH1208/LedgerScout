@@ -641,6 +641,7 @@ test('when the input budget forces a shorter excerpt, its offset and hash still 
     job: item,
     snapshot,
     peers: [],
+    limits: { maxContextTokens:12000, reservedOutputTokens:2000 },
     saveCheckpoint: async () => {},
     readSavedDisclosure: async (queryId) => ({
       queryId,

@@ -56,6 +56,22 @@ test('resume during a model wait restores paired evidence without another chain 
   } finally { await h.close(); }
 });
 
+test('Ethereum recovery keeps the legacy input limits when the model reserve shrinks', async () => {
+  const h = await harness(), ctl = new AbortController();
+  try {
+    const first = await h.run({ signal:ctl.signal, limits: {maxContextTokens: 26384, maxContextBytes: 24000},
+      request: async () => { ctl.abort(); return new Promise(() => {}); } });
+    const budgets: unknown[] = [];
+    const resumed = await h.run({ input:'', sessionId:first.sessionId, resumeRunId:first.runId,
+      request: Object.assign(async (r: ModelRequest) => {
+        budgets.push(r.inputBudget);
+        return { content: JSON.stringify({kind:'clarification', message:'请给区块'}) };
+      }, {maxOutputTokens:2000, maxInputTokens:65536, maxContextBytes:131072}) });
+    assert.equal(resumed.status,'awaiting_user');
+    assert.deepEqual(budgets, [{maxInputTokens:10000, maxContextBytes:24000}]);
+  } finally { await h.close(); }
+});
+
 test('resuming cannot reset the original reduced model budget', async () => {
   const h = await harness(); const ctl = new AbortController(); let turn = 0;
   try {

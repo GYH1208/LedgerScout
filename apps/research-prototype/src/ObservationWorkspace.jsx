@@ -297,6 +297,7 @@ export default function ObservationWorkspace({
   pending,
   sidebar,
   observationId,
+  observationQuestion,
   leaveGuard,
   onSelect,
   onOpen,
@@ -359,6 +360,7 @@ export default function ObservationWorkspace({
   const compose = !job || editing || (job.mode === 'frame' && !job.explore.brief && job.status !== 'loading');
   const value = (compose ? draft : null) ?? original?.question ?? '';
   const question = value.trim();
+  useImperativeHandle(observationQuestion, () => question, [question]);
   const saved = original && question === original.question;
   const expectedVersion = saved ? original.version : 0;
   const priorJob = expectedVersion ? jobs.find((j) => j.id === current.versions.at(-1)?.jobId) : null;

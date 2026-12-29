@@ -39,6 +39,72 @@ test('cancelled model work leaves a frozen resumable checkpoint with reserved re
   assert.equal(saved!.counts.modelRequests,1);assert.equal(saved!.closed,false);
 });
 
+test('the equity adapter budgets long questions and freezes both input and completion on recovery',async()=>{
+  const source=job();
+  source.question='甲'.repeat(3996)+'核实来源';
+  const controller=new AbortController();
+  let checkpoint:EquityCheckpoint|undefined;
+  const first=await runEquityResearch({job:source,snapshot,peers:[],signal:controller.signal,
+    request:Object.assign(async()=>{controller.abort();throw Error('cancel');},{maxInputTokens:20000,maxContextBytes:40000,maxOutputTokens:2000}),
+    saveCheckpoint:async cp=>{checkpoint=structuredClone(cp);}});
+  assert.equal(first.status,'cancelled');
+  assert.ok(checkpoint);
+  const limits:unknown[]=[];
+  await runEquityResearch({job:{...source,status:'loading',resumeOf:source.runId,runId:'r_next'},snapshot,peers:[],checkpoint,
+    saveCheckpoint:async()=>{},request:async r=>{
+      limits.push([r.inputBudget,r.maxOutputTokens]);
+      return {content:'{}'};
+    }});
+  assert.deepEqual(limits,[[{maxInputTokens:20000,maxContextBytes:40000},2000]]);
+});
+
+test('an old equity checkpoint keeps its original conservative input limits',async()=>{
+  const source=job();
+  const cp:EquityCheckpoint={version:1,researchDomain:'us-equity',symbol:'AAPL',sessionId:source.sessionId,runId:'r_parent',
+    question:source.question,counts:source.counts,tokenUsage:source.tokenUsage,queryIds:['q_snapshot'],
+    messages:[{role:'system',content:'Return JSON'},{role:'user',content:'AAPL'}],refresh:false,reservedMs:0,closed:false};
+  const budgets:unknown[]=[];
+  await runEquityResearch({job:source,snapshot,peers:[],checkpoint:cp,saveCheckpoint:async()=>{},request:async r=>{
+    budgets.push(r.inputBudget);return{content:'{}'};
+  }});
+  assert.deepEqual(budgets,[{maxInputTokens:10000,maxContextBytes:24000}]);
+});
+
+test('optional old questions yield to the current equity evidence and tool definitions before a forced close',async()=>{
+  const source=job();
+  source.question='保留当前问题'+'研'.repeat(1300);
+  const views:{finalOnly?:boolean, content:string}[]=[];
+  const result=await runEquityResearch({job:source,snapshot,peers:[],previousQuestion:'旧'.repeat(400),
+    limits:{maxContextBytes:7100},saveCheckpoint:async()=>{},request:async r=>{
+      views.push({finalOnly:r.finalOnly,content:JSON.stringify(r.messages)});
+      return {content:'{}'};
+    }});
+  assert.equal(result.counts.modelRequests,1);
+  assert.equal(views[0]!.finalOnly,false);
+  assert.match(views[0]!.content,/保留当前问题/);
+  assert.doesNotMatch(views[0]!.content,/旧旧/);
+});
+
+test('an interrupted equity question reuses only the snapshot conversation carried in its checkpoint',async()=>{
+  const source=job(),controller=new AbortController();
+  let checkpoint:EquityCheckpoint|undefined;
+  const first=await runEquityResearch({job:source,snapshot,peers:[],signal:controller.signal,
+    previousQuestion:'核对季度毛利率',conversationSummary:{goals:['关注分部成本'],openItems:[]},
+    request:async()=>{controller.abort();throw Error('cancel');},saveCheckpoint:async cp=>{checkpoint=structuredClone(cp);}});
+  assert.equal(first.status,'cancelled');
+  assert.equal(checkpoint?.previousQuestion,'核对季度毛利率');
+  const messages:string[]=[];
+  await runEquityResearch({job:{...source,status:'loading',resumeOf:source.runId,runId:'r_next'},snapshot,peers:[],checkpoint,
+    previousQuestion:'新快照问题',conversationSummary:{goals:['新讨论'],openItems:[]},
+    saveCheckpoint:async()=>{},request:async r=>{
+      messages.push(JSON.stringify(r.messages.filter(m=>m.role!=='system')));
+      return {content:'{}'};
+    }});
+  assert.match(messages[0]!,/关注分部成本/);
+  assert.match(messages[0]!,/核对季度毛利率/);
+  assert.doesNotMatch(messages[0]!,/新快照问题|新讨论/);
+});
+
 test('provider-echoed secrets never enter model messages, and foreign inline citations are rejected',async()=>{
   const secret='private-fmp-echo';let outbound='';
   const value=structuredClone(snapshot);value.security.name=`Apple ${secret}`;
@@ -78,7 +144,7 @@ test('a multi-tool disclosure round fits conservative context limits while prese
   for(const key of ['revenue','netIncome','netMargin','revenueGrowth','operatingCashFlow','freeCashFlow','pe','priceReturn21'])value.metrics[key]={value:100,unit:'USD',period:'2025-10-01/2026-09-30',definition:'A detailed definition of the matching period and currency. '.repeat(4),reason:'A limitation of the available evidence. '.repeat(3),sourceRefs:['q_snapshot']};
   value.financials.annual=Array.from({length:24},()=>({metric:'revenue',value:100,unit:'USD',start:'2025-10-01',end:'2026-09-30',filed:'2026-10-30',accession:'0000320193-26-000001',form:'10-K'}));
   value.filings=[{accession:'0000320193-26-000001',form:'10-K',filed:'2026-10-30',primaryDocument:'aapl.htm',url:'https://www.sec.gov/Archives/edgar/data/320193/000032019326000001/aapl.htm'}];
-  const result=await runEquityResearch({job:source,snapshot:value,peers:[],saveCheckpoint:async()=>{},readDisclosure:async()=>{
+  const result=await runEquityResearch({job:source,snapshot:value,peers:[],limits:{maxContextTokens:12000,reservedOutputTokens:2000},saveCheckpoint:async()=>{},readDisclosure:async()=>{
     source.queries.push({queryId:'q_disclosure',symbol:'AAPL',source:'SEC disclosure',fetchedAt:value.fetchedAt,data:{}});
     return{queryId:'q_disclosure',text:'Business disclosure text with reported risks and revenue. '.repeat(200)};
   },request:async r=>{

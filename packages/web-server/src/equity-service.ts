@@ -14,8 +14,11 @@ import { screenCompanies, validateFilters } from '../../equity-data/src/screenin
 import { readEquityComparison } from './equity-comparison.js';
 import { createDiscoveryService, DiscoveryHttpError } from './discovery-service.js';
 
+import type { MemoryService } from './memory-service.js';
+
 export { EquityHttpError };
 export type EquityServiceOptions = {
+  memory?: MemoryService;
   directory: string;
   search?: SearchOptions;
   config?: () => EquityConfig;
@@ -315,6 +318,9 @@ export function createEquityService(options: EquityServiceOptions) {
         job.discoveryContext = body.discoveryContext as EquityJob['discoveryContext'];
         store.finish(job);
       }
+      if (!job.discoveryContext) options.memory?.capture(
+        { domain:'us-equity',id:job.sessionId,runId:job.runId,label:job.symbol }, job.question,{tags:[job.symbol]}
+      );
       start(job.id, job, (signal) => runResearch(job, body.refresh === true, signal, { historical }));
       return { status: 202, value: { jobId: job.id, sessionId: job.sessionId } };
     }

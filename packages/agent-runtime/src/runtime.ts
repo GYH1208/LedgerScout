@@ -18,7 +18,7 @@ import { isFlowAnalysisRequest, compactFlowContext } from './flow-context.js';
 import { extractEnsTargets, referenceEns, ensHeader } from './ens.js';
 import { extractTokenTargets } from './token-targets.js';
 
-import { defaultLimits, modelBudget } from './limits.js';
+import { defaultLimits, inputBudget, modelBudget } from './limits.js';
 export { defaultLimits } from './limits.js';
 type Limits = typeof defaultLimits;
 export type RunResult = { sessionId: string; runId: string; directory: string; status: RunStatus; answer: string;
@@ -58,13 +58,14 @@ export async function runAgent(options: Options): Promise<RunResult> {
 }
 
 async function execute(options: Options, sessionId: string, recovery?: Awaited<ReturnType<typeof CheckpointStore.load>>): Promise<RunResult> {
-  const limits = { ...defaultLimits, ...modelBudget(options.request, options.limits), ...options.limits };
+  const limits = { ...defaultLimits, ...options.limits,
+    ...modelBudget(options.request, options.limits, recovery?.state.limits) };
   for (const [name, value] of Object.entries(limits)) {
     if (!Number.isSafeInteger(value) || value < 1 || value > defaultLimits[name as keyof Limits]) throw new Error(`Invalid runtime limit: ${name}`);
   }
   if (recovery) for (const name of Object.keys(limits) as (keyof Limits)[]) limits[name] = Math.min(limits[name], recovery.state.limits[name]!);
   if (limits.reservedOutputTokens >= limits.maxContextTokens) throw new Error('Output reserve must be smaller than context capacity');
-  const inputTokens = limits.maxContextTokens - limits.reservedOutputTokens;
+  const { maxInputTokens: inputTokens } = inputBudget(limits);
   const runId = `r_${randomUUID()}`;
   const secrets = [options.config.alchemyKey, options.config.etherscanKey, ...(options.secrets ?? [])].filter(Boolean);
   const safe = (value: string) => String(redact(value, secrets));
@@ -376,6 +377,7 @@ async function execute(options: Options, sessionId: string, recovery?: Awaited<R
           try {
             await record('model_request', { modelRequestId, purpose, attempt: attempt + 1, finalOnly });
             let reply = await raceSignal(options.request({ ...request, messages: selectedMessages, tools: selectedTools,
+              inputBudget: inputBudget(limits), skipMemory: purpose === 'summary',
               finalOnly, signal: modelSignal, maxOutputTokens: Math.min(request.maxOutputTokens ?? limits.reservedOutputTokens, limits.reservedOutputTokens) }), modelSignal);
             // Never execute tool calls from a task response requested as final-only.
             if (purpose === 'task' && finalOnly && reply.toolCalls?.length) { exhausted = true; reply = { ...reply, toolCalls: [] }; }
@@ -430,8 +432,11 @@ async function execute(options: Options, sessionId: string, recovery?: Awaited<R
       if (!recovery && store.data.turns.length > 2 && result.counts.models <= limits.maxModelRequests - 3 &&
         (size.bytes > limits.maxContextBytes * 0.8 || size.tokens > inputTokens * 0.8)) {
         try {
+          // Increasing space for evidence must not make previously oversized history
+          // batches eligible for a new, paid compression request.
           const compacted = await compactHistory({ turns: store.data.turns, summary: store.data.summary,
-            maxBytes: limits.maxContextBytes, maxTokens: inputTokens, measure: m => measureContext(m, [], counter, signal), summarize: r => requestModel(r, 'summary') });
+            maxBytes: Math.min(limits.maxContextBytes, 24_000), maxTokens: Math.min(inputTokens, 10_000),
+            measure: m => measureContext(m, [], counter, signal), summarize: r => requestModel(r, 'summary') });
           signal.throwIfAborted();
           await fit(frame(compacted.summary));
           store.data.turns = compacted.turns; store.data.summary = compacted.summary;

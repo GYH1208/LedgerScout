@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { redact, validTimeWindow, validResolvedWindow, sameTimeWindow, normalizeEnsName, maskEnsNames, type TimeWindow, type QueryResult } from '@ledgerscout/chain-data';
 import { atomicJson, validId } from './session.js';
 import type { ChatMessage, ModelReply } from './types.js';
+import { validModelBudget, type BudgetLimits } from './limits.js';
 import { loadEnsProofs, type EnsReference } from './ens.js';
 import { extractTokenTargets, validTokenContracts } from './token-targets.js';
 
 export type Checkpoint = {
   version: 1; sessionId: string; runId: string; input: string; addresses: string[]; lineage: string[];
-  limits: Record<string, number>; counts: { models: number; tools: number; http: number };
+  limits: BudgetLimits; counts: { models: number; tools: number; http: number };
   tokenUsage: { source: 'provider'; inputTokens: number; outputTokens: number; totalTokens: number; reportedRequests: number; unknownRequests: number };
   messages: ChatMessage[]; reply?: ModelReply; completedTools: { id: string; content: string; isError: boolean }[];
   queryRefs: { runId: string; queryId: string; hash: string }[]; snapshot?: number;
@@ -58,7 +59,8 @@ export class CheckpointStore {
       if (typeof c.input !== 'string' || !c.input || !Array.isArray(c.addresses) || !c.addresses.length && !(hasEns && c.ensReady === false) ||
         c.addresses.some(a => typeof a !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(a)) ||
         !Array.isArray(c.lineage) || c.lineage.length > 32 || !c.lineage.includes(runId) || c.lineage.some(id => !validId(id) || !/^r_/.test(id))) invalid();
-      if (!c.limits || Object.keys(c.limits).length !== Object.keys(caps).length || Object.entries(caps).some(([k, cap]) => !integer(c.limits[k]) || c.limits[k]! < 1 || c.limits[k]! > cap)) invalid();
+      if (!c.limits || !validModelBudget(c.limits) || Object.keys(c.limits).length !== Object.keys(caps).length ||
+        Object.entries(c.limits).some(([k, value]) => !integer(value) || value < 1 || !(value <= caps[k]!))) invalid();
       if (c.lineage.at(-1) !== runId || new Set(c.lineage).size !== c.lineage.length) invalid();
       // A staged child cannot run until its parent has durably activated this exact ID.
       if (c.lineage.length > 1) {

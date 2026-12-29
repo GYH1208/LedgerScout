@@ -16,7 +16,9 @@ import { contribution, withholdCalculation } from './observation-economics.js';
 import { checkRefs, checkStoredRefs, locateQuote } from './observation-evidence.js';
 import { searchKey, type SearchOptions } from './research-search.js';
 
+import type { MemoryService } from './memory-service.js';
 type Options = {
+  memory?: MemoryService;
   store: DiscoveryStore;
   equity: EquityStore;
   search?: SearchOptions;
@@ -226,7 +228,9 @@ export function observationRoutes(o: Options) {
       if (method === 'POST') {
         fields(body, ['question']);
         requireClean(body);
-        return { status: 201, value: db.create(body.question as string) };
+        const value = db.create(body.question as string);
+        o.memory?.capture({domain:'observation',id:value.id,label:'观察问题'},value.question);
+        return { status: 201, value };
       }
     }
     const match =
@@ -317,7 +321,13 @@ export function observationRoutes(o: Options) {
       return { status: 202, value: { jobId: job.id } };
     }
     if (action === 'decisions') {
-      return { status: 200, value: safe({ version: db.decide(id, body) }) };
+      const confirmed = db.decide(id, body);
+      if (confirmed && confirmed.version > version && o.memory) {
+        const tags = store.job(confirmed.jobId)?.symbols.slice(0, 8);
+        o.memory.capture({domain:'observation',id,runId:confirmed.jobId,label:'确认的观察观点'},
+          question,{kind:'judgment',text:confirmed.view,tags});
+      }
+      return { status: 200, value: safe({ version: confirmed }) };
     }
     if (action === 'checks') {
       return { status: 200, value: safe({ check: db.check(id, body) }) };

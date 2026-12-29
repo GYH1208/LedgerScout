@@ -3,14 +3,14 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { parseEnv } from 'node:util';
 import { loadConfig, raceSignal, redact } from '@ledgerscout/chain-data';
-import type { ModelReply, ModelRequest, RequestModel } from './types.js';
-import { defaultLimits, thinkingOutputTokens } from './limits.js';
+import type { InputBudget, ModelReply, ModelRequest, RequestModel } from './types.js';
+import { defaultLimits, inputSettings, thinkingOutputTokens } from './limits.js';
 export const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url));
 export class ModelError extends Error {
   constructor(message: string, readonly retryable = false) { super(message); }
 }
 export type ReasoningEffort = 'low' | 'high' | 'max';
-type ModelSettings = { thinking?: boolean; reasoningEffort?: ReasoningEffort; maxOutputTokens?: number };
+type ModelSettings = Partial<InputBudget> & { thinking?: boolean; reasoningEffort?: ReasoningEffort; maxOutputTokens?: number };
 type ModelConfig = ModelSettings & { key: string; model: string };
 
 function parseEffort(value: string): ReasoningEffort {
@@ -38,11 +38,19 @@ export function loadModelConfig(env = process.env): ModelConfig & { outputDirect
   const thinking = (env.DEEPSEEK_THINKING ?? local.DEEPSEEK_THINKING ?? 'enabled').trim().toLowerCase();
   if (thinking !== 'enabled' && thinking !== 'disabled') throw new Error('DEEPSEEK_THINKING must be enabled or disabled');
   const reasoningEffort = parseEffort((env.DEEPSEEK_REASONING_EFFORT ?? local.DEEPSEEK_REASONING_EFFORT ?? 'high').trim().toLowerCase());
-  const rawLimit = (env.DEEPSEEK_MAX_TOKENS ?? local.DEEPSEEK_MAX_TOKENS)?.trim();
-  if (rawLimit !== undefined && !/^\d+$/.test(rawLimit)) throw new Error('DEEPSEEK_MAX_TOKENS must be an integer');
+  const limit = (name: string) => {
+    const value = (env[name] ?? local[name])?.trim();
+    if (value === undefined) return;
+    if (!/^\d+$/.test(value)) throw new Error(name + ' must be an integer');
+    return Number(value);
+  };
+  // Keep explicit overrides separate from the default window for each task.
+  const input = { maxInputTokens: limit('LEDGERSCOUT_MAX_INPUT_TOKENS'),
+    maxContextBytes: limit('LEDGERSCOUT_MAX_CONTEXT_BYTES') };
+  inputSettings(input);
   const settings = deepSeekSettings({ thinking: thinking === 'enabled', reasoningEffort,
-    maxOutputTokens: rawLimit === undefined ? undefined : Number(rawLimit) });
-  return { key, model, ...settings, outputDirectory: join(workspaceRoot, 'runtime-results') };
+    maxOutputTokens: limit('DEEPSEEK_MAX_TOKENS') });
+  return { key, model, ...settings, ...input, outputDirectory: join(workspaceRoot, 'runtime-results') };
 }
 
 export function loadRuntimeConfig(env = process.env) {
@@ -152,5 +160,5 @@ export function createDeepSeekRequest(config: ModelConfig, fetcher: typeof fetch
     }
     return safe;
   };
-  return Object.assign(send, { maxOutputTokens, timeoutMs });
+  return Object.assign(send, { maxOutputTokens, timeoutMs, ...inputSettings(config) });
 }

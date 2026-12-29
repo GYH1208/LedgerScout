@@ -180,6 +180,21 @@ select {
   margin-top: auto;
   padding-top: 28px;
 }
+.memory-entry {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid #dedfe4;
+  color: #303038;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.memory-entry svg, .memory-entry:hover {
+  color: #0067cd;
+}
 .scenario-label {
   font-size: 11px;
   color: var(--muted);

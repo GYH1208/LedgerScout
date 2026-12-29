@@ -3,6 +3,30 @@ import assert from 'node:assert/strict';
 import type { ModelRequest } from '../src/types.js';
 const key = 'offline-deepseek-secret';
 const request: ModelRequest = { messages: [{ role: 'user', content: 'query' }], tools: [] };
+test('input budgets are validated independently, forwarded to runtimes and kept off the wire', async () => {
+  const { loadModelConfig, createDeepSeekRequest } = await import('../src/model.js');
+  const offline = { DEEPSEEK_API_KEY: key, DEEPSEEK_MODEL: 'deepseek-flash' };
+  for (const [name, low, high] of [
+    ['LEDGERSCOUT_MAX_INPUT_TOKENS', 4096, 65536],
+    ['LEDGERSCOUT_MAX_CONTEXT_BYTES', 8192, 131072],
+  ] as const) {
+    for (const value of ['', '1.5', '1e4', '10000x', String(low - 1), String(high + 1)])
+      assert.throws(() => loadModelConfig({ ...offline, [name]: value }), new RegExp(name));
+  }
+  const config = loadModelConfig({ ...offline, LEDGERSCOUT_MAX_INPUT_TOKENS:' 50000 ', LEDGERSCOUT_MAX_CONTEXT_BYTES:'120000' });
+  let wire: any;
+  const send = createDeepSeekRequest(config, async (_url, init) => {
+    wire = JSON.parse(String(init?.body));
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{}' } }] });
+  });
+  assert.equal(send.maxInputTokens, 50000);
+  assert.equal(send.maxContextBytes, 120000);
+  await send({ ...request, inputBudget: { maxInputTokens: 50000, maxContextBytes: 120000 }, skipMemory:true });
+  assert.equal(wire.inputBudget, undefined);
+  assert.equal(wire.skipMemory, undefined);
+  assert.throws(() => createDeepSeekRequest({ ...config, maxInputTokens: NaN }), /LEDGERSCOUT_MAX_INPUT_TOKENS/);
+  assert.throws(() => createDeepSeekRequest({ ...config, maxContextBytes: 131073 }), /LEDGERSCOUT_MAX_CONTEXT_BYTES/);
+});
 test('DeepSeek adapter uses official endpoint and returns validated function arguments', async () => {
   const { createDeepSeekRequest } = await import('../src/model.js');
   let payload: any;

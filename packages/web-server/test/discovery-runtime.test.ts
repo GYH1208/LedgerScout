@@ -13,7 +13,7 @@ const opportunity={theme:'workflow',title:'应用采用',mechanism:'付费采用
 test('staged Pi discovery uses original chunks, bounded isolated company inputs and no HTTP',async()=>{
   const job=newDiscoveryJob('scan',input());let models=0;
   const result=await runDiscoveryTask({job,documents:async()=>[doc],save:async()=>{},request:async r=>{
-    models++;assert.equal(r.tools.length,0);assert.equal(r.jsonObject,true);assert.ok(JSON.stringify(r.messages).includes('d_test:c0'));
+    models++;assert.equal(r.skipMemory,models===1);assert.equal(r.tools.length,0);assert.equal(r.jsonObject,true);assert.ok(JSON.stringify(r.messages).includes('d_test:c0'));
     return{content:JSON.stringify(models===1?{claims:[claim],opposing:[],gaps:['尚无独立客户验证']}:{opportunities:[opportunity]}),usage:{inputTokens:10,outputTokens:5,totalTokens:15}};
   }});
   assert.equal(models,2);assert.equal(result.opportunities.length,1);assert.equal(result.counts.dataHttpRequests,0);assert.equal(result.counts.toolCalls,1);assert.equal(result.tokenUsage.totalTokens,30);

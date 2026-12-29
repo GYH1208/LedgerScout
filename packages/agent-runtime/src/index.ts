@@ -1,4 +1,7 @@
 export * from './types.js';
+export { inputSettings } from './limits.js';
+export { estimateContext } from './context.js';
+export { safeMemoryText } from './conversation.js';
 export * from './runtime.js';
 export * from './model.js';
 export * from './tokenizer.js';

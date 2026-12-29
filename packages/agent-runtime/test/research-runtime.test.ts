@@ -73,7 +73,7 @@ test('malformed usage is tracked as unknown without corrupting durable totals',(
 
 test('long reads fall back to a bounded final evidence draft with no tools',()=>withDir(async dir=>{
  let requests=0,finalized=false;
- const r=await runResearch({input:'概括材料',texts:[{title:'报告',text:'收入上升。'.repeat(950)}],outputDirectory:dir,request:async req=>{
+ const r=await runResearch({input:'概括材料',texts:[{title:'报告',text:'收入上升。'.repeat(950)}],outputDirectory:dir,limits:{maxContextTokens:12000,reservedOutputTokens:2000},request:async req=>{
    requests++;
    if(req.finalOnly){
      finalized=true;assert.equal(req.tools.length,0);
@@ -107,8 +107,36 @@ test('research supports larger output budgets while preserving the input allowan
     const result = await runResearch({ input: '核对价格', texts, request, outputDirectory:dir, depth:'quick',
       limits:{ maxModelRequests: 1, ...(reserve ? {reservedOutputTokens:reserve} : {}) } });
     assert.deepEqual(wire, [expected]);
-    assert.equal(result.task.limits.maxContextTokens - result.task.limits.reservedOutputTokens, 10000);
+    assert.equal(result.task.limits.maxContextTokens - result.task.limits.reservedOutputTokens, 32000);
   }
+}));
+
+test('a 4000-character Chinese question can be answered with fresh evidence under the default input budget', () => withDir(async dir => {
+  const input = '甲'.repeat(3996) + '比较报价';
+  const calls: unknown[] = [];
+  const result = await runResearch({ input, texts, outputDirectory:dir, request:async r => {
+    calls.push(r.inputBudget);
+    assert.equal(JSON.parse(r.messages.find(m => m.role === 'user')!.content).goal, input);
+    return textModel(r);
+  } });
+  assert.equal(result.task.status, 'completed');
+  assert.equal(result.citedEvidenceIds.length, 2);
+  assert.deepEqual(calls, Array(3).fill({ maxInputTokens:32000, maxContextBytes:96000 }));
+}));
+
+test('lowering the completion reserve on recovery cannot reclaim input from a frozen budget', () => withDir(async dir => {
+  const controller = new AbortController();
+  const first = await runResearch({ input:'核对报价', texts, outputDirectory:dir, signal:controller.signal,
+    limits:{ maxContextTokens:26384, reservedOutputTokens:16384, maxContextBytes:24000 },
+    request:textModel, onEvent:e=>{if(e.type==='tool_finished')controller.abort();} });
+  assert.ok(first.resumable);
+  const requests: unknown[] = [];
+  const resumed = await runResearch({ input:'', sessionId:first.sessionId, resumeRunId:first.runId, outputDirectory:dir,
+    request:Object.assign(async (r:Parameters<RequestModel>[0])=>{requests.push(r.inputBudget);return textModel(r);},
+      { maxOutputTokens:2000, maxInputTokens:65536, maxContextBytes:131072 }) });
+  assert.equal(resumed.task.status,'completed');
+  assert.deepEqual(requests, Array(2).fill({ maxInputTokens:10000, maxContextBytes:24000 }));
+  assert.equal(resumed.task.limits.maxContextTokens,12000);
 }));
 
 test('resuming a small-budget run never upgrades its completion or timeout allowance', () => withDir(async dir => {

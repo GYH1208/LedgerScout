@@ -12,6 +12,7 @@
     "test:research-offline": "node --import tsx scripts/verify-research-offline.mjs",
     "test:observation-offline": "node --import tsx scripts/verify-observation-offline.mjs",
     "test:comparison-offline": "node --import tsx scripts/verify-comparison-offline.mjs",
+    "test:memory-offline": "node --import tsx scripts/verify-memory-offline.mjs",
     "test:history-offline": "node --import tsx scripts/verify-history-offline.mjs",
     "test:ui": "node scripts/verify-ui.mjs",
     "test:live-offline": "node scripts/verify-live-offline.mjs",

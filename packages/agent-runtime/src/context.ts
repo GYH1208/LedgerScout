@@ -1,4 +1,5 @@
 import { raceSignal } from '@ledgerscout/chain-data/control';
+import { inputSettings } from './limits.js';
 import type { ChatMessage, TokenCounter, ToolDefinition } from './types.js';
 
 export type ContextMeasurement = { bytes: number; tokens: number; method: 'estimated' | 'local_tokenizer'; encoding?: string; revision?: string; fallback?: string };
@@ -42,7 +43,7 @@ export function estimateContext(messages: ChatMessage[], tools: ToolDefinition[]
 }
 
 /** Remove only complete older user rounds; never split the current tool-call batch. */
-export function fitContext(messages: ChatMessage[], maxBytes = 24000,
+export function fitContext(messages: ChatMessage[], maxBytes = inputSettings().maxContextBytes,
   options: { tools?: ToolDefinition[]; maxTokens?: number } = {}): ChatMessage[] {
   const system = messages.filter(m => m.role === 'system');
   const prefix: ChatMessage[] = [];

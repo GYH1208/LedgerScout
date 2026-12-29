@@ -35,3 +35,12 @@ export const getEvidence = (jobId, queryId, offset = 0) =>
   );
 
 export const getResearchEvidence=(jobId,evidenceId)=>request(`/api/research-evidence/${encodeURIComponent(jobId)}/${encodeURIComponent(evidenceId)}`);
+
+export const getMemory = signal => request('/api/memory', undefined, signal);
+export const updateMemory = command => request('/api/memory', command);
+export function recallMemory(q, { domain, id } = {}, signal) {
+  const body = { q };
+  if (domain) body.domain = domain;
+  if (domain && id) body.id = id;
+  return request('/api/memory/recall', body, signal);
+}

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { redact } from '@ledgerscout/chain-data';
 import { createDeepSeekRequest, loadRuntimeConfig } from './model.js';
 import { isDirectBalanceQuestion } from './access.js';
+import { inputSettings } from './limits.js';
 import { runAgent } from './runtime.js';
 import { validId } from './session.js';
 import { createLocalTokenCounter, tokenizerDirectory } from './tokenizer.js';
@@ -29,6 +30,7 @@ async function main() {
   secrets = [config.key, config.chain.alchemyKey, config.chain.etherscanKey].filter(Boolean);
   if (configOnly) {
     console.log(JSON.stringify({ provider: 'deepseek', model: config.model, thinking: config.thinking,
+      ...inputSettings(config),
       reasoningEffort: config.reasoningEffort, maxOutputTokens: config.maxOutputTokens, deepseekKeyPresent: Boolean(config.key),
       alchemyKeyPresent: Boolean(config.chain.alchemyKey), etherscanKeyPresent: Boolean(config.chain.etherscanKey),
       proxyPresent: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY), envProxyEnabled: process.env.NODE_USE_ENV_PROXY === '1' }));

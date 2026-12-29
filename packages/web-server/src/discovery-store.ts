@@ -1,3 +1,4 @@
+import {inputSettings} from '@ledgerscout/agent-runtime';
 import {ObservationStore} from './observation-store.js';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,existsSync} from 'node:fs';
@@ -126,10 +127,14 @@ export class DiscoveryStore {
     validateMembers(job.input.members);validateCompanies(job.input.companies,job.symbols);if(job.input.previousCompanies)validateCompanies(job.input.previousCompanies,job.symbols);
     if(job.symbols.some(s=>!job.input.members.some(m=>m.symbol===s)))throw Error('Job symbol outside frozen catalog');
     for(const ledger of [job.counts,job.tokenUsage])if(!ledger||Object.values(ledger).some(v=>!Number.isSafeInteger(v)||v<0))throw Error('Invalid job budget counters');
+    if(job.inputBudget!==undefined&&canonical(inputSettings(job.inputBudget))!==canonical(job.inputBudget))
+      throw Error('Invalid discovery input budget');
     if(!Number.isSafeInteger(job.reservedMs)||job.reservedMs<0)throw Error('Invalid job reserved time');
     for(const key of ['aggregationRequests','aggregationCompleted'] as const)if(job[key]!==undefined&&(!Number.isSafeInteger(job[key])||job[key]!<0||job[key]!>2))throw Error('Invalid aggregation progress');
     const prior=this.job(job.id);
     if(prior){
+      if(prior.inputBudget && (!job.inputBudget || job.inputBudget.maxInputTokens>prior.inputBudget.maxInputTokens ||
+          job.inputBudget.maxContextBytes>prior.inputBudget.maxContextBytes)) throw Error('Discovery input budget cannot increase');
       if(prior.status!=='loading'&&job.status==='loading')throw Error('Terminal job requires explicit resume');
       for(const key of ['kind','createdAt','symbols','input','resumeOf','resumedBy'] as const)if(canonical(job[key])!==canonical(prior[key]))throw Error('Job frozen input or source identity changed');
       for(const key of Object.keys(prior.counts) as (keyof DiscoveryJob['counts'])[])if(job.counts[key]<prior.counts[key])throw Error('Job budget cannot decrease');
@@ -143,6 +148,7 @@ export class DiscoveryStore {
   claimResume(parentId:string,child:DiscoveryJob):void{
     this.transaction(()=>{
       const parent=this.job(parentId);if(!parent||!parent.resumable||!['partial','failed','cancelled','interrupted','exhausted'].includes(parent.status)||parent.resumedBy)throw Error('Resume unavailable or already consumed');
+      if(canonical(child.inputBudget)!==canonical(parent.inputBudget))throw Error('Resume cannot reset input budget');
       if(child.id===parent.id||this.job(child.id)||child.resumeOf!==parent.id||child.status!=='loading'||child.resumedBy||canonical(child.input)!==canonical(parent.input)||canonical(child.symbols)!==canonical(parent.symbols)||canonical(child.explore)!==canonical(parent.explore)||child.kind!==parent.kind)throw Error('Resume frozen identity mismatch');
       for(const key of Object.keys(parent.counts) as (keyof DiscoveryJob['counts'])[])if(child.counts[key]<parent.counts[key])throw Error('Resume cannot reset budget');
       for(const key of Object.keys(parent.tokenUsage) as (keyof DiscoveryJob['tokenUsage'])[])if(child.tokenUsage[key]<parent.tokenUsage[key])throw Error('Resume cannot reset usage');

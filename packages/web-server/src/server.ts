@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
+import { chainCapabilities, isDirectBalanceQuestion, runAgent, runResearch, dispatchTask, ResearchStore, createTextEvidence, loadModelConfig, loadRuntimeConfig, createDeepSeekRequest, type RequestModel, type RunResult, type ResearchResult, type TextInput } from '@ledgerscout/agent-runtime';
 import { redact } from '@ledgerscout/chain-data';
 import { researchWeb } from './research-web.js';
 import { isDepth } from '../../agent-runtime/src/research/planning.js';
@@ -9,6 +9,8 @@ import { validGrant } from '../../agent-runtime/src/research/web-tools.js';
 import { importMaterials, MaterialError } from './research-files.js';
 import { searchKey, searchSources, SearchError, type SearchOptions } from './research-search.js';
 import { providerSecrets } from './provider-secrets.js';
+import { MemoryStore, type MemorySource } from './memory-store.js';
+import { MemoryService, previewQuery } from './memory-service.js';
 import { WebStore } from './storage.js';
 import type { HistoryFilter, SessionAction } from './history-index.js';
 import { publicQuery, validId } from './views.js';
@@ -25,9 +27,10 @@ async function readBody(req: IncomingMessage,limit=16384) {
 }
 function send(res:ServerResponse,status:number,value:unknown) {res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(value));}
 
-export function createWebServer(options: {config?:()=>Config;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory"|"externalBusy"|"secrets">;search?:SearchOptions}={}) {
+export function createWebServer(options: {config?:()=>Config;request?:RequestModel;run?:typeof runAgent;runResearch?:typeof runResearch;equity?:Omit<EquityServiceOptions,"directory"|"externalBusy"|"secrets"|"memory">;search?:SearchOptions}={}) {
   const load=options.config??(()=>({...loadModelConfig(),get chain(){return loadRuntimeConfig().chain;}}));
   let store:WebStore|undefined,base='',initError='',initialized=false,allowWrites=true;
+  let memory:MemoryService|undefined;
   let equity:ReturnType<typeof createEquityService>|undefined,equityError='';
   let importing:AbortController|undefined;
   let active:{id:string;controller:AbortController;task?:Promise<void>}|undefined;
@@ -54,7 +57,11 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
   // The SQLite owner lease additionally guards another listener/port.
   server.once('listening',()=>{void(async()=>{
     try {base=load().outputDirectory;store=new WebStore(join(base,'web.sqlite'));await initializeHistory(base,store,secrets());
-      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,search:options.search,secrets,externalBusy:localBusy});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
+      try {
+        const history=store.history;
+        memory=new MemoryService(new MemoryStore(base,secrets()),id=>history.trashed(id),secrets);
+      } catch { /* Isolate memory storage failures from ordinary research. */ }
+      try{equity=createEquityService({directory:base,modelConfig:load,...options.equity,search:options.search,secrets,externalBusy:localBusy,memory});}catch{equityError='美股缓存或额度记录无法打开；请保留本地数据并检查存储目录。';}
       initialized=true;resolveReady(true);}
     catch {initError='本地会话数据库无法打开或已被其他服务占用。请保留原数据，检查目录权限、数据库与重复服务后重启。';store?.close();store=undefined;resolveReady(false);}
   })();});
@@ -63,7 +70,7 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
     importing?.abort();active?.controller.abort(new Error('Server closed'));
     let timer:ReturnType<typeof setTimeout>|undefined;
     try {await Promise.race([active?.task??Promise.resolve(),new Promise<void>(r=>{timer=setTimeout(r,6500);})]);}
-    finally {if(timer)clearTimeout(timer);await equity?.close();allowWrites=false;store?.close();resolveShutdown();}
+    finally {if(timer)clearTimeout(timer);await equity?.close();allowWrites=false;memory?.close();store?.close();resolveShutdown();}
   })();});
 
   async function handle(req:IncomingMessage,res:ServerResponse) {
@@ -72,6 +79,27 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
     if(req.method==='POST'&&(req.headers['x-ledgerscout-client']!=='web'||!/^application\/json(?:;|$)/.test(req.headers['content-type']??'')))throw new HttpError(403,'缺少本地客户端请求标记');
     if(!initialized||!store||initError)throw new HttpError(503,initError||'本地历史记录正在准备，请稍后重试。');
     const db=store,url=new URL(req.url??'/','http://127.0.0.1');
+    if(url.pathname==='/api/memory'||url.pathname==='/api/memory/recall'){
+      if(!memory)throw new HttpError(503,'研究记忆暂时不可用，请检查本地存储目录。');
+      try {
+        if(url.pathname==='/api/memory/recall'){
+          if(req.method!=='POST')throw new HttpError(405,'请用本地客户端提交预览问题。');
+          const {q,options}=previewQuery((await readBody(req,26000)).body);
+          return send(res,200,clean({matches:memory.recall(q,options)}));
+        }
+        if(req.method==='POST')memory.apply((await readBody(req)).body);
+        else if(req.method!=='GET')throw new HttpError(405,'不支持此操作');
+        return send(res,200,memory.state());
+      } catch(error) {
+        if(error instanceof HttpError)throw error;
+        switch(error instanceof Error?error.message:''){
+          case 'INVALID_MEMORY':throw new HttpError(400,'请检查内容、标签、日期及敏感字段。');
+          case 'STALE_MEMORY':throw new HttpError(409,'这条记忆已更新，请刷新后再试。');
+          case 'MEMORY_NOT_FOUND':throw new HttpError(404,'未找到这条记忆。');
+          default:throw new HttpError(503,'研究记忆暂时无法读写，请检查本地存储目录。');
+        }
+      }
+    }
     if(url.pathname.startsWith('/api/equity/')){
       if(!equity||equityError)throw new HttpError(503,equityError||'美股服务尚未就绪');
       const path=url.pathname.slice('/api/equity'.length);
@@ -198,6 +226,8 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
       const safe=(text:string)=>String(redact(text,secretValues));
       const questionText=resume?'恢复上一次运行':safe(String(question).trim());
       const accepted=db.accept({kind,...(sessionId?{sessionId:String(sessionId)}:{}),title:questionText.slice(0,100),question:questionText,date:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),...(resume?{resumeOf:String(resumeRunId)}:{})});
+      const source:MemorySource={domain:kind,id:accepted.sessionId,runId:accepted.jobId,label:'会话问题'};
+      if(!resume)memory?.capture(source,questionText);
       const controller=new AbortController(),running={id:accepted.jobId,controller,task:undefined as Promise<void>|undefined};active=running;
       send(res,202,accepted);
       running.task=(async()=>{
@@ -207,12 +237,15 @@ export function createWebServer(options: {config?:()=>Config;run?:typeof runAgen
             try{if(typeof event.runId==='string')db.bindRun(accepted.jobId,event.runId);db.progress(accepted.jobId,{type:event.type,...(typeof event.name==='string'?{name:safe(event.name).slice(0,100)}:{})});}
             catch(error){controller.abort(new Error('Durable Web recording failed'));throw error;}
           };
-          const common={input:resume?'':String(question).trim(),sessionId:accepted.sessionId,...(resume?{resumeRunId:String(resumeRunId)}:{}),outputDirectory:base,signal:controller.signal,secrets:secretValues,onEvent};
+          const injected=kind==='research'?options.runResearch:options.run||direct;
+          const transport:RequestModel=options.request??(injected?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config));
+          const request=memory&&!resume&&!direct?memory.wrap(transport,source,questionText):transport;
+          const common={request,input:resume?'':String(question).trim(),sessionId:accepted.sessionId,...(resume?{resumeRunId:String(resumeRunId)}:{}),outputDirectory:base,signal:controller.signal,secrets:secretValues,onEvent};
           await dispatchTask<void>(kind,{research:async()=>{
-            const result=await(options.runResearch??runResearch)({...common,...(depth?{depth}:{}),...(web?{web}:{}),webReader:researchWeb(options.search??{},secretValues),...(materials?{texts:materials}:{}),request:options.runResearch?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
+            const result=await(options.runResearch??runResearch)({...common,...(depth?{depth}:{}),...(web?{web}:{}),webReader:researchWeb(options.search??{},secretValues),...(materials?{texts:materials}:{})});
             if(allowWrites)db.finishResearch(accepted.jobId,redact(result,secretValues) as ResearchResult);
           },ethereum:async()=>{
-            const result=await(options.run??runAgent)({...common,fastBalance:!options.run||!capabilities.configured.deepseek,config:config.chain,request:options.run||direct?async()=>{throw Error('Injected runner must provide its own model');}:createDeepSeekRequest(config)});
+            const result=await(options.run??runAgent)({...common,fastBalance:!options.run||!capabilities.configured.deepseek,config:config.chain});
             if(allowWrites)db.finish(accepted.jobId,redact(result,secretValues) as RunResult);
           }});
         } catch {

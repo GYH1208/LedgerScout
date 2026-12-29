@@ -173,3 +173,40 @@ test('whitespace-tolerant citation validation stores the canonical original exce
  const parsed=buildDocument({id:'d_whitespace',symbol:'MSFT',cik:'0000789019',sourceKind:'issuer',url:'https://www.microsoft.com/product',html:'<p>AI paid adoption remains early.</p>'});const c=parsed.chunks[0]!;
  const values=validateCitations([{chunkId:c.id,quote:'AI  paid adoption remains early.'}],new Map([[c.id,c]]));assert.equal(values[0]!.quote,c.text);
 });
+
+test('discovery budgets persist before model dispatch and cannot be enlarged on recovery',()=>fixture(async store=>{
+  const parent=job();
+  store.saveJob(parent);
+  const limits={maxInputTokens:6100,maxContextBytes:12500};
+  const messages=[{role:'user' as const,content:'What changed?'}];
+  const budget=new DiscoveryBudget(parent,()=>store.saveJob(parent));
+  try {
+    await budget.model(messages,Object.assign(async()=>{
+      assert.deepEqual(store.job(parent.id)!.inputBudget,limits);
+      return {content:'{}'};
+    },limits));
+  } finally {budget.close();}
+  assert.throws(()=>store.saveJob({...parent,inputBudget:undefined}));
+  assert.throws(()=>store.saveJob({...parent,inputBudget:{...limits,maxInputTokens:6500}}));
+  store.saveJob({...parent,status:'failed',resumable:true});
+  const child={...parent,id:'dj_child',resumeOf:parent.id};
+  assert.throws(()=>store.claimResume(parent.id,{...child,inputBudget:undefined}));
+  store.claimResume(parent.id,child);
+  const next=new DiscoveryBudget(child,()=>store.saveJob(child));
+  try {
+    await next.model(messages,async r=>{
+      assert.deepEqual(r.inputBudget,limits);
+      return {content:'{}'};
+    });
+  } finally {next.close();}
+}));
+test('observation keeps its existing large offline evidence window unless configured lower',async()=>{
+  const input={...job(),kind:'explore' as const};
+  const budget=new DiscoveryBudget(input,()=>{});
+  const messages=[{role:'user' as const,content:'文'.repeat(12000)}];
+  try{
+    await budget.model(messages,async()=>({content:'{}'}));
+    await assert.rejects(budget.model(messages,Object.assign(async()=>({content:'{}'}),{maxInputTokens:32000})));
+    assert.equal(input.counts.modelRequests,1);
+  } finally {budget.close();}
+});

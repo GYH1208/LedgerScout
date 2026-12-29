@@ -1,5 +1,7 @@
 import type { ChatMessage } from '../types.js';
-import { object, recentTurnLimit, type Evidence, type ResearchResult } from './contracts.js';
+import { historyText, summarizeConversation, validConversationSummary } from '../conversation.js';
+import { object, recentTurnLimit, type Evidence, type ResearchResult, type ResearchSummary, type Source } from './contracts.js';
+import { hashText } from './evidence.js';
 import type { ResearchStore } from './store.js';
 
 function take(points: string[], bytes: number) {
@@ -36,32 +38,55 @@ function excerpt(text: string, cap: number, query?: string) {
     after + (index + after.length < text.length ? '[…]' : '');
 }
 
-function turnContext(run: ResearchResult, latest: boolean) {
+function turnContext(run: ResearchResult, latest: boolean, secrets: string[]) {
   const cited = new Set(run.citedEvidenceIds);
   const fragments = run.sources.flatMap(({ id }) =>
     run.evidence.filter((e) => e.sourceId === id && !e.calculation)
       .flatMap((e, i) => cited.has(e.id) ? [{ sourceId: id, fragment: i + 1 }] : []),
   );
   return {
-    goal: excerpt(run.task.goal, latest ? 400 : 150),
-    answer: excerpt(run.answer, latest ? 1400 : 350),
+    goal: excerpt(historyText(run.task.goal, secrets), latest ? 400 : 150),
+    answer: excerpt(historyText(run.answer, secrets), latest ? 1400 : 350),
     status: run.task.status,
     fragments: fragments.slice(0, latest ? 6 : 2),
   };
 }
 
-export async function recentContext(store: ResearchStore, previous: ResearchResult) {
+const scope = (sessionId: string, sources: Source[]) => hashText(JSON.stringify([sessionId, sources]));
+
+export function validHistory(summary: ResearchSummary | undefined, sessionId: string, sources: Source[]) {
+  return summary === undefined || (object(summary) && summary.version === 1 && Object.keys(summary).length === 4 &&
+    sources.length > 0 && summary.scope === scope(sessionId, sources) && validConversationSummary(summary));
+}
+
+export function summaryView(summary?: ResearchSummary) {
+  return summary && { goals: summary.goals, openItems: summary.openItems };
+}
+
+export async function recentContext(store: ResearchStore, previous: ResearchResult, secrets: string[]) {
   const ids = [previous.runId];
   const earlierTurns = [];
-  for (const id of (previous.recentResearch ?? []).slice(0, recentTurnLimit - 1)) {
+  const older = [];
+  for (const id of previous.recentResearch ?? []) {
     // Older summaries are optional hints, never sources. Reopen within this
     // session and require identical grants and immutable material identities.
     const run = await store.loadSummary(id).catch(() => undefined);
     if (!run || JSON.stringify(run.sources) !== JSON.stringify(previous.sources)) continue;
-    ids.push(id);
-    earlierTurns.push(turnContext(run, false));
+    if (ids.length < recentTurnLimit) {
+      ids.push(id);
+      earlierTurns.push(turnContext(run, false, secrets));
+    } else {
+      older.push({
+        goal: run.task.goal,
+        completed: run.task.status === 'completed',
+        gaps: (run.task.assessment?.gaps ?? run.warnings).map(g => g.replace(/^未完成：/, '')),
+      });
+    }
   }
-  return { ids, context: { ...turnContext(previous, true), earlierTurns } };
+  const summary = summarizeConversation(older, secrets, previous.conversationSummary);
+  const conversationSummary = summary &&
+    { version: 1 as const, scope: scope(previous.sessionId, previous.sources), ...summary };
+  return { ids, conversationSummary, context: { ...turnContext(previous, true, secrets), earlierTurns } };
 }
 
 // Optional hints yield space to the current goal and actual evidence first.
@@ -87,8 +112,9 @@ export function shorterHistory(messages: ChatMessage[]) {
       ? previous.earlierTurns.slice(0, recentTurnLimit - 1).filter(object).map(shortened) : [],
   };
   const replace = (previousResearch: unknown) =>
-    messages.map((m) => m === user ? { ...user, content: JSON.stringify({ ...input, previousResearch }) } : m);
-  return { context, reduced: replace(context), omitted: replace(undefined) };
+    messages.map((m) => m === user ? { ...user, content: JSON.stringify({ ...input, conversationSummary: undefined, previousResearch }) } : m);
+  return { context, recentOnly: input.conversationSummary ? replace(previous) : undefined,
+    reduced: replace(context), omitted: replace(undefined) };
 }
 
 function visibleText(e: Evidence) {
@@ -179,6 +205,7 @@ export function rollingView(messages: ChatMessage[], rows: Evidence[], cap: numb
   const input = {
     ...info,
     previousResearch: undefined,
+    conversationSummary: undefined,
     sourceIndex: sources,
     readNotes: notes,
     ...(matches.length

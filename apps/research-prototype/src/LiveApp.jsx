@@ -14,6 +14,7 @@ import { ActivePlan, ResearchDepth } from "./ResearchDepth.jsx";
 import { ResearchMaterials, encodeUpload } from "./ResearchMaterials.jsx";
 import { ResearchResult, ResearchEvidence } from "./ResearchResult.jsx";
 import { SessionBrowser } from "./SessionBrowser.jsx";
+import { MemoryEntry } from "./MemoryEntry.jsx";
 import { WebSources } from "./WebSources.jsx";
 import { useLiveHistory } from "./useLiveHistory.js";
 import { startRun, cancelRun, getEvidence, getResearchEvidence } from "./live-api.js";
@@ -491,6 +492,10 @@ export function LiveApp({ onEquity, onDiscover, initialKind="ethereum" }) {
       </button>
       <SessionBrowser {...{ history, active, choose, notify }} />
       <div className="sidebar-bottom">
+        <MemoryEntry getContext={() => ({
+          domain: kind, id: active, label: session?.title,
+          question: question.trim() || turns.at(-1)?.question || "",
+        })} />
         <p className="live-mode-label">
           真实数据 · {state.model ?? "DeepSeek"}
         </p>

@@ -3,6 +3,7 @@ import type { Sheet } from './amount.js';
 import type { RunStatus, ChatMessage } from '../types.js';
 import type { RunResult } from '../runtime.js';
 import type { BudgetLimits } from '../limits.js';
+import type { ConversationSummary } from '../conversation.js';
 export type { BudgetLimits } from '../limits.js';
 export type TaskKind = 'research' | 'ethereum';
 export const fileKinds = ['txt', 'markdown', 'pdf', 'docx', 'csv', 'xlsx'] as const;
@@ -89,6 +90,7 @@ export type ResearchDraft =
   | { claims: ResearchClaim[]; gaps: string[] }
   | { answer: string; evidenceIds: string[]; gaps: string[] };
 export const recentTurnLimit = 3;
+export type ResearchSummary = ConversationSummary & { version: 1; scope: string };
 export type ResearchResult = {
   version: 1;
   kind: 'research';
@@ -98,6 +100,7 @@ export type ResearchResult = {
   answer: string;
   claims?: ResearchClaim[];
   recentResearch?: string[];
+  conversationSummary?: ResearchSummary;
   citedEvidenceIds: string[];
   sources: Source[];
   evidence: Evidence[];
@@ -114,6 +117,7 @@ export type ResearchCheckpoint = {
   runId: string;
   lineage: string[];
   recentResearch?: string[];
+  conversationSummary?: ResearchSummary;
   task: Task;
   sources: Source[];
   evidence: Evidence[];

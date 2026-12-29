@@ -1,3 +1,5 @@
+import type {MemoryService} from './memory-service.js';
+import type {MemorySource} from './memory-store.js';
 import {observationRoutes,projection} from './observation-routes.js';
 import {runObservation} from './observation-runtime.js';
 import {researchWeb} from './research-web.js';
@@ -13,13 +15,13 @@ import {validateOfficialSource} from '../../equity-data/src/official-sources.js'
 import {salesforceTranscriptSources} from '../../equity-data/src/earnings-transcripts.js';
 import {EquityStore} from './equity-store.js';
 import {DiscoveryStore} from './discovery-store.js';
-import {newDiscoveryJob,runDiscoveryTask,validateCitations,discoveryCode} from './discovery-runtime.js';
+import {discoveryWindow,newDiscoveryJob,runDiscoveryTask,validateCitations,discoveryCode} from './discovery-runtime.js';
 import {refreshDiscoverySources} from './discovery-acquisition.js';
 import {compareSnapshots,validateThesis} from './discovery-theses.js';
 import {providerSecrets} from './provider-secrets.js';
 
 export class DiscoveryHttpError extends Error{constructor(readonly status:number,message:string){super(message);}}
-type Options={directory:string;search?:SearchOptions;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean;secrets?:()=>string[]};
+type Options={memory?:MemoryService;directory:string;search?:SearchOptions;equity:EquityStore;config?:()=>EquityConfig;request?:RequestModel;fetch?:typeof fetch;modelConfig?:typeof loadRuntimeConfig;externalBusy?:()=>boolean;secrets?:()=>string[]};
 function fail(status:number,message:string):never{throw new DiscoveryHttpError(status,message);}
 const only=(body:Record<string,unknown>,keys:string[])=>{if(Object.keys(body).some(k=>!keys.includes(k)))fail(400,'不支持的发现请求字段');};
 const symbols=(value:unknown,max:number):string[]=>{
@@ -53,7 +55,7 @@ export function createDiscoveryService(options:Options){
     catch{return{fmp:false,sec:false,deepseek,alphaVantage:false};}
   };
   function canResume(job:DiscoveryJob):boolean{return (!job.input.explore||store.observations.get(job.input.explore.observationId)?.version===job.input.explore.expectedVersion)&&['failed','cancelled','interrupted'].includes(job.status)&&!job.resumedBy&&job.counts.modelRequests<15&&job.counts.toolCalls<12&&job.counts.dataHttpRequests<32&&job.counts.elapsedMs+job.reservedMs<300000;}
-  const observations=observationRoutes({store,equity,search:options.search,safe,fail,symbols,freeze,start,canResume,ready:()=>configured().deepseek});
+  const observations=observationRoutes({store,equity,memory:options.memory,search:options.search,safe,fail,symbols,freeze,start,canResume,ready:()=>configured().deepseek});
   function attachCoverage(job:DiscoveryJob){
     const refreshes=store.jobs({companiesOnly:true}).filter(j=>j.kind==='refresh');
     for(const member of job.input.members){
@@ -63,6 +65,10 @@ export function createDiscoveryService(options:Options){
       if(!checks.length)job.gaps.push(`${member.symbol}：当前目录配置尚无可追溯的来源检查记录；缓存正文不代表完整或最新披露。`);
       for(const c of checks)if(['partial','unavailable','not-checked'].includes(c.status))job.gaps.push(`${member.symbol} / ${c.sourceId}：${c.reason??'本轮来源覆盖不完整。'}`);
     }
+  }
+  function rememberThesis(thesis:ReturnType<DiscoveryStore['confirmThesis']>){
+    options.memory?.capture({domain:'discovery',id:thesis.id,runId:thesis.sourceJobId,label:'确认的研究观点'},
+      '',{kind:'judgment',text:thesis.statement,tags:thesis.symbols.slice(0,8)});
   }
   function start(job:DiscoveryJob,alreadyStored=false,protectedValues?:string[]){
     if(active)fail(409,'已有发现任务执行中');
@@ -75,6 +81,18 @@ export function createDiscoveryService(options:Options){
       if(privateValues&&!isDeepStrictEqual(job,redact(job,privateValues)))fail(400,'原材料含敏感字段，请移除后再提交');
       persist(job);
     }
+    const source:MemorySource=job.input.explore
+      ?{domain:'observation',id:job.input.explore.observationId,runId:job.id,label:'观察问题'}
+      :{domain:'discovery',id:job.input.thesisId??job.id,runId:job.id,label:'扫描问题'};
+    if(!alreadyStored&&job.kind==='scan')options.memory?.capture(source,job.input.question,{tags:job.symbols.slice(0,8)});
+    function transport(){
+      let request=options.request;
+      if(!request){
+        const model=modelConfig();
+        request=createDeepSeekRequest({...model,...discoveryWindow(job.kind,model)});
+      }
+      return options.memory&&!alreadyStored?options.memory.wrap(request,source,job.input.question,job.symbols):request;
+    }
     const controller=new AbortController(),item={job,controller,task:Promise.resolve()};active=item;
     item.task=Promise.resolve().then(async()=>{
       if(job.kind==='refresh')await refreshDiscoverySources({job,store,equity,config:config(),fetch:options.fetch,signal:controller.signal,secrets:secrets(),save:()=>store.saveJob(safe(job))});
@@ -83,7 +101,7 @@ export function createDiscoveryService(options:Options){
         // A restart can fall between persisting the final brief and the terminal status.
         const request:RequestModel=job.explore?.stage==='done'
           ?async()=>{throw Error('INVALID_STAGE');}
-          :options.request??createDeepSeekRequest(modelConfig());
+          :transport();
         await runObservation({
           job,signal:controller.signal,secrets:privateValues!,save:persist,
           request,reader:researchWeb(options.search??{},privateValues!),
@@ -103,7 +121,7 @@ export function createDiscoveryService(options:Options){
       else await runDiscoveryTask({job,documents:async()=>{
         const ids=job.input.companies.flatMap(c=>c.documentIds),out:DiscoveryDocument[]=[];
         for(const id of ids){const doc=await store.document(id);if(!doc)throw Error('DOCUMENT_UNAVAILABLE');out.push(doc);}return out;
-      },request:options.request??createDeepSeekRequest(modelConfig()),signal:controller.signal,secrets:secrets(),save:j=>store.saveJob(safe(j)),...(job.kind==='review'?{thesis:store.thesis(job.input.thesisId!,job.input.thesisVersion),onProposal:(p:Parameters<DiscoveryStore['saveProposal']>[0])=>store.saveProposal(safe(p))}:{})});
+      },request:transport(),signal:controller.signal,secrets:secrets(),save:j=>store.saveJob(safe(j)),...(job.kind==='review'?{thesis:store.thesis(job.input.thesisId!,job.input.thesisVersion),onProposal:(p:Parameters<DiscoveryStore['saveProposal']>[0])=>store.saveProposal(safe(p))}:{})});
     }).catch(error=>{
       job.status=controller.signal.aborted?'cancelled':'failed';job.error=discoveryCode(error);job.gaps.push('本轮未完成，现有证据和进度已保留。');job.resumable=canResume(job);persist(job);
     }).finally(()=>{if(active===item)active=undefined;});
@@ -224,7 +242,9 @@ export function createDiscoveryService(options:Options){
       const companies=source.input.companies.filter(c=>input.symbols.includes(c.symbol));await validateInputReferences(input,companies);
       const requiredGaps=[...new Set([...source.gaps,...opp.gaps])];
       if(requiredGaps.some(g=>!input.gaps.includes(g))&&!input.gapResolutionReason)fail(400,'解除本轮证据缺口需要填写判断理由');
-      return{status:200,value:safe(store.confirmThesis(input,Number(body.expectedVersion),companies))};
+      const thesis=store.confirmThesis(input,Number(body.expectedVersion),companies);
+      rememberThesis(thesis);
+      return{status:200,value:safe(thesis)};
     }
     if(path==='/review'){
       only(body,['thesisId','version']);const t=typeof body.thesisId==='string'?store.thesis(body.thesisId,body.version===undefined?undefined:Number(body.version)):undefined;if(!t)fail(404,'未找到待复核观点');
@@ -240,7 +260,9 @@ export function createDiscoveryService(options:Options){
       only(body,['decision','expectedVersion','edited']);if(!['accept','reject'].includes(String(body.decision)))fail(400,'请明确接受或拒绝复核建议');const p=store.proposal(proposalMatch[1]!);if(!p)fail(404,'未找到复核建议');
       const edited=body.edited===undefined?undefined:validateThesis(body.edited);
       if(body.decision==='accept'){const draft=edited??p.draft;if(draft.theme!==p.draft.theme||draft.sourceJobId!==p.draft.sourceJobId||draft.symbols.some(s=>!p.companies.some(c=>c.symbol===s)))fail(400,'复核不能改变原研究目标或来源');await validateInputReferences(draft,p.companies);}
-      return{status:200,value:safe({thesis:store.resolveProposal(p.id,body.decision as 'accept'|'reject',edited,Number(body.expectedVersion)),decision:body.decision})};
+      const thesis=store.resolveProposal(p.id,body.decision as 'accept'|'reject',edited,Number(body.expectedVersion));
+      if(body.decision==='accept'&&thesis)rememberThesis(thesis);
+      return{status:200,value:safe({thesis,decision:body.decision})};
     }
     if(path==='/resume'){
       only(body,['jobId']);const parent=typeof body.jobId==='string'?store.job(body.jobId):undefined;if(!parent||!canResume(parent))fail(409,'该任务不可恢复或原预算已用尽');

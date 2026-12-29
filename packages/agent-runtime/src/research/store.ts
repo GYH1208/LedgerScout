@@ -2,6 +2,7 @@ import { mkdir, lstat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { atomicText } from '../atomic-file.js';
+import { inputBudget, validModelBudget } from '../limits.js';
 import { ceilings, modes } from './planning.js';
 import {
   fileKinds,
@@ -21,6 +22,7 @@ import { validGrant, validHits } from './web-tools.js';
 import { calculateTable, validSheets } from './table-tools.js';
 import { replayAnalysis, operation } from './analysis.js';
 import { reportFields } from './report.js';
+import { summaryView, validHistory } from './context.js';
 const unavailable = () => Error('Invalid or unavailable research snapshot');
 export function validateMaterials(sources: Source[], evidence: Evidence[], sessionId: string): void {
   if (
@@ -181,6 +183,7 @@ export function validateResearchResult(value: unknown): ResearchResult {
   validateLimits(task);
   validateMaterials(value.sources, value.evidence, value.sessionId);
   validateGrants(task, value.sources);
+  if (!validHistory(value.conversationSummary, value.sessionId, value.sources)) throw unavailable();
   validateUsage(value.tokenUsage, task.budget.models);
   return value as ResearchResult;
 }
@@ -204,7 +207,7 @@ function validateLimits(task: ResearchCheckpoint['task']) {
     if (!integer(n) || n < 1 || n > ceiling) throw unavailable();
   }
   if (
-    task.limits.reservedOutputTokens >= task.limits.maxContextTokens ||
+    !validModelBudget(task.limits) ||
     task.budget.models > task.limits.maxModelRequests ||
     task.budget.tools > task.limits.maxToolCalls ||
     task.budget.http > task.limits.maxHttpRequests
@@ -362,6 +365,14 @@ export class ResearchStore {
     validateLimits(cp.task);
     validateMaterials(cp.sources, cp.evidence, this.sessionId);
     validateGrants(cp.task, cp.sources);
+    if (!validHistory(cp.conversationSummary, this.sessionId, cp.sources)) throw unavailable();
+    if (cp.conversationSummary) {
+      const user = cp.messages.find(m => m.role === 'user');
+      if (!user || JSON.stringify(JSON.parse(user.content).conversationSummary) !== JSON.stringify(summaryView(cp.conversationSummary)))
+        throw unavailable();
+    }
+    if (cp.terminalResult && JSON.stringify(cp.terminalResult.conversationSummary) !== JSON.stringify(cp.conversationSummary))
+      throw unavailable();
     validateUsage(cp.tokenUsage, cp.task.budget.models);
     let child = cp;
     for (let i = cp.lineage.length - 2; i >= 0; i--) {
@@ -398,6 +409,7 @@ export class ResearchStore {
         JSON.stringify(parent.task.web)!==JSON.stringify(child.task.web) ||
         (parent.webHits!==undefined&&JSON.stringify(parent.webHits)!==JSON.stringify(child.webHits)) ||
         JSON.stringify(parent.recentResearch) !== JSON.stringify(cp.recentResearch) ||
+        JSON.stringify(parent.conversationSummary) !== JSON.stringify(cp.conversationSummary) ||
         JSON.stringify(parent.capabilityVersions) !== JSON.stringify(cp.capabilityVersions) ||
         parent.task.goal !== cp.task.goal
       )
@@ -408,6 +420,8 @@ export class ResearchStore {
         throw unavailable();
       for (const k of Object.keys(ceilings(parent.task.depth)) as (keyof typeof parent.task.limits)[])
         if (child.task.limits[k] > parent.task.limits[k]) throw unavailable();
+      if (inputBudget(child.task.limits).maxInputTokens > inputBudget(parent.task.limits).maxInputTokens)
+        throw unavailable();
       for (const k of [
         'inputTokens',
         'outputTokens',

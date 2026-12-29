@@ -71,9 +71,7 @@ export function createResearchRunner(
         fail(422, '证券身份未通过核验');
       if (!id) throw Error('Snapshot missing');
       const requested = new Set(job.question.match(/q_[A-Za-z0-9_-]+/g) ?? []);
-      const prior = historical && store.session(job.sessionId)?.turns.reverse().find(turn =>
-        turn.id !== job.id && turn.symbol === job.symbol && turn.queries.some(q => q.queryId === id) &&
-        [...requested].every(ref => turn.queries.some(q => q.queryId === ref)));
+      const prior = historical && !recovery ? store.conversation(job, historical, requested, secrets()) : undefined;
       const savedOnly = Boolean((historical || recovery) && (requested.size || /只复用|仅复用|不刷新|仅用缓存|只用缓存|离线/.test(job.question)));
       if (!recovery)
         job.queries = historical
@@ -234,7 +232,10 @@ export function createResearchRunner(
         return original;
       }
       job.counts.elapsedMs = initialElapsed + Math.ceil(performance.now() - startTime);
-      const request = options.request ?? createDeepSeekRequest(modelConfig());
+      const transportRequest = options.request ?? createDeepSeekRequest(modelConfig());
+      const request = options.memory && !recovery
+        ? options.memory.wrap(transportRequest, {domain:'us-equity',id:job.sessionId,runId:job.runId}, job.question, [job.symbol])
+        : transportRequest;
       runtimeStarted = true;
       const result = await runEquityResearch({
         job,
@@ -243,7 +244,7 @@ export function createResearchRunner(
         request,
         signal,
         checkpoint: recovery?.cp,
-        previousQuestion: prior?.question,
+        ...prior,
         ...(configured().sec && !savedOnly && !job.queries.some(q=>q.source==='AI application theme context') ? { readDisclosure } : {}),
         readSavedDisclosure: async (queryId) => {
           if (

@@ -274,6 +274,7 @@ for (const [depth, count] of [
       ],
       depth,
       outputDirectory,
+      limits: {maxContextTokens: 12000, reservedOutputTokens: 2000},
       request: paginate(reads),
     });
     assert.equal(reads.size, count);

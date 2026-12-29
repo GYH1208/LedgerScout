@@ -298,6 +298,7 @@ test('provider usage aggregates retries and leaves unreported attempts unknown',
   } finally { await h.close(); }
 });
 
+const compactLimits = {maxContextTokens: 26384, maxContextBytes: 24000};
 async function seedHistory(h: Awaited<ReturnType<typeof setup>>) {
   const first = await h.run(async () => ({ content: JSON.stringify({ kind: 'clarification', message: '请提供区块' }) }));
   const path = join(h.dir, first.sessionId, 'session.json');
@@ -313,6 +314,8 @@ test('large history is summarized once, keeps recent turns, and persists across 
     const seed = await seedHistory(h);
     const result = await h.run(async r => {
       if (++turn === 1) {
+        assert.equal(r.skipMemory, true);
+        assert.deepEqual(r.inputBudget, {maxInputTokens:10000, maxContextBytes:24000});
         assert.equal(r.tools.length, 0); assert.equal(r.finalOnly, true);
         assert.ok(r.messages.some(m => m.content.includes('旧问题0')));
         assert.ok(!r.messages.some(m => m.content.includes('旧问题5')));
@@ -321,7 +324,7 @@ test('large history is summarized once, keeps recent turns, and persists across 
       assert.ok(r.messages.some(m => m.role === 'assistant' && m.content.includes('区块范围未定')));
       assert.ok(r.messages.some(m => m.content.includes('旧问题5')));
       return { content: JSON.stringify({ kind: 'clarification', message: '请提供区块范围' }) };
-    }, { sessionId: seed.sessionId });
+    }, { sessionId: seed.sessionId, limits:compactLimits });
     assert.equal(result.status, 'awaiting_user'); assert.equal(result.counts.models, 2);
     assert.equal(result.tokenUsage.reportedRequests, 1); assert.equal(result.tokenUsage.unknownRequests, 1);
     const stored = JSON.parse(await readFile(seed.path, 'utf8'));
@@ -339,7 +342,7 @@ test('malformed summary falls back without poisoning stored summary or exhaustin
   const h = await setup(); let turn = 0;
   try {
     const seed = await seedHistory(h);
-    const result = await h.run(async () => ({ content: ++turn === 1 ? '{bad summary' : JSON.stringify({ kind: 'clarification', message: '请给区块' }) }), { sessionId: seed.sessionId });
+    const result = await h.run(async () => ({ content: ++turn === 1 ? '{bad summary' : JSON.stringify({ kind: 'clarification', message: '请给区块' }) }), { sessionId: seed.sessionId, limits:compactLimits });
     assert.equal(result.status, 'awaiting_user'); assert.equal(result.counts.models, 2);
     assert.ok(result.warnings.some((w: string) => w.includes('摘要')));
     const stored = JSON.parse(await readFile(seed.path, 'utf8'));
@@ -351,7 +354,7 @@ test('low request budget skips compaction and preserves capacity to execute the 
   const h = await setup(); let turn = 0;
   try {
     const seed = await seedHistory(h);
-    const result = await h.run(async r => ++turn === 1 ? toolCall() : draft(r), { sessionId: seed.sessionId, limits: { maxModelRequests: 2 } });
+    const result = await h.run(async r => ++turn === 1 ? toolCall() : draft(r), { sessionId: seed.sessionId, limits: { ...compactLimits, maxModelRequests: 2 } });
     assert.equal(result.status, 'completed'); assert.equal(result.counts.models, 2);
   } finally { await h.close(); }
 });
@@ -360,7 +363,7 @@ test('cancellation during summary does not replace history and writes a cancelle
   const h = await setup(); const ctl = new AbortController();
   try {
     const seed = await seedHistory(h);
-    const result = await h.run(async () => { ctl.abort(); return new Promise(() => {}); }, { sessionId: seed.sessionId, signal: ctl.signal });
+    const result = await h.run(async () => { ctl.abort(); return new Promise(() => {}); }, { sessionId: seed.sessionId, limits:compactLimits, signal: ctl.signal });
     assert.equal(result.status, 'cancelled'); assert.equal(result.counts.models, 1);
     const stored = JSON.parse(await readFile(seed.path, 'utf8'));
     assert.equal(stored.summary, undefined); assert.equal(stored.turns[0].user.slice(0, 4), '旧问题0');
@@ -391,7 +394,7 @@ test('a summary which leaves no space for the current request is rejected withou
   const h = await setup(); let turn = 0;
   try {
     const seed = await seedHistory(h);
-    const result = await h.run(async () => ({ content: ++turn === 1 ? JSON.stringify({ summary: '研'.repeat(1900) }) : JSON.stringify({ kind: 'clarification', message: '请提供区块' }) }), { sessionId: seed.sessionId });
+    const result = await h.run(async () => ({ content: ++turn === 1 ? JSON.stringify({ summary: '研'.repeat(1900) }) : JSON.stringify({ kind: 'clarification', message: '请提供区块' }) }), { sessionId: seed.sessionId, limits:compactLimits });
     assert.equal(result.status, 'awaiting_user'); assert.equal(result.counts.models, 2);
     const stored = JSON.parse(await readFile(seed.path, 'utf8'));
     assert.equal(stored.summary, undefined); assert.equal(stored.turns.length, 7);
@@ -417,7 +420,7 @@ test('an oversized persisted summary is omitted with a warning so future turns r
     const result = await h.run(async r => {
       assert.ok(!r.messages.some(m => m.content.includes('研'.repeat(2000))));
       return { content: '{"kind":"clarification","message":"请给区块"}' };
-    }, { sessionId: first.sessionId });
+    }, { sessionId: first.sessionId, limits:compactLimits });
     assert.equal(result.status, 'awaiting_user'); assert.equal(result.counts.models, 1);
     assert.ok(result.warnings.some((w: string) => w.includes('摘要')));
     assert.equal(JSON.parse(await readFile(path, 'utf8')).summary.length, 2000);
@@ -431,7 +434,7 @@ test('summary timeout falls back once and shares the three-request task budget',
     const result = await h.run(async r => {
       if (++turn === 1) return new Promise(() => {});
       return turn === 2 ? toolCall() : draft(r);
-    }, { sessionId: seed.sessionId, limits: { maxModelRequests: 3, modelTimeoutMs: 100 } });
+    }, { sessionId: seed.sessionId, limits: { ...compactLimits, maxModelRequests: 3, modelTimeoutMs: 100 } });
     assert.equal(result.status, 'completed'); assert.equal(result.counts.models, 3);
     assert.equal(result.counts.tools, 1); assert.ok(result.warnings.some((w: string) => w.includes('摘要')));
     assert.equal(result.tokenUsage.unknownRequests, 3);
@@ -445,7 +448,7 @@ test('runtime uses local prompt counts for compaction decisions and records prov
     const result = await h.run(async r => {
       assert.ok(r.tools.length > 0); assert.ok(r.messages.some(m => m.content.includes('旧问题0')));
       return { content: '{"kind":"clarification","message":"请给区块"}' };
-    }, { sessionId: seed.sessionId, counter: async () => ({ tokens: 100, method: 'local_tokenizer', encoding: 'v41', revision: 'fixture' }) });
+    }, { sessionId: seed.sessionId, limits:compactLimits, counter: async () => ({ tokens: 100, method: 'local_tokenizer', encoding: 'v41', revision: 'fixture' }) });
     assert.equal(result.status, 'awaiting_user'); assert.equal(result.counts.models, 1);
     const events = (await readFile(join(result.directory, 'events.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
     const prepared = events.find(e => e.type === 'context_prepared');

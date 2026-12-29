@@ -230,14 +230,15 @@ export async function runObservation(options: ObservationOptions): Promise<Disco
     state = job.explore;
   if (!input || !state) throw Error('INVALID_OBSERVATION');
   const budget = new DiscoveryBudget(job, () => options.save(job), signal);
-  const request: RequestModel = async (r) => {
+  const request: RequestModel = Object.assign(async (r: Parameters<RequestModel>[0]) => {
     // Newly configured credentials must also stay private when an older job resumes.
     if (r.messages.some((m) => redact(m.content, secrets) !== m.content))
       throw Error('INVALID_PRIVATE_INPUT');
     const response = await options.request(r);
     if (redact(response.content, secrets) !== response.content) throw Error('INVALID_PRIVATE_OUTPUT');
     return response;
-  };
+  }, {maxInputTokens: options.request.maxInputTokens, maxContextBytes: options.request.maxContextBytes,
+      timeoutMs: options.request.timeoutMs, maxOutputTokens: options.request.maxOutputTokens});
   try {
     budget.check();
     if (

@@ -3,6 +3,8 @@ import { mkdirSync, existsSync } from 'node:fs';
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join, relative, isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { validModelBudget, type ModelBudget } from '../../agent-runtime/src/limits.js';
+import { summarizeConversation, summaryGoalLimit } from '../../agent-runtime/src/conversation.js';
 import { pinnedProfile } from './equity-profile.js';
 import { rebuildFinancials } from './equity-financials.js';
 import type { CompanySnapshot, MarketSnapshot, PriceSeries, SourceRef, ScreenFilter } from '../../equity-data/src/types.js';
@@ -20,6 +22,7 @@ export type EquityJob = {
 };
 export type EquityCheckpoint = {
   version:1;researchDomain:'us-equity';symbol:string;sessionId:string;runId:string;question:string;
+  modelBudget?:ModelBudget;previousQuestion?:string;
   counts:EquityCounts;tokenUsage:EquityUsage;queryIds:string[];messages:import('../../agent-runtime/src/types.js').ChatMessage[];
   refresh:boolean;reservedMs:number;closed:boolean;parentRunId?:string;
 };
@@ -155,6 +158,49 @@ export class EquityStore {
     }
     return selected;
   }
+
+  /** Read only the questions and gaps covered by this frozen grant. The UI's
+   * 20-turn cursor does not bound the lifetime of a company snapshot. */
+  conversation(job: EquityJob, authorized: EquityQuery[], requested: Set<string>, secrets: string[]) {
+    const primary = authorized.filter(q => q.source === 'company_snapshot');
+    if (primary.length !== 1 || primary[0]!.symbol !== job.symbol) return;
+    const grants = authorized.map(q => [q.queryId, q.source, q.symbol]);
+    // A disclosure or peer ID must belong to the same turn as the company
+    // snapshot. Never pool IDs from separate refreshes to find an old goal.
+    const rows = (order: 'ASC'|'DESC', count: number) => this.db.prepare(`
+      SELECT j.id, json_extract(j.body,'$.question') AS goal, json_extract(j.body,'$.status') AS status,
+        json_extract(j.body,'$.answer.dataGaps') AS gaps
+      FROM equity_jobs j
+      WHERE j.session_id=? AND j.rowid < (SELECT rowid FROM equity_jobs WHERE id=?)
+        AND json_extract(j.body,'$.sessionId')=j.session_id AND json_extract(j.body,'$.symbol')=?
+        AND json_extract(j.body,'$.researchDomain')='us-equity' AND json_extract(j.body,'$.status')!='loading'
+        AND json_extract(j.body,'$.queries[0].source')='company_snapshot'
+        AND json_extract(j.body,'$.queries[0].queryId')=?
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(j.body,'$.queries') q
+          WHERE json_array(json_extract(q.value,'$.queryId'),json_extract(q.value,'$.source'),json_extract(q.value,'$.symbol'))
+            NOT IN (SELECT value FROM json_each(?))
+        )
+        AND (SELECT COUNT(DISTINCT json_extract(q.value,'$.queryId')) FROM json_each(j.body,'$.queries') q
+          WHERE json_extract(q.value,'$.queryId') IN (SELECT value FROM json_each(?)))=?
+      ORDER BY j.created_at ${order},j.rowid ${order} LIMIT ?
+    `).all(job.sessionId, job.id, job.symbol, primary[0]!.queryId,
+      JSON.stringify(grants), JSON.stringify([...requested]), requested.size, count);
+    const recent = rows('DESC', summaryGoalLimit);
+    if (!recent.length) return;
+    if (recent.length === summaryGoalLimit) {
+      const first = rows('ASC', 1)[0];
+      if (first && first.id !== recent.at(-1)!.id) recent.push(first);
+    }
+    const previousQuestion = String(recent[0]!.goal);
+    const turns = recent.reverse().map(row => {
+      const gaps = row.gaps ? JSON.parse(String(row.gaps)) : [];
+      return { goal: String(row.goal), completed: row.status === 'completed',
+        gaps: Array.isArray(gaps) ? gaps.filter(g => typeof g === 'string') : [] };
+    });
+    return { previousQuestion, conversationSummary: summarizeConversation(turns, secrets) };
+  }
+
   accept(symbol:string,question:string,sessionId?:string,screenContext?:EquityJob['screenContext']):EquityJob {
     if(!validSymbol(symbol))throw Error('Invalid security symbol');
     if(typeof question!=='string'||!question.trim()||question.length>4000)throw Error('Question must have 1–4000 characters');
@@ -239,6 +285,8 @@ export class EquityStore {
     if(hash(String(row.body))!==row.hash)throw Error('Checkpoint hash changed');
     const cp=JSON.parse(String(row.body)) as EquityCheckpoint;
     if(cp.version!==1||cp.researchDomain!=='us-equity'||cp.runId!==runId||cp.closed)return;
+    if(cp.modelBudget!==undefined&&(!cp.modelBudget||!validModelBudget(cp.modelBudget)))return;
+    if(cp.previousQuestion!==undefined&&(typeof cp.previousQuestion!=='string'||Array.from(cp.previousQuestion).length>400))return;
     if(cp.parentRunId&&this.db.prepare('SELECT consumed_by FROM equity_checkpoints WHERE run_id=?').get(cp.parentRunId)?.consumed_by!==runId)return;
     return cp;
   }

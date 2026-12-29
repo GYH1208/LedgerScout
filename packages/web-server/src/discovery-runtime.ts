@@ -1,9 +1,9 @@
 import {randomUUID} from 'node:crypto';
 import {raceSignal,redact} from '@ledgerscout/chain-data';
 import {runPi} from '../../agent-runtime/src/engine/pi.js';
-import {defaultLimits} from '../../agent-runtime/src/limits.js';
+import {defaultLimits,inputSettings} from '../../agent-runtime/src/limits.js';
 import {fitContextAsync} from '../../agent-runtime/src/context.js';
-import type {ChatMessage,RequestModel} from '../../agent-runtime/src/types.js';
+import type {ChatMessage,InputBudget,RequestModel} from '../../agent-runtime/src/types.js';
 import {THEMES,type CompanyExtraction,type DiscoveryDocument,type DiscoveryInput,type DiscoveryJob,type EvidenceChunk,type EvidenceCitation,type Opportunity,type ResearchClaim,type ReviewProposal,type ThesisVersion} from '../../equity-data/src/discovery-types.js';
 import {compareSnapshots,evaluateConditions} from './discovery-theses.js';
 
@@ -14,6 +14,12 @@ export function newDiscoveryJob(kind:DiscoveryJob['kind'],input:DiscoveryInput):
 export function discoveryCode(error:unknown):string{
   const value=error instanceof Error?error.message:'';
   return /^(?:CANCELLED|MODEL_BUDGET|TOOL_BUDGET|HTTP_BUDGET|STAGE_DEADLINE|REQUEST_TIMEOUT|RESPONSE_SIZE|HTTP_ERROR|UPSTREAM_FAILURE|NETWORK_ERROR|RECORD_FAILED|SOURCE_[A-Z_]+|INVALID_[A-Z_]+|QUOTA_[A-Z_]+|RATE_LIMIT|PERMISSION_DENIED|FILING_[A-Z_]+|DOCUMENT_[A-Z_]+|NO_[A-Z_]+)$/.test(value)?value:'EVIDENCE_UNAVAILABLE';
+}
+// Observation readers see the supplied passages and their sentence boundaries.
+// Preserve their larger default window while honoring explicit deployment limits.
+export function discoveryWindow(kind:DiscoveryJob['kind'],config:Partial<InputBudget>) {
+  return inputSettings({maxInputTokens:config.maxInputTokens??(kind==='explore'?64000:undefined),
+    maxContextBytes:config.maxContextBytes});
 }
 /** Counts are durably reserved before dispatch; all stage contexts share this object. */
 export class DiscoveryBudget{
@@ -29,15 +35,20 @@ export class DiscoveryBudget{
   async http(reserveMs=15000){this.check();if(this.job.counts.dataHttpRequests>=32)throw Error('HTTP_BUDGET');this.job.counts.dataHttpRequests++;this.job.reservedMs=reserveMs;await this.save();this.check();}
   async settleHttp(){this.job.reservedMs=0;await this.save();}
   async tool(){this.check();if(this.job.counts.toolCalls>=12)throw Error('TOOL_BUDGET');this.job.counts.toolCalls++;await this.save();this.check();}
-  async model(messages:ChatMessage[],request:RequestModel):Promise<unknown>{
+  async model(messages:ChatMessage[],request:RequestModel,skipMemory=false):Promise<unknown>{
     this.check();if(this.job.counts.modelRequests>=15)throw Error('MODEL_BUDGET');
-    const explore=this.job.kind==='explore';
-    const fitted=await fitContextAsync(messages,explore?64000:24000,{tools:[],maxTokens:explore?64000:10000,signal:this.signal});
+    const configured=discoveryWindow(this.job.kind,request);
+    const legacy=this.job.kind==='explore'?{maxInputTokens:64000,maxContextBytes:64000}:{maxInputTokens:10000,maxContextBytes:24000};
+    const saved=this.job.inputBudget??(this.job.resumeOf?legacy:configured);
+    const inputBudget=inputSettings({maxInputTokens:Math.min(saved.maxInputTokens,configured.maxInputTokens),
+      maxContextBytes:Math.min(saved.maxContextBytes,configured.maxContextBytes)});
+    this.job.inputBudget=inputBudget;
+    const fitted=await fitContextAsync(messages,inputBudget.maxContextBytes,{tools:[],maxTokens:inputBudget.maxInputTokens,signal:this.signal});
     this.job.counts.modelRequests++;this.job.tokenUsage.unknownRequests++;
     this.job.reservedMs=request.timeoutMs ?? defaultLimits.modelTimeoutMs;await this.save();this.check();
     const signal=AbortSignal.any([this.signal,AbortSignal.timeout(this.job.reservedMs)]);
     const result=await runPi({messages:fitted.messages,tools:[],maxRequests:1,signal,request:async r=>{
-      const reply=await raceSignal(request({...r,signal,jsonObject:true}),signal);signal.throwIfAborted();
+      const reply=await raceSignal(request({...r,signal,jsonObject:true,inputBudget,skipMemory}),signal);signal.throwIfAborted();
       if(reply.usage){this.job.tokenUsage.inputTokens+=reply.usage.inputTokens;this.job.tokenUsage.outputTokens+=reply.usage.outputTokens;this.job.tokenUsage.totalTokens+=reply.usage.totalTokens;this.job.tokenUsage.unknownRequests--;}
       this.job.reservedMs=0;await this.save();
       if(reply.truncated)throw Error('INVALID_MODEL_TRUNCATED');
@@ -120,7 +131,7 @@ export async function runDiscoveryTask(options:Options):Promise<DiscoveryJob>{
         if(!source.length){job.gaps.push(`${company.symbol}：缺少可定位的正文证据。`);continue;}
         const prompt=`证券${company.symbol}；分类${JSON.stringify(job.input.members.find(m=>m.symbol===company.symbol)?.themes??[])}；问题${job.input.question.slice(0,800)}；财务背景（总公司数据不能归为AI产品）：${JSON.stringify(Object.fromEntries(Object.entries(company.snapshot.metrics).slice(0,5).map(([field,m])=>[field,{value:m.value,unit:m.unit,period:m.period,definition:m.definition.slice(0,120)}])))}。最多2条支持和1条反对，text不超过120字、quote不超过180字符，gaps最多4项。返回{claims:[{text,kind:"issuer-claim"或"analysis",scope:"company"或"segment"或"ai-product"或"unknown",citations:[{chunkId,quote}]}],opposing:同结构数组,gaps:字符串数组}。不根据目录标签假定受益。原文片段${JSON.stringify(source.map(c=>({chunkId:c.id,sourceKind:docs.find(d=>d.id===c.documentId)?.sourceKind,publishedAt:docs.find(d=>d.id===c.documentId)?.publishedAt,text:c.text.slice(0,1200)})))}`;
         try{
-          const raw=await budget.model(safe([{role:'system',content:commonPrompt},{role:'user',content:prompt}]),options.request) as any;
+          const raw=await budget.model(safe([{role:'system',content:commonPrompt},{role:'user',content:prompt}]),options.request,true) as any;
           const localChunks=new Map(source.map(c=>[c.id,c]));
           const extract:CompanyExtraction={symbol:company.symbol,themes:job.input.members.find(m=>m.symbol===company.symbol)?.themes??[],claims:claims(raw?.claims,localChunks,job.gaps),opposing:claims(raw?.opposing,localChunks,job.gaps),gaps:strings(raw?.gaps)};
           if(!extract.claims.length)extract.gaps.push('未提取到带有效原文的AI应用进展。');
