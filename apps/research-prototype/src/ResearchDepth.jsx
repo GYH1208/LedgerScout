@@ -67,16 +67,7 @@ export function ResearchPlan({ task }) {
   const progress = task.progress;
   return (
     <details className="research-plan">
-      <summary>
-        {mode.name}
-        {progress && (
-          <>
-            {' '}
-            · 已读 {progress.read}/{progress.total} 个片段
-            {progress.computed > 0 && <> · {progress.computed} 次分析</>}
-          </>
-        )}
-      </summary>
+      <summary>{mode.name} · 步骤与用量</summary>
       <p>
         工具调用 {task.budget.tools}/{task.limits.maxToolCalls} · 模型请求 {task.budget.models}/
         {task.limits.maxModelRequests}

@@ -35,12 +35,23 @@ export type Passage = {
   chunkId?: string;
 };
 export type Ref = { passageId: string; quote: string };
+// Monetary values travel as exact decimal strings. The corresponding Ref
+// fields identify their originals; a blocked comparison has no amount pair.
+type PeriodAmount = { period: string; amount: string };
 export type Comparison = {
   direction: 'supports' | 'weakens' | 'flat' | 'not-comparable' | 'insufficient';
   reason: string;
   previous?: Ref;
   current?: Ref;
   conflict?: Ref;
+  conflictPeriod?: 'previous' | 'current';
+  amounts?: {
+    unit: string;
+    previous: PeriodAmount;
+    current: PeriodAmount;
+    delta: string;
+    percent: string | null;
+  };
 };
 export type ObservationCheck = {
   version: number;
@@ -61,7 +72,18 @@ export type Brief = {
   claim?: string;
   reviewNote?: string;
   signalWarning?: string;
-  calculation?: { label: string; expression: string; refs: Ref[] };
+  calculation?: {
+    label: string;
+    expression: string;
+    refs: Ref[];
+    breakdown?: {
+      period: string;
+      unit: string;
+      received: string;
+      expenses: { name: string; amount: string }[];
+      balance: string;
+    };
+  };
   focus: string;
   alternative: string;
   rationale: string;
@@ -74,6 +96,8 @@ export type Brief = {
 export type ExploreState = {
   stage: 'frame' | 'collect' | 'single' | Role | 'synthesis' | 'done';
   comparison?: Comparison;
+  // Read-only check of the user's own receipts when no model draft was kept.
+  localCheck?: string;
   context?: Ref[];
   passages: Passage[];
   roles: Partial<Record<Role, RoleResult>>;

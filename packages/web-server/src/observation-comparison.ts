@@ -89,6 +89,10 @@ function amount(text: string) {
 }
 type Payment = NonNullable<ReturnType<typeof amount>>;
 
+function periodAmount({ year, q, value }: Payment) {
+  return { period: (year ? year + ' 年' : '') + '第 ' + q + ' 季度', amount: value.toFixed() };
+}
+
 // Recognize only a single quarter-on-quarter comparison. A growth rate,
 // customer count, threshold or second condition must remain unresolved.
 function sign(condition: string, subject: string) {
@@ -175,11 +179,13 @@ function adjacent(before: Payment, after: Payment) {
 function separateBill(text: string, target: ReturnType<typeof billScope>, outsidePeriod: boolean) {
   if (!target) return false;
   const scope = text
+    .replace(/^另一(?:位)?客户/, '')
     .replace(quarterLabel, '')
     .replace(/最终(?=已?实付)/, '')
     .replace(paidAmount, '')
     .replace(/退[款费]率(?:为|是|:|=)?\d+(?:\.\d+)?%$/, '')
     .replace(/(?:最终)?(?:没有|未曾?|无)?实付(?:为?零元|未发生)?$/, '')
+    .replace(/(?:扣款|交易|实付|款项)(?:申请)?(?:失败|(?:被|遭)(?:银行)?(?:拒绝|驳回))(?:,银行拒绝执行)?(?:,(?:商户)?(?:最终)?(?:未到账|未入账|入账为零))?$/, '')
     .replace(/(?:账单|款项|结算|实付口径|口径)?(?:已经?)?(?:全额|部分)?(?:退款|退费|退回|冲销|作废|重述|重列|变更|调整|改变|变化)$/, '');
   const bill = billScope(scope);
   if (!bill) return false;
@@ -210,7 +216,8 @@ const noAdjustment =
 const denied =
   /(?:没有|未曾?|并非|不曾|无)(?:发生|进行|完成)?(?:实付|实收|收款|扣款|到账|付)(?!记录|凭据|证明|回单|增加|增长)/;
 const failedPayment =
-  /(?:实付|实收|收款|扣款|款项)(?:尚|并|后来|凭证)?(?:未发生|未到账|未执行|未成功|不存在|不成立|失败|被(?:银行)?(?:拒绝|驳回))|拒付/;
+  /(?:实付|实收|收款|扣款|款项|交易|转账|划款)(?:尚|并|后来|凭证|申请)?(?:未发生|未到账|未入账|未执行|未成功|不存在|不成立|失败|(?:被|遭)(?:银行)?(?:拒绝|驳回))|(?:银行|支付机构|发卡行)(?:已经?)?(?:拒绝执行|拒绝|驳回)(?=扣款|付款|实付|支付|转账|划款|交易|汇款|该笔|此笔|这笔|,|$)|拒付(?!率)/;
+const zeroReceipt = /(?:入账|到账)(?:金额|款项)?(?:为|是|:)?(?:人民币)?(?:零|0(?:\.0+)?)(?:万元|元)?(?=[,;]|$)/;
 const estimatedPayment = /(?:实付|款项|金额).{0,12}(?:只是|仅是|仅为|是)(?:预计|计划|暂估|预估)/;
 const scopeChanged =
   /(?:口径|范围|合同|合约|席位数?)(?:已经?|发生|有)?(?:不同|变化|变更|调整|改变|切换|更换|翻倍|增加|减少)|不可比|notcomparable|changein(?:scope|basis|methodology)/i;
@@ -243,10 +250,13 @@ const settlementNumber =
   /([负+−-]?)([¥$€]?)([负+−-]?\d[\d,.]*|[零〇一二三四五六七八九十百千]+)(万元|元|美元|亿元|欧元|日元|港元|英镑|万美元)?/g;
 
 function conflictReason(text: string, own: Payment, other: Payment, target: ReturnType<typeof billScope>) {
-  const s = text.replace(noAdjustment, '');
+  const s = text
+    .replace(noAdjustment, '')
+    .replace(/(?:未|没有|无)(?:发生|遭遇)?拒付(?!率)|(?:扣款|交易|实付)失败率/g, '');
   const adjusted = adjustment.test(s) || revision(s);
   const unpaid = denied.test(s) || failedPayment.test(s) || estimatedPayment.test(s);
-  if (!adjusted && !unpaid && !/实付|实收|收款|账单|结算|款项|金额/.test(s)) return;
+  const zero = zeroReceipt.test(s);
+  if (!adjusted && !unpaid && !zero && !/实付|实收|收款|账单|结算|款项|金额/.test(s)) return;
   const time = period(s);
   if (time && quarter.test(s.replace(quarter, ''))) return '同一条记录涉及多个季度，请分别核实每季的最终账单。';
   const expected = time
@@ -255,7 +265,8 @@ function conflictReason(text: string, own: Payment, other: Payment, target: Retu
   if (separateBill(s, target, !expected) || separateDeposit(s, own.scope)) return;
   if (adjusted) return '有退款、更正或口径变化的记录，请先核对最终结算。';
   if (!expected) return;
-  if (unpaid) return '有关是否实付的记录冲突，请核对最终结算单。';
+  if (unpaid || (zero && !expected.value.isZero()))
+    return '有关是否实付的记录冲突，请核对扣款结果与收款方最终入账。';
   for (const [, sign, symbol, value, unit] of s.matchAll(settlementNumber)) {
     if (!unit && !symbol) continue;
     if (
@@ -307,16 +318,52 @@ export function compareEvidence(
   items: Finding[],
   previousJob?: DiscoveryJob
 ): Comparison {
+  return compareReferences(job, prior, cited(brief, items), previousJob);
+}
+
+// A local check cannot become a finding or a new baseline. Only pair the
+// selected prior with exact whole receipts in this run's frozen user notes.
+export function localPaymentCheck(job: DiscoveryJob, prior: ObservationVersion, previousJob: DiscoveryJob) {
+  const baseline = job.input.explore?.baseline;
+  const before = baseline && amount(baseline.quote);
+  if (!before) return;
+  const refs: Ref[] = [];
+  for (const p of job.explore!.passages) {
+    if (p.kind !== 'note') continue;
+    for (const quote of materialSentences(p.text)) {
+      const point = amount(quote);
+      if (!point || !adjacent(before, point) || !signalDirection(prior.signal, point)) continue;
+      const ref = conflictCitation([p], p.id, quote);
+      if (!ref) return;
+      refs.push(ref);
+    }
+  }
+  if (!refs.length) return;
+  const check = compareReferences(job, prior, refs, previousJob);
+  if (check.current && (check.amounts || check.conflictPeriod)) return check;
+}
+
+function compareReferences(
+  job: DiscoveryJob,
+  prior: ObservationVersion,
+  refs: Ref[],
+  previousJob?: DiscoveryJob
+): Comparison {
   const previous = job.input.explore?.baseline;
-  const insufficient = (reason: string, current?: Ref, conflict?: Ref): Comparison => ({
+  const insufficient = (
+    reason: string,
+    current?: Ref,
+    conflictPeriod?: Comparison['conflictPeriod'],
+    conflict?: Ref
+  ): Comparison => ({
     direction: 'insufficient',
     reason,
     ...(previous ? { previous } : {}),
     ...(current ? { current } : {}),
+    ...(conflictPeriod ? { conflictPeriod } : {}),
     ...(conflict ? { conflict } : {}),
   });
-  const refs = cited(brief, items),
-    state = job.explore!;
+  const state = job.explore!;
   if (state.change === 'not-comparable' || state.change === 'restated') {
     const current = refs.find((r) => revision(normalize(r.quote).replace(noAdjustment, '')));
     return {
@@ -347,6 +394,7 @@ export function compareEvidence(
     return insufficient(
       '同一付款方的本季度实付记录金额冲突。请取得双方确认的最终结算单，再与上季比较。',
       eligible[0]!.ref,
+      'current',
       conflicting.ref
     );
   // Equivalent renderings (e.g. 100 and 100.00) supply one comparable
@@ -362,16 +410,25 @@ export function compareEvidence(
   if (!previousJob?.explore || previousJob.id !== prior.jobId)
     return insufficient('未找到上期付款记录的完整上下文，无法核对基准。', current);
   const past = settlementConflict(previousJob, before, point);
-  if (past) return insufficient('上期材料中' + past.reason, current);
+  if (past) return insufficient('上期材料中' + past.reason, current, 'previous');
   const present = settlementConflict(job, point, before);
-  if (present) return insufficient('本期材料中' + present.reason, current, present.ref);
+  if (present) return insufficient('本期材料中' + present.reason, current, 'current', present.ref);
+  const delta = point.value.minus(before.value);
+  const amounts = {
+    unit: before.unit,
+    previous: periodAmount(before),
+    current: periodAmount(point),
+    delta: delta.toFixed(),
+    percent: before.value.isZero() ? null : delta.times(100).div(before.value).toFixed(),
+  };
   const change = point.value.comparedTo(before.value);
-  if (!change) return { direction: 'flat', previous, current, reason: '两期同口径的金额相同。' };
+  if (!change) return { direction: 'flat', previous, current, amounts, reason: '两期同口径的金额相同。' };
   const direction = good === change ? 'supports' : 'weakens';
   return {
     direction,
     previous,
     current,
+    amounts,
     reason:
       '同口径金额较上季' +
       (change > 0 ? '增加' : '减少') +
@@ -406,6 +463,7 @@ function reconcileBrief(brief: Brief, comparison: Comparison, prior: Observation
     brief.alternative = '记录可能对应不同结算版本，需核对范围、更正、退款及生效时间。';
     if (good) {
       brief.signal = { ...prior.signal, period: '取得本季最终结算单时' };
+      delete brief.signalWarning;
       brief.reviewNote = (brief.reviewNote ?? '') + '记录冲突时沿用已确认的增减条件，不选取任一金额判断方向。';
     }
     return;
@@ -424,6 +482,7 @@ function reconcileBrief(brief: Brief, comparison: Comparison, prior: Observation
   brief.claim = '下季度同口径实付是否' + (good > 0 ? '增加' : '减少') + '，仍需用下一期账单验证。';
   brief.alternative = '结算时间或折扣变化也可能影响单季实付。';
   brief.signal = { ...prior.signal, period: '下季度' };
+  delete brief.signalWarning;
   brief.reviewNote = (brief.reviewNote ?? '') + '已按选定的上期引文和本轮原句复核增减，沿用已确认的支持与削弱条件。';
 }
 
@@ -496,7 +555,23 @@ export function finishAnalysis(
     }
   }
   if (prior) {
-    const comparison = compareEvidence(job, prior, brief, items, previousJob);
+    let comparison = compareReferences(job, prior, refs, previousJob);
+    // The model may cite only the bank's rejection. Show the opposing note
+    // as context only if the cited rejection actually vetoes that receipt.
+    if (
+      previousJob && comparison.direction === 'insufficient' && !comparison.conflictPeriod &&
+      brief.contra.length && !refs.some(r => amount(r.quote))
+    ) {
+      const local = localPaymentCheck(job, prior, previousJob);
+      const conflict = local?.conflict;
+      if (
+        local?.current && conflict && items.some(f => brief.contra.includes(f.id) &&
+          f.refs.some(r => r.passageId === conflict.passageId && r.quote === conflict.quote))
+      ) {
+        comparison = local;
+        (job.explore!.context ??= []).push(local.current);
+      }
+    }
     job.explore!.comparison = comparison;
     reconcileBrief(brief, comparison, prior, support);
   }

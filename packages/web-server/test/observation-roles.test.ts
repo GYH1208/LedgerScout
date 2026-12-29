@@ -246,6 +246,17 @@ test('only counterevidence can defer and absence of counterevidence is explicit'
   await assert.rejects(execute(makeJob(), { results: positive }), /INVALID_/);
 });
 
+test('a single role gap is preserved as a list on synthesis and cannot inject an unsupported result', async () => {
+  const base = replies();
+  const withGap = (gaps: string) => ({ ...base, business: { ...base.business, gaps } });
+  const job = makeJob();
+  const gap = '缺少结算明细。';
+  const brief = await execute(job, { results: withGap(gap) });
+  assert.deepEqual(job.explore!.roles.business!.gaps, [gap]);
+  assert.ok(brief.gaps.includes(gap));
+  await assert.rejects(execute(makeJob(), { results: withGap('获利 900 元。') }), /INVALID_ROLE_RESULT/);
+});
+
 test('a repeated source does not multiply support or imply independent verification', async () => {
   const job = makeJob(),
     results = replies();

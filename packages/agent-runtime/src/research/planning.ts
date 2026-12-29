@@ -309,6 +309,12 @@ export function planPrompt(task: Task, sources: Source[], evidence: Evidence[]) 
     desired.includes('compare_documents')
       ? '逐字段对比，在同一条结论内写出各版原值，避免另报变更条数和无关背景。'
       : '',
+    desired.includes('cross_check_evidence') || desired.includes('find_contradictions')
+      ? '逐项点明字段名、原值与判定。待核实的是分歧项，不能从数值差异推定原因、哪方正确或未提供凭证的内容。'
+      : '',
+    /改动|修订|补充协议|仍有效|变更/.test(task.goal)
+      ? '说明条款是否延续时，同时引用原约定和补充条款。相同事实只说一次。正文不写证据ID。'
+      : '',
     steps.has('table') && !desired.length ? '列已明确直接用query_table计算并引用，否则先inspect_table。' : '',
     steps.has('compare') && !desired.length
       ? '短材料同时读取各方，分别引用。只列所问，不把不同对象的差异当作矛盾。'

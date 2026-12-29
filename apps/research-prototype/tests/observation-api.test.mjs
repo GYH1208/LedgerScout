@@ -45,6 +45,8 @@ test('local reads support paging, cancellation and job-bound original text', asy
   const { signal } = new AbortController();
   await client.observations(undefined, signal);
   await client.observations(26, signal);
+  await client.observations(undefined, signal, 'pending');
+  await client.observations(12, signal, 'conflict');
   await client.observation('a/b', signal);
   await client.observationPassage('a/b', 'job 1', 'sec:1/2', signal);
   assert.deepEqual(
@@ -52,6 +54,8 @@ test('local reads support paging, cancellation and job-bound original text', asy
     [
       '/api/equity/discovery/observations',
       '/api/equity/discovery/observations?before=26',
+      '/api/equity/discovery/observations?filter=pending',
+      '/api/equity/discovery/observations?before=12&filter=conflict',
       '/api/equity/discovery/observations/a%2Fb',
       '/api/equity/discovery/observations/a%2Fb/jobs/job%201/passages/sec%3A1%2F2',
     ]

@@ -41,6 +41,7 @@ type Options = {
   inspect?: (payload: any) => void;
   priorSignal?: Signal;
   business?: string;
+  otherNote?: string;
 };
 async function evaluate(
   text: string,
@@ -52,6 +53,7 @@ async function evaluate(
     strategy = 'single',
     inspect,
     priorSignal = signal,
+    otherNote,
     business = '已记录付款。',
   }: Options = {}
 ) {
@@ -66,7 +68,7 @@ async function evaluate(
       observationId: 'obs_test',
       expectedVersion: previous ? 1 : 0,
       priorJobId: previous?.id,
-      notes: [{ title: '甲团队账单', text }],
+      notes: [{ title: '甲团队账单', text }, ...(otherNote ? [{ title: '补充说明', text: otherNote }] : [])],
       baseline,
     },
   });
@@ -206,6 +208,186 @@ test('only explicitly selected earlier evidence reaches a decision and only comp
   assert.equal(unsupported.status, 'failed');
   assert.equal(unsupported.explore?.brief, undefined);
 });
+test('a verification gap may request the selected prior period, not reuse its figures or invent a date', async () => {
+  const quote = receipt.replace('一季度', '2025年第四季度');
+  const previous = await evaluate(quote);
+  const baseline = { passageId: 'p_1', quote };
+  const text = current.replace('二季度', '2026年第一季度');
+  const gap = '补充2025年第四季度甲团队实际付款原件及合同折扣明细。';
+  const reply = { ...answer(), gaps: [gap] };
+  const job = await evaluate(text, { previous, baseline, reply });
+  assert.equal(job.status, 'completed', job.error);
+  assert.ok(job.explore?.brief?.gaps.includes(gap));
+  assert.equal(job.explore?.comparison?.amounts?.delta, '20');
+  for (const invalid of [
+    { ...reply, gaps: [gap.replace('第四季度', '第三季度')] },
+    { ...reply, gaps: [gap.replace('原件', '80万元原件')] },
+    { ...reply, rationale: '2025年第四季度有实际付款。' },
+  ]) assert.equal((await evaluate(text, { previous, baseline, reply: invalid })).status, 'failed');
+  assert.equal((await evaluate(text, { previous, reply })).status, 'failed');
+});
+
+test('a cited quarter abbreviation can guide a check, without accepting an asserted change', async () => {
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const text = current + '甲团队本合同二季度扣款被银行驳回，商户最终入账为零。';
+  const reply = {
+    ...answer(), decision: 'defer', focus: '暂缓甲团队Q2实付，核银行对账与采购单',
+    contra: [finding('扣款被银行驳回。', 2)],
+    alternative: '可能采购记录为真实入账，银行账本尚未更新，实际付款环比确有增加。',
+  };
+  const job = await evaluate(text, { previous, baseline, reply });
+  assert.equal(job.status, 'completed', job.error);
+  assert.equal(job.explore?.comparison?.direction, 'insufficient');
+  assert.doesNotMatch(job.explore!.brief!.alternative, /确有增加/);
+  for (const invalid of [
+    { ...reply, focus: '核对Q3实付。' },
+    { ...reply, focus: '核对Q20实付。' },
+    { ...reply, alternative: '实际付款环比增长。' },
+    { ...reply, alternative: '可能实付环比增加，利润已经增长。' },
+    { ...reply, alternative: '可能实付环比增加，实际付款150元。' },
+  ]) assert.equal((await evaluate(text, { previous, baseline, reply: invalid })).status, 'failed');
+});
+
+test('a lower bill and an optional discount cannot establish why the bill changed', async () => {
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const quote = current.replace('100', '65');
+  const pricing = '公开报价每季度120元，合同客户可享折扣。';
+  const inference = '本季度实付低于公开报价，说明合同客户享受折扣。';
+  const reply = {
+    ...answer(), pro: [], decision: 'defer',
+    contra: [{ ...finding(inference), refs: [1, 2].map(sentence => ({ passageId: 'p_1', sentence })) }],
+    claim: '我怀疑本季度实际付款环比减少，主因是合同折扣扩大。',
+    alternative: '合同折扣长期固定，付款历来低于标价，环比并未减少。',
+  };
+  const job = await evaluate(quote + pricing, { previous, baseline, reply });
+  assert.equal(job.status, 'completed', job.error);
+  assert.equal(job.explore?.comparison?.amounts?.delta, '-15');
+  assert.doesNotMatch(job.explore?.brief?.alternative ?? '', /长期固定|并未减少/);
+  const note = job.explore?.roles.challenge?.findings[0]?.inference ?? '';
+  assert.match(note, /核对|不能确认|未确认/);
+  assert.doesNotMatch(note, /说明合同客户享受/);
+  const invalid = { ...reply, alternative: '付款历来较低，利润环比并未减少。' };
+  assert.equal((await evaluate(quote + pricing, { previous, baseline, reply: invalid })).status, 'failed');
+});
+
+test('a verified replacement of both forecast and signal drops only the discarded premise warning', async () => {
+  const reply = { ...answer(), claim: '乙团队已向丁公司实际支付云测费。' };
+  const original = await evaluate(receipt, { reply });
+  assert.ok(original.explore?.brief?.signalWarning);
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  for (const line of [current, current + '该笔扣款被银行拒绝。']) {
+    const checked = await evaluate(line, { previous, baseline, reply });
+    assert.equal(checked.explore?.brief?.signal.subject, signal.subject);
+    assert.equal(checked.explore?.brief?.signalWarning, undefined);
+  }
+  const total = '本月分拣服务新增实收10万元，对应新增推理费用4万元。以上两项覆盖同一批客户。';
+  const result = await evaluate(total, { reply });
+  assert.equal(result.explore?.brief?.calculation?.breakdown?.balance, '6');
+  assert.equal(result.explore?.brief?.signalWarning, undefined);
+});
+
+test('a verified downstream invoice allows tracking the school but does not authorize any named customer', async () => {
+  const text = '松湖教育作为经销商，本季已向云杉科技实际支付口语评测工具的渠道预购款，云杉科技确认到账。' +
+    '青湾学校是该批口语评测账号的实际使用方，松湖教育已向青湾学校开票，青湾学校截至季末仍未向松湖教育付款。';
+  const check = (name: string) => evaluate(text, { reply: {
+    ...answer(), claim: '我怀疑学校尚未直接付费，本季云杉科技实收仅为松湖教育的一次性试点款，不能认定学校愿意长期付费。',
+    pro: [finding('经销商已预购。')], contra: [finding('学校未付款。', 2)],
+    signal: { ...signal, subject: name + '向松湖教育付款', basis: name + '向松湖教育的银行付款回单',
+      supports: name + '仍无付款', weakens: name + '已付款或松湖教育续购' },
+  } });
+  const same = await check('青湾学校');
+  assert.equal(same.explore?.brief?.signal.subject, '青湾学校向松湖教育付款');
+  assert.equal(same.explore?.brief?.signalWarning, undefined);
+  assert.ok((await check('白林学校')).explore?.brief?.signalWarning);
+});
+
+test('an invoice finding preserves the named issuer and the unpaid school without inventing a distributor', async () => {
+  const note = '松海学校是测试账号的实际使用方，安桥教育已向松海学校开票，松海学校截至季末仍未向安桥教育付款。';
+  const challenged = finding('学校作为使用方虽已收到开票，但季末仍未向经销商付款，削弱学校付费判断。');
+  const reply = { ...answer(), decision: 'defer', pro: [], contra: [challenged] };
+  const result = await evaluate(note, { reply });
+  const ref = result.explore?.roles.challenge?.findings[0];
+  assert.equal(ref?.refs[0]?.quote, note);
+  assert.match(ref?.inference ?? '', /安桥教育已向松海学校开票.*松海学校仍未向安桥教育付款/);
+  assert.doesNotMatch(ref!.inference, /经销商|收到发票/);
+});
+
+test('a bank rejection cited on its own preserves the opposing note as context, never as support', async () => {
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const reply = { ...answer(), decision: 'defer', pro: [], contra: [finding('需要核对最终入账。', 2)] };
+  const bank = '甲团队本合同二季度唯一扣款被银行驳回，商户最终入账为零。';
+  const job = await evaluate(current + bank, { reply, previous, baseline });
+  const { comparison, brief, context } = job.explore!;
+  assert.equal(comparison?.direction, 'insufficient');
+  assert.equal(comparison?.conflictPeriod, 'current');
+  assert.equal(comparison?.current?.quote, current);
+  assert.equal(comparison?.conflict?.quote, bank);
+  assert.equal(comparison?.amounts, undefined);
+  assert.deepEqual(context, [comparison.current]);
+  assert.deepEqual(brief?.pro, []);
+  assert.equal(brief?.decision, 'defer');
+  assert.equal(job.counts.modelRequests, 1);
+  const other = await evaluate(current + '另有一份未签的意向书。' + bank, { reply, previous, baseline });
+  assert.equal(other.explore?.context, undefined);
+  assert.equal(other.explore?.comparison?.amounts, undefined);
+});
+
+test('an empty deferral keeps an exact opt-in quarter check separate from model findings', async () => {
+  const reply = { ...answer(), decision: 'defer', pro: [], rationale: '仍待取得账单。' };
+  const previous = await evaluate(receipt);
+  const baseline = { passageId: 'p_1', quote: receipt };
+  const job = await evaluate(current, { reply, previous, baseline });
+  assert.equal(job.status, 'partial');
+  assert.equal(job.explore?.outcome, 'insufficient');
+  assert.equal(job.explore?.brief, undefined);
+  assert.deepEqual(job.explore?.roles, {});
+  assert.equal(job.explore?.comparison?.amounts?.delta, '20');
+  assert.deepEqual(job.explore?.context, [{ passageId: 'p_1', quote: current }]);
+  assert.match(job.gaps.join(''), /本机/);
+  assert.equal(job.counts.modelRequests, 1);
+  const conflict = await evaluate(current + '该笔扣款申请已被银行拒绝。', { reply, previous, baseline });
+  assert.equal(conflict.explore?.comparison?.conflictPeriod, 'current');
+  assert.equal(conflict.explore?.comparison?.amounts, undefined);
+  assert.equal((await evaluate(current, { reply, previous })).explore?.comparison, undefined);
+  for (const text of [current.replace('甲', '乙'), current.replace('实际付款', '预计付款'), current.replace('元', '美元')]) {
+    const missing = await evaluate(text, { reply, previous, baseline });
+    assert.equal(missing.explore?.comparison?.amounts, undefined);
+    assert.equal(missing.explore?.context, undefined);
+  }
+});
+
+test('an empty deferral can show a verified pending cost as context without adopting a calculation', async () => {
+  const reply = { ...answer(), decision: 'defer', pro: [], rationale: '尚未确认。' };
+  const receipt = '本季分拣新增实收50万元，对应新增推理费用34万元、新增前期补缴带宽费用19万元。';
+  const pending = '补缴款全部归属上一结算期，本季带宽费用尚未结算。';
+  const job = await evaluate(receipt + '以上三项对应同一批客户。' + pending,
+    { question: '分拣本季新增实收覆盖本季成本了吗？', reply });
+  assert.equal(job.explore?.outcome, 'insufficient');
+  assert.equal(job.explore?.brief, undefined);
+  assert.deepEqual(job.explore?.context?.map(r => r.quote), [receipt, pending]);
+  assert.match(job.gaps.join(''), /费用.*结算/);
+});
+
+test('an empty deferral can explain an explicit revocation without borrowing other projects', async () => {
+  const quote = '本季分拣服务新增实收50万元，对应新增推理费用34万元。';
+  const text = quote + '以上两项对应同一批客户。';
+  const reply = { ...answer(), decision: 'defer', pro: [], rationale: '需要核对。' };
+  const otherNote = '本季分拣服务原结算单已作废，新的回款金额尚未核实。';
+  const job = await evaluate(text, { reply, otherNote });
+  assert.equal(job.status, 'partial');
+  assert.equal(job.explore?.brief, undefined);
+  assert.deepEqual(job.explore?.context?.map(r => r.quote), [quote, otherNote]);
+  assert.match(job.explore?.localCheck ?? '', /作废/);
+  assert.equal(job.counts.modelRequests, 1);
+  const unrelated = await evaluate(text, { reply, otherNote: otherNote.replace('分拣', '装卸') });
+  assert.equal(unrelated.explore?.context, undefined);
+  assert.equal(unrelated.explore?.localCheck, undefined);
+});
+
 test('local contribution arithmetic needs signed evidence for each same-scope item and never estimates net profit', async () => {
   const money = '本季 AI 视频产品新增实收 120 万元，对应新增推理费用 95 万元、新增人工审核费用 40 万元。';
   const scope = '新增实收无退款，以上三项覆盖相同一批客户。';

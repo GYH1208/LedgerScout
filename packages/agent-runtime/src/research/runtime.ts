@@ -33,7 +33,7 @@ import {
 } from './evidence.js';
 import { fullRead, precise } from './intent.js';
 import { analysisTools, isDocumentTool, operation } from './analysis.js';
-import { origins, verifyClaims, includeRequestedValues } from './verification.js';
+import { origins, verifyClaims, includeRequestedValues, clarifyRequestedRecord } from './verification.js';
 import { MetricArgumentError } from './statistics.js';
 import { tableTools } from './table-tools.js';
 import { validGrant, webTools, type WebReader } from './web-tools.js';
@@ -211,6 +211,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
   let compacted = false,
     finalize = false,
     exhausted = false,
+    toolsLimited = false,
     readCalls = 0,
     cacheHits = 0,
     lineageValid = true;
@@ -275,9 +276,11 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       let value: unknown;
       try {
         budget.reserve('tools');
-      } catch {
+      } catch (error) {
+        if (budget.snapshot().tools < limits.maxToolCalls) throw error;
         finalize = true;
         exhausted = true;
+        toolsLimited = true;
         return { error: 'TOOL_BUDGET_EXHAUSTED' };
       }
       cp.pending = { kind: 'tools', callId };
@@ -579,12 +582,16 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
                 audit.gaps.some((g) => g.includes('数字') || g.includes('不符') || g.includes('尚未引用'));
             }
           }
-          if (
-            !request.finalOnly &&
-            (calls.length > limits.maxToolCalls ||
-              calls.some((c) => !stageTools.some((t) => t.name === c.name) || completed.has(c.id)))
-          )
+          if (!request.finalOnly &&
+            calls.some((c) => !stageTools.some((t) => t.name === c.name) || completed.has(c.id)))
             throw Error('Unknown or repeated tool call');
+          // Keep the permitted prefix of a batch, even when the first batch
+          // itself asks for more reads than this run allows.
+          const remainingTools = limits.maxToolCalls - budget.snapshot().tools;
+          if (calls.length > remainingTools) {
+            calls.splice(remainingTools);
+            toolsLimited = finalize = exhausted = true;
+          }
           cp.messages.push({
             role: 'assistant',
             content: reply.content,
@@ -603,6 +610,7 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       if (draft) {
         updateProgress(task, material.evidence, material.sources, readIds, 'report');
         Object.assign(result, draft.report);
+        if (!draft.warnings.length) clarifyRequestedRecord(result);
         includeRequestedValues(result);
         const cited = new Set(result.citedEvidenceIds);
         const citedSources = new Set(material.evidence.filter((e) => cited.has(e.id)).flatMap(origins));
@@ -681,6 +689,8 @@ async function execute(options: ResearchOptions, sessionId: string): Promise<Res
       !result.warnings.some((w) => /引用不完整|缺少有效引用|未完成：|未读取网页/.test(w)),
     gaps: result.warnings.filter((w) => !(audit.scoped && w.includes('未覆盖全文'))),
   };
+  if (toolsLimited)
+    result.warnings.unshift(`工具调用已达上限（${limits.maxToolCalls} 次），部分请求未执行，已按现有证据提前收尾。`);
   if (resolved && audit.scoped)
     for (const step of task.steps) if (step.name === 'collect') step.status = 'completed';
   if (!result.answer)

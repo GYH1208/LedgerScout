@@ -1,7 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { frame, observationServer } from './observation-support.js';
+import { newDiscoveryJob } from '../src/discovery-runtime.js';
+import { runObservation } from '../src/observation-runtime.js';
 const input = { mode: 'frame', expectedVersion: 0 };
+test('a bare observation cannot establish exclusive causation or actual revenue', async () => {
+  for (const rationale of [
+    '回复变快但人手未减，说明节省的时间只转成了复核需求。编制是唯一的硬凭据。',
+    '回复提速表明系统未替代人力只是加速响应。回复越快调用越多，供应商收入直接增长。',
+  ]) {
+    const job = newDiscoveryJob('explore', {
+      question: '工单回复更快还在招人，谁受益？', members: [], companies: [], universeVersion: 0,
+      explore: { ...input, mode: 'frame', observationId: 'obs_frame', notes: [] },
+    });
+    const deny = async () => { throw Error('no data calls'); };
+    await runObservation({ job, save: () => {}, secrets: [], documents: async () => [],
+      reader: { search: deny, read: deny }, signal: new AbortController().signal,
+      request: async () => ({ content: JSON.stringify({ ...frame, rationale, gaps: '需要用量清单。' }) }),
+    });
+    assert.equal(job.explore?.brief?.decision, 'hypothesis');
+    assert.doesNotMatch(job.explore.brief.rationale, /唯一|只转成|直接增长/);
+    assert.match(job.explore.brief.rationale, /核对|待验证|假设/);
+    assert.deepEqual(job.explore.brief.signal, frame.signal);
+    assert.deepEqual(job.explore.brief.gaps, ['需要用量清单。']);
+    assert.equal(job.counts.modelRequests, 1);
+  }
+});
 test('one frame with zero data calls, no companies and no fake facts', async (t) => {
   let models = 0;
   const s = await observationServer(t, async ({ messages }) => {

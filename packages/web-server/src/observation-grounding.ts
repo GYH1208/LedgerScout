@@ -2,6 +2,7 @@ import type { Brief, Passage, Ref } from '../../equity-data/src/observation-type
 import {
   instructionsOnly,
   lookupOnly,
+  normalizeInvoiceClaim,
   parties,
   paymentPartyWarning,
   rebilledCharge,
@@ -90,10 +91,8 @@ export function reviewFinding(inference: string, refs: Ref[], sent: Passage[]) {
       /不能(?:说明|判断|确认)本季/.test(inference)
     )
       return inference.replace(/上季度?(?=存在实际付款)/, '');
-    return rebilledCharge(
-      inference,
-      refs.map((r) => r.quote)
-    );
+    const quotes = refs.map(r => r.quote);
+    return rebilledCharge(normalizeInvoiceClaim(inference, quotes), quotes);
   }
   // Do not relax the validator for unsupported margins, amounts or trends.
   // An attributed revenue driver can be retained as background only.
@@ -101,6 +100,17 @@ export function reviewFinding(inference: string, refs: Ref[], sent: Passage[]) {
     .replace(/(?:收入|营收)增长(?:的)?(?:动因|驱动因素|来源|原因)/g, '收入变动的可能因素')
     .replace(/属于已确认收入口径(?:而非使用量口径)?/g, '未据此确认产品实付')
     .replace(/(?:说明|显示)?存在实付型收入/g, '不能单凭计费方式确认实付');
+}
+
+function matchesStatus(fact: string, status: string, named: boolean) {
+  if (/^(?:已(?:经)?|实际)(?:支付|付款|实付|付费)$/.test(status))
+    return /(?<!未|没有|不曾|没有过)(?:已(?:经)?|实际)(?:向[^，。；]{1,32})?(?:支付|付款|实付|付费)/.test(fact) ||
+      (named && /(?:已经?|实际)[向从][^，。；]{1,32}(?:收到|实收|收取)/.test(fact));
+  if (/^(?:尚未|未|没有|不曾)(?:实际)?(?:支付|付款|实付|付费)$/.test(status))
+    return /(?:未|没有|不曾)(?:向[^，,。；;]{1,32})?(?:实际)?(?:支付|付款|实付|付费)(?!凭证|凭据|证明|记录)/.test(fact);
+  if (/^尚?未退款$/.test(status))
+    return /(?:未|未发生|没有|无)退款(?=[，,。；;]|且|$)/.test(fact);
+  return fact.includes(status);
 }
 
 // Test a factual predicate against one sentence at a time: a payer in one
@@ -129,6 +139,12 @@ export function premiseIssue(value: string, quotes: string[]) {
     !/未形成|未实际|并未|无法|不构成|不能|不等于|未产生|不算|尚无|仍无|无新增|没有/.test(text)
   )
     return '引文不能证明同一服务已有实际收款，请核对独立的结算与支付记录。';
+  if (
+    /(?:享受|使用|采用|获得|适用)(?:了)?(?:合同)?折扣/.test(text) &&
+    facts.some(f => /(?:可以?|有权|可能)(?:享受?|获得|使用)(?:合同)?折扣/.test(f)) &&
+    !facts.some(f => /(?:已经?|实际)(?:享受?|使用|采用|获得|适用)(?:了)?(?:合同)?折扣/.test(f))
+  )
+    return '报价表只列出可选折扣，不能确认本次已采用折扣。需核对合同和实际结算明细。';
   if (
     /折扣|优惠价/.test(text) &&
     facts.some((f) => /首月|首期/.test(f)) &&
@@ -166,18 +182,10 @@ export function premiseIssue(value: string, quotes: string[]) {
     )?.[0];
     if (!status) continue;
     const tags = parties(part), matches = settlementTerms(part);
-    const paid = /^(?:已(?:经)?|实际)(?:支付|付款|实付|付费)$/.test(status);
     if (
       (tags.length || matches) &&
-      !facts.some(
-        (f) =>
-          tags.every((t) => f.includes(t)) &&
-          (!matches || matches(f)) &&
-          (paid
-            ? /(?<!未|没有|不曾|没有过)(?:已(?:经)?|实际)(?:向[^，。；]{1,32})?(?:支付|付款|实付|付费)/.test(f) ||
-              (tags.length && /(?:已经?|实际)[向从][^，。；]{1,32}(?:收到|实收|收取)/.test(f))
-            : f.includes(status))
-      )
+      !facts.some(f => tags.every(t => f.includes(t)) && (!matches || matches(f)) &&
+        matchesStatus(f, status, tags.length > 0))
     )
       return '原句未同时确认该主体、期间和结算项目的状态，请逐项核对凭据。';
   }

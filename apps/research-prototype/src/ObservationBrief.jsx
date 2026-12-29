@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { ArrowSquareOut, Sparkle, X } from '@phosphor-icons/react';
 import { Drawer, useNarrow } from './App.jsx';
 import { quoteLocation } from './discovery-api.js';
+import { QuarterlyPayments, CostWaterfall } from './ObservationAmounts.jsx';
+import { comparisonNotice } from './observation-amounts.mjs';
 
 export const STAGES = {
   frame: '拆解观察',
@@ -129,7 +131,8 @@ export function baselineReferences(job) {
 
 function jobCitationIndex(job) {
   const { roles, brief, context = [], comparison } = job?.explore ?? {};
-  const extra = comparison?.conflict ? [...context, comparison.conflict] : context;
+  const extra = [...context, ...(brief?.calculation?.refs ?? [])];
+  if (comparison?.conflict) extra.push(comparison.conflict);
   return citationIndex(roles, brief, extra);
 }
 
@@ -137,10 +140,10 @@ export function jobReferences(job) {
   return jobCitationIndex(job).all;
 }
 
-function Citation({ reference, open }) {
+function Citation({ reference, open, origin }) {
   return (
     <button className="ob-citation" onClick={() => open(reference)}>
-      <span className="ob-number">[{reference.number}]</span>
+      <span className="ob-number">{origin && origin + ' '}[{reference.number}]</span>
       <q>{reference.quote}</q>
       <ArrowSquareOut size={15} aria-hidden="true" />
     </button>
@@ -167,7 +170,7 @@ function SourceLinks({ refs, open, label }) {
   );
 }
 
-export function JobReferences({ job, onOpen }) {
+export function JobReferences({ job, onOpen, origin }) {
   const refs = jobReferences(job);
   if (!refs.length)
     return (
@@ -176,34 +179,39 @@ export function JobReferences({ job, onOpen }) {
       </p>
     );
   return refs.map((reference, i) => (
-    <Citation key={i} reference={reference} open={(ref) => onOpen(job.id, ref)} />
+    <Citation key={i} reference={reference} origin={origin} open={(ref) => onOpen(job.id, ref)} />
   ));
 }
 
 export function EvidenceComparison({ previous, previousJob, job, onOpen }) {
   const { comparison } = job.explore;
   if (!comparison || !previous) return null;
-  function quote(source, jobId, reference, label) {
+  const conflict = comparison.conflictPeriod || comparison.conflict;
+  const current = jobCitationIndex(job);
+  const prior = jobCitationIndex(previousJob);
+  const version = 'v' + previous.version;
+  function entry(index, jobId, reference, label, origin) {
     if (!reference) return null;
-    const { numbered } = jobCitationIndex(source);
-    return (
-      <section>
-        <h3>{label}</h3>
-        <Citation
-          reference={numbered(reference)}
-          open={(ref) => onOpen(jobId, { ...ref, origin: label })}
-        />
-      </section>
-    );
+    const ref = { ...index.numbered(reference), origin: origin === version ? version + ' ' + label : label };
+    return { label, ref, origin, open: () => onOpen(jobId, ref) };
   }
+  const before = entry(prior, previous.jobId, comparison.previous, '上期基准', version);
+  const after = entry(current, job.id, comparison.current, comparison.conflict ? '本轮记录 A' : '本轮原文', '本轮');
+  const other = entry(current, job.id, comparison.conflict, '本轮冲突记录 B', '本轮');
   return (
-    <section className="ob-comparison" aria-label="新旧证据对照">
-      <h2>{DIRECTIONS[comparison.direction]}</h2>
+    <section className="ob-comparison" aria-label="新旧证据对照" data-conflict={Boolean(conflict)}>
+      <h2>{conflict ? '结算记录有冲突，暂缓比较' : DIRECTIONS[comparison.direction]}</h2>
       <p>{comparison.reason}</p>
+      {before && after && (
+        <QuarterlyPayments comparison={comparison} openPrevious={before.open} openCurrent={after.open} />
+      )}
       <div className="ob-columns">
-        {quote(previousJob, previous.jobId, comparison.previous, `v${previous.version} 原文`)}
-        {quote(job, job.id, comparison.current, '本轮原文')}
-        {quote(job, job.id, comparison.conflict, '本轮冲突记录')}
+        {[before, after, other].filter(Boolean).map(({ label, ref, origin, open }) => (
+          <section key={label}>
+            <h3>{label}</h3>
+            <Citation reference={ref} origin={origin} open={open} />
+          </section>
+        ))}
       </div>
     </section>
   );
@@ -221,8 +229,9 @@ function excerpt(text, limit) {
 
 export function ObservationBrief({ job, onOpen }) {
   const [expanded, setExpanded] = useState(false);
-  const { brief, roles } = job.explore;
-  const { pro, contra, shared, numbered } = citationIndex(roles, brief);
+  const { brief, comparison } = job.explore;
+  const notice = comparisonNotice(comparison);
+  const { pro, contra, shared, numbered } = jobCitationIndex(job);
   const background = [...new Set((job.explore.context ?? []).map(numbered))];
   const { signal, calculation } = brief;
   const gap = brief.gaps[0] ?? job.gaps?.[0];
@@ -242,15 +251,26 @@ export function ObservationBrief({ job, onOpen }) {
         <SourceLinks refs={pro} open={onOpen} label="支持" />
       </p>
       {calculation && (
-        <p className="ob-calculation">
-          <strong>{calculation.label}</strong> {calculation.expression}
-          <SourceLinks refs={calculation.refs.map(numbered)} open={onOpen} label="计算" />
-        </p>
+        <>
+          <CostWaterfall key={job.id} data={calculation.breakdown} />
+          <p className="ob-calculation">
+            <strong>{calculation.label}</strong> {calculation.expression}
+            <SourceLinks refs={calculation.refs.map(numbered)} open={onOpen} label="计算" />
+          </p>
+        </>
       )}
       <p>
         <strong>替代解释</strong> {preview(brief.alternative, 40)}
         <SourceLinks refs={contra} open={onOpen} label="反方" />
-        {job.mode === 'verify' && !contra.length && !shared.length && (
+        {notice && (
+          <span className="ob-shared ob-hold">
+            {notice}
+            {comparison.conflict && (
+              <SourceLinks refs={[numbered(comparison.conflict)]} open={onOpen} label="冲突" />
+            )}
+          </span>
+        )}
+        {job.mode === 'verify' && !notice && !contra.length && !shared.length && (
           <span className="ob-shared">本轮未找到直接反证</span>
         )}
         {shared.length > 0 && (
@@ -283,60 +303,108 @@ export function ObservationBrief({ job, onOpen }) {
   );
 }
 
+function ObservationLinks({ job, onOpen, index }) {
+  const { brief, comparison, context = [] } = job.explore;
+  if (!brief || !index.all.length) return null;
+  const { all, numbered, pro, contra, shared } = index;
+  const background = context.map(numbered);
+  const inputs = brief.calculation?.refs.map(numbered) ?? [];
+  const conflict = comparison?.conflict && numbered(comparison.conflict);
+  return (
+    <details className="ob-disclosure ob-relations">
+      <summary>判断与证据关系 · {all.length} 条引文</summary>
+      <p>{brief.claim || brief.focus}</p>
+      <p className="ob-muted">按本轮分析的引用位置标记。共同依据只计一次，横线表示未关联。</p>
+      <table aria-label="本轮引文与支持、反方分析的关联">
+        <thead><tr><th scope="col">原文</th><th scope="col">支持</th><th scope="col">反方</th><th scope="col">用途</th></tr></thead>
+        <tbody>
+          {all.map(ref => {
+            const both = shared.includes(ref);
+            const supports = both || pro.includes(ref);
+            const challenges = both || contra.includes(ref);
+            const usages = [
+              conflict === ref && '冲突记录',
+              background.includes(ref) && '背景原文',
+              inputs.includes(ref) && '核算依据',
+              both && '共同依据',
+            ].filter(Boolean);
+            return (
+              <tr key={ref.number}>
+                <th scope="row">
+                  <button type="button" onClick={() => onOpen(job.id, ref)} aria-label={'核对引文 ' + ref.number + '，' + ref.quote}>
+                    [{ref.number}] {excerpt(ref.quote, 42)}
+                  </button>
+                </th>
+                <td>{supports ? '引用' : '—'}</td>
+                <td>{challenges ? '引用' : '—'}</td>
+                <td>{usages.join('、') || (supports ? '支持线索' : challenges ? '反方线索' : '其他引文')}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </details>
+  );
+}
+
 export function RoleResults({ job, onOpen }) {
   const { roles, brief } = job.explore;
   if (!roles || !Object.keys(roles).length) return null;
-  const { numbered, shared } = citationIndex(roles, brief);
+  const index = jobCitationIndex(job);
+  const { numbered, shared } = index;
   const single = job.strategy === 'single';
   return (
-    <details className="ob-disclosure">
-      <summary>{single ? '正反依据与原文' : '三方分析与原文'}</summary>
-      <p className="ob-muted">
-        {single ? '正反分析来自同一次模型调用。' : '三方使用同一模型。'}请核对原话和来源，同源引文只算一份依据。
-      </p>
-      {shared.length > 0 && (
+    <>
+      <ObservationLinks job={job} onOpen={onOpen} index={index} />
+      <details className="ob-disclosure">
+        <summary>{single ? '正反依据与原文' : '三方分析与原文'}</summary>
         <p className="ob-muted">
-          {shared.map((ref) => `[${ref.number}]`).join(' ')} 为共同依据，下方保留对同一原句的不同解读。
+          {single ? '正反分析来自同一次模型调用。' : '三方使用同一模型。'}请核对原话和来源，同源引文只算一份依据。
         </p>
-      )}
-      {Object.entries(single ? SINGLE_LABELS : ROLE_LABELS).map(([id, label]) => {
-        const result = roles[id];
-        return (
-          <section key={id} className="ob-role">
-            <h3>{label}</h3>
-            {!result ? (
-              <p className="ob-muted">本阶段尚无结果。</p>
-            ) : (
-              <>
-                {result.hypothesis && <p>{result.hypothesis}</p>}
-                {!result.findings.length && <p className="ob-muted">未找到可引用的原文。</p>}
-                {result.findings.map((finding) => (
-                  <div key={finding.id} className="ob-finding">
-                    <div className="ob-label">
-                      {ATTRIBUTION[finding.attribution]}
-                      {brief?.pro.includes(finding.id) && ' · 支持依据'}
-                      {brief?.contra.includes(finding.id) && ' · 反对依据'}
+        {shared.length > 0 && (
+          <p className="ob-muted">
+            {shared.map((ref) => `[${ref.number}]`).join(' ')} 为共同依据，下方保留对同一原句的不同解读。
+          </p>
+        )}
+        {Object.entries(single ? SINGLE_LABELS : ROLE_LABELS).map(([id, label]) => {
+          const result = roles[id];
+          return (
+            <section key={id} className="ob-role">
+              <h3>{label}</h3>
+              {!result ? (
+                <p className="ob-muted">本阶段尚无结果。</p>
+              ) : (
+                <>
+                  {result.hypothesis && <p>{result.hypothesis}</p>}
+                  {!result.findings.length && <p className="ob-muted">未找到可引用的原文。</p>}
+                  {result.findings.map((finding) => (
+                    <div key={finding.id} className="ob-finding">
+                      <div className="ob-label">
+                        {ATTRIBUTION[finding.attribution]}
+                        {brief?.pro.includes(finding.id) && ' · 支持依据'}
+                        {brief?.contra.includes(finding.id) && ' · 反对依据'}
+                      </div>
+                      {finding.refs.map((ref, i) => (
+                        <Citation key={i} reference={numbered(ref)} open={(r) => onOpen(job.id, r)} />
+                      ))}
+                      <p>
+                        <strong>分析推断</strong> {finding.inference}
+                      </p>
                     </div>
-                    {finding.refs.map((ref, i) => (
-                      <Citation key={i} reference={numbered(ref)} open={(r) => onOpen(job.id, r)} />
-                    ))}
-                    <p>
-                      <strong>分析推断</strong> {finding.inference}
-                    </p>
-                  </div>
-                ))}
-                {result.gaps.length > 0 && (
-                  <>
-                    <h4>未解决的问题</h4>
-                    <Gaps items={result.gaps} />
-                  </>
-                )}
-              </>
-            )}
-          </section>
-        );
-      })}
-    </details>
+                  ))}
+                  {result.gaps.length > 0 && (
+                    <>
+                      <h4>未解决的问题</h4>
+                      <Gaps items={result.gaps} />
+                    </>
+                  )}
+                </>
+              )}
+            </section>
+          );
+        })}
+      </details>
+    </>
   );
 }
 

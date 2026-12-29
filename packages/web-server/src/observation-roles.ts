@@ -16,6 +16,7 @@ import {
 import type { DiscoveryBudget } from './discovery-runtime.js';
 import { materialSentences } from './observation-evidence.js';
 import { finishAnalysis } from './observation-comparison.js';
+import { settlementQuotes } from './observation-economics.js';
 import { parties, paymentPartyWarning, separateReverseCharge } from './observation-parties.js';
 import {
   conditionalFact,
@@ -74,7 +75,8 @@ function list(raw: unknown, max: number): unknown[] {
   if (!Array.isArray(raw) || raw.length > max) throw Error('INVALID_LIST');
   return raw;
 }
-const gaps = (raw: unknown) => list(raw, 8).map((item) => requiredText(item, 300));
+const gaps = (raw: unknown) =>
+  list(typeof raw === 'string' ? [raw] : raw, 8).map((item) => requiredText(item, 300));
 
 // A number in a longer value, a different period, or a company total is not
 // support for a product claim. Keep decimal points and digit grouping intact.
@@ -86,7 +88,8 @@ function clauses(text: string) {
     .filter(Boolean);
 }
 const quantity =
-  /\p{Nd}|百分之[零一二三四五六七八九十]|[零一二三四五六七八九十百千万亿]+(?:万元|亿元|元|倍|个百分点|成)/u;
+  /\p{Nd}|[一二][零〇一二三四五六七八九]{3}年|百分之[零一二三四五六七八九十]|[零一二三四五六七八九十百千万亿]+(?:万元|亿元|元|倍|个百分点|成)/u;
+const calendarPeriod = /(?<![\p{N}A-Za-z_.+−-])(?:19|20)\d{2}年(?:度|第?[一二三四1-4]季度?)?/gu;
 const financialClaim =
   /(?:利润率|毛利率|利润|盈利|净利|毛利|营收|收入)(?:已|经|同比|环比|实现|确认|实际|为|达到|有|仍|将)*(?:增长|上升|增加|改善|提高|盈利|正(?!证)|负|转正|下降|下滑|翻[倍了]|达)|(?:已确认|实现|获得|增加了)(?:产品)?(?:收入|利润|盈利)|(?:已|已经|开始|成功|实现|持续|仍在|正在)(?:盈利|赚钱|赚到|获利)|扭亏|赚到了?钱|(?:profit|margin|revenue)s?(?:grew|increased|rose|waspositive)|(?:is|became|was)profitable/i;
 const uncertain =
@@ -124,7 +127,11 @@ function qualifiedAnalysis(clause: string) {
   );
 }
 
-function checkAnalysis(values: string[], quotes: string[], kind: 'fact' | 'hypothesis' | 'signal' = 'fact') {
+function checkAnalysis(
+  values: string[],
+  quotes: string[],
+  kind: 'fact' | 'hypothesis' | 'signal' | 'alternative' | 'focus' = 'fact'
+) {
   let deferComparison = false;
   const sentences = quotes.flatMap(materialSentences);
   // A number after "if" or a forecast is not evidence of an actual result.
@@ -132,13 +139,27 @@ function checkAnalysis(values: string[], quotes: string[], kind: 'fact' | 'hypot
     (s) => !/如果|倘若|假设|预计|预测|预期|在.+情况下|若|\b(?:if|forecast|assuming)\b/i.test(s)
   );
   const evidence = new Set(facts.flatMap(clauses));
+  const periods = new Set([...evidence].flatMap((clause) => clause.match(calendarPeriod) ?? []));
+  const quarters = new Set<number>();
+  if (kind === 'focus') {
+    for (const clause of evidence) {
+      for (const [, value] of clause.matchAll(/(?:第|年|[，,]|^)([一二三四1-4])季度?/g))
+        quarters.add(Number(value) || '一二三四'.indexOf(value!) + 1);
+    }
+  }
   const restatements = new Set(facts.map(qualitative));
   for (const value of values) {
     if (overclaim.test(value)) throw Error('INVALID_CLAIM');
     if (sentences.includes(value)) continue;
     for (const clause of clauses(value)) {
       if (evidence.has(clause)) continue;
-      if (quantity.test(clause)) throw Error('INVALID_CLAIM');
+      // Only the complete period from a cited fact is a date. Keep the
+      // original clause for the direction, financial and premise checks.
+      let measured = clause.replace(calendarPeriod, (tag) => periods.has(tag) ? '该期' : tag);
+      if (quarters.size === 1)
+        measured = measured.replace(/(?<![a-z0-9])q([1-4])(?=实付|付款|账单|回单|结算|$)/g,
+          (tag, value) => quarters.has(Number(value)) ? '该季' : tag);
+      if (quantity.test(measured)) throw Error('INVALID_CLAIM');
       // Check a finding before freezing its role. A synthesis retry cannot
       // fix an unsupported trend in a previously completed role.
       if (
@@ -147,14 +168,17 @@ function checkAnalysis(values: string[], quotes: string[], kind: 'fact' | 'hypot
         /上升|增加|增长|下降|提高|下滑|减少|持平|不变|走高|降低/.test(clause) &&
         !qualifiedAnalysis(clause)
       ) {
-        // A tentative payment comparison can be dropped from the draft.
-        // Still validate the rest of this clause and every subsequent clause.
-        if (
-          kind !== 'hypothesis' ||
-          !/^我(?:怀疑|预计)/.test(value) ||
-          !/付款|支付|实付|付费/.test(clause) ||
-          /利润|净利|盈利|毛利|收入|营收/.test(clause)
-        )
+        // Drop the whole proposed explanation, including a contrary
+        // payment trend in its final clause. Continue checking every
+        // amount and financial assertion before accepting the draft.
+        const tentative =
+          (kind === 'hypothesis' && /^我(?:怀疑|预计)/.test(value)) ||
+          (kind === 'alternative' && /^(?:也有?|另有)?可能/.test(value));
+        const payment = /付款|支付|实付|付费/;
+        const financial = /利润|净利|盈利|毛利|收入|营收/;
+        const contrary = kind === 'alternative' && /^环比(?:并|仍)?未/.test(clause) &&
+          payment.test(value) && !financial.test(value);
+        if (!contrary && (!tentative || !payment.test(clause) || financial.test(clause)))
           throw Error('INVALID_COMPARISON');
         deferComparison = true;
       }
@@ -264,7 +288,7 @@ function findings(raw: unknown, role: Role, sent: Passage[], validate: CheckRefs
     const unverifiedIssuer =
       attribution === 'issuer' &&
       refs.some((ref) => sent.find((p) => p.id === ref.passageId)?.kind !== 'filing');
-    const issue = !frozen ? premiseIssue(inference, refs.map((r) => r.quote)) : undefined;
+    const issue = !frozen ? premiseIssue(inference, settlementQuotes(refs, sent)) : undefined;
     return {
       id: role + ':' + index,
       attribution: unverifiedIssuer || issue === paymentPartyWarning ? 'unknown' : attribution,
@@ -345,7 +369,7 @@ function sharedLimitation(quote: string) {
     /(?:未|没有|无|不曾)(?:发生|被|任何|大量)?(?:退款|退回|取消|撤销|冲销|闲置额度|折扣|退出)/g,
     ''
   );
-  return /退出|停用|退款|作废|加价|拒绝|成本.{0,8}(?:升|增)|终止|降价|折扣|取消|冲销|退回|闲置额度|额度.{0,4}(?:闲置|未用完)|新增.{1,8}(?:费用|成本)/.test(
+  return /退出|停用|退款|作废|加价|拒绝|未(?:向[^，,。；;]{1,32})?(?:付款|支付|实付)|未(?:承诺)?续[约购费]|成本.{0,8}(?:升|增)|终止|降价|折扣|取消|冲销|退回|闲置额度|额度.{0,4}(?:闲置|未用完)|新增.{1,8}(?:费用|成本)/.test(
     text
   );
 }
@@ -355,7 +379,8 @@ function parseBrief(
   items: Finding[],
   sent: Passage[],
   inherited: string[],
-  multiRole = false
+  multiRole = false,
+  baseline?: Ref
 ): Brief {
   const input = briefInput(raw);
   const selected = select(
@@ -381,10 +406,14 @@ function parseBrief(
   // Preserve every role finding and its citations. A repeated positive
   // receipt or a missing disclosure is not a second, adverse observation.
   const supporting = new Set(pro.flatMap((f) => f.refs.map((r) => r.quote)));
+  // A redacted inference says nothing about whether two findings agree.
+  // Require a limitation in the cited text even when both carry a warning.
   const unique = challenges.filter(
     (f) =>
       !f.refs.some((r) => supporting.has(r.quote)) ||
-      (!pro.some((p) => p.inference === f.inference) && f.refs.some((r) => sharedLimitation(r.quote)))
+      (f.refs.some((r) => sharedLimitation(r.quote)) &&
+        (f.inference === paymentPartyWarning ||
+          !pro.some((p) => p.inference === f.inference && f.refs.every((r) => p.refs.some((s) => s.quote === r.quote)))))
   );
   const { decision } = input;
   if (decision !== 'defer' && (decision !== 'investigate' || !pro.length)) throw Error('INVALID_DECISION');
@@ -425,7 +454,15 @@ function parseBrief(
     .filter((r) => sent.find((p) => p.id === r.passageId)?.kind === 'filing')
     .map((r) => r.quote);
   const mask = (text: string) => withoutProductNames(text, names);
-  checkAnalysis([focus, alternative, rationale, ...missing].map(mask), quotes);
+  // A request for the prior original may repeat its date. It cannot borrow
+  // the prior's figures or use it to validate this run's factual statements.
+  const priorDates = new Set(baseline?.quote.match(calendarPeriod) ?? []);
+  const requests = missing.map(gap =>
+    mask(gap).replace(calendarPeriod, tag => priorDates.has(tag) ? '上期' : tag)
+  );
+  checkAnalysis([mask(rationale), ...requests], quotes);
+  checkAnalysis([mask(focus)], quotes, 'focus');
+  const tentativeChange = checkAnalysis([mask(alternative)], quotes, 'alternative');
   const deferComparison = claim && checkAnalysis([mask(claim)], quotes, 'hypothesis');
   checkAnalysis(Object.values(signal).map(mask), [], 'signal');
   if (!refs.length) {
@@ -465,7 +502,8 @@ function parseBrief(
     gaps: [...new Set([...missing, ...inherited])],
   };
   if (premiseIssue(focus, quotes)) brief.focus = '先核对原件中的付款方和结算范围';
-  if (premiseIssue(alternative, quotes)) brief.alternative = '原记录也可能对应不同客户、期间或费用项目。';
+  if (tentativeChange || premiseIssue(alternative, quotes))
+    brief.alternative = '原记录也可能对应不同客户、期间或费用项目。';
   const issue = claim && premiseIssue(claim, quotes);
   if (issue) {
     brief.claim = '需核对原文后再判断实际付款情况。';
@@ -559,11 +597,7 @@ export async function runRoles(
       const result = roles[role]!;
       const findings = result.findings.map((f) => ({
         ...f,
-        inference:
-          premiseIssue(
-            f.inference,
-            f.refs.map((r) => r.quote)
-          ) ?? f.inference,
+        inference: premiseIssue(f.inference, settlementQuotes(f.refs, passages)) ?? f.inference,
       }));
       return [role, { ...result, findings }];
     })
@@ -583,7 +617,8 @@ export async function runRoles(
         results.flatMap((r) => r.findings),
         passages,
         inherited,
-        true
+        true,
+        previous?.baseline
       ),
     'INVALID_SYNTHESIS'
   );
@@ -630,7 +665,9 @@ export async function runSelfReview(
       { ...input, pro: pro.map((f) => f.id), contra: contra.map((f) => f.id) },
       items,
       sent,
-      prior?.gaps ?? []
+      prior?.gaps ?? [],
+      false,
+      prior && job.input.explore?.baseline
     );
     return { brief, findings: items };
   }, 'INVALID_SYNTHESIS');

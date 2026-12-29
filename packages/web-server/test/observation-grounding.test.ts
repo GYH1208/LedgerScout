@@ -1367,6 +1367,62 @@ test('a shared paid line may challenge renewal only when the cited text also des
   }
 });
 
+test('a common payment warning cannot collapse a bank rejection and its conflicting purchase record', async () => {
+  const refusal = '远帆团队本季扣款申请被银行拒绝执行，商户入账为零。';
+  const bill = '远帆团队本合同席位不变，第二季度实际付款1620元。';
+  const data = {
+    ...answer(),
+    decision: 'defer',
+    pro: [fact('北岸团队已支付服务费。')],
+    contra: [
+      fact('东岚公司已向远帆团队实际付款。'),
+      { ...fact('第三公司本季已支付服务费。'), refs: [...fact('', 2).refs, ...fact('').refs] },
+    ],
+  };
+  for (const roles of [false, true]) {
+    const { explore } = await review(refusal + bill, data, { roles });
+    const challenges = explore!.roles.challenge!.findings;
+    assert.match(challenges[0]!.inference, /核对付款方/);
+    assert.equal(challenges[0]!.inference, explore!.roles.business!.findings[0]!.inference);
+    assert.deepEqual(explore!.brief!.contra, ['challenge:0', 'challenge:1']);
+    assert.deepEqual(challenges.map((f) => f.refs.map((r) => r.quote)), [[refusal], [bill, refusal]]);
+    assert.doesNotMatch(explore!.brief!.gaps.join(''), /未找到有原文支持的反证/);
+    const duplicate = await review(bill, { ...data, contra: [data.contra[0]!] }, { roles });
+    assert.deepEqual(duplicate.explore!.brief!.contra, []);
+  }
+});
+
+test('channel prepayment, absent renewal commitment and end-user nonpayment retain both sides of the evidence', async () => {
+  const paid = '松湖教育作为经销商，本季已向云杉科技实际支付口语评测工具的渠道预购款，云杉科技确认到账。';
+  const limit = '该款只覆盖本季试点，松湖教育未承诺续购。';
+  const school = '青湾学校是该批口语评测账号的实际使用方，松湖教育已向青湾学校开票，青湾学校截至季末仍未向松湖教育付款。';
+  const combined = [...fact('').refs, ...fact('', 2).refs];
+  const data = {
+    ...answer(),
+    pro: [
+      fact('截至季末，青湾学校在口语评测账号项目上仍未向松湖教育付款，开票不等于实付。', 3),
+      { ...fact('松湖教育作为经销商就口语评测工具渠道预购款向云杉科技实际付款，云杉科技确认到账。'), refs: combined },
+      fact('本季服务商的实际收款来自经销商渠道预购，不能证明终端学校已付款或愿意长期付费。'),
+    ],
+    contra: [
+      { ...fact('松湖教育在本季就口语评测工具的渠道预购款向云杉科技付款，且该款仅覆盖试点、未承诺续购。'), refs: combined },
+      fact('青湾学校是实际使用方、松湖教育已向其开票，但截至季末学校仍未向松湖教育付款。', 3),
+    ],
+    claim: '我预计青湾学校未直接付费，学校长期付费意愿待续购凭据验证。',
+    rationale: '已有确认到账的试点预购实付，先查该款；学校未付款且无续购承诺，其余暂缓。',
+    signal: { ...signal, subject: '青湾学校本季实付' },
+  };
+  for (const roles of [false, true]) {
+    const { explore } = await review(paid + limit + school, data, { roles });
+    const findings = [...explore!.roles.business!.findings, ...explore!.roles.challenge!.findings];
+    assert.deepEqual(findings.map((f) => f.inference), [...data.pro, ...data.contra].map((f) => f.inference));
+    assert.deepEqual(explore!.brief!.contra, ['challenge:0', 'challenge:1']);
+    assert.deepEqual(findings.slice(-2).map((f) => f.refs.map((r) => r.quote)), [[paid, limit], [school]]);
+    assert.equal(explore!.brief!.rationale, data.rationale);
+    assert.equal(explore!.brief!.claim, data.claim);
+  }
+});
+
 test('a paid installation and another free trial are a joint claim, with a counterexample on either side', async () => {
   const text = '同批客户已支付设备安装费，合同约定安装服务一次交付。平台仍在免费试用，试用结束可停用。';
   const job = await review(text, {
@@ -1543,6 +1599,54 @@ test('currency codes and fiscal labels cannot be laundered as literal product na
       { filing: true }
     );
     assert.equal(job.status, 'failed', phrase);
+  }
+});
+
+test('a cited calendar period survives in a finding and a hypothesis without authorizing other numbers', async () => {
+  const bill = '星河团队本合同席位不变，2026年第二季度实际付款3180.50元。';
+  const other = '星河团队2027年第二季度实际付款900元。';
+  const inference = '星河团队在2026年第二季度有一笔实际付款，且合同和席位未变。';
+  const claim = '我预计星河团队2026年第二季度实际付款未增加。';
+  const data = { ...answer(), claim, pro: [fact(inference)], signal: { ...signal, subject: '星河团队' } };
+  for (const roles of [false, true]) {
+    const job = await review(bill + other, data, { roles });
+    const finding = job.explore?.roles.business?.findings[0];
+    assert.equal(finding?.inference, inference, job.error);
+    assert.equal(finding?.refs[0]?.quote, bill);
+    assert.equal(job.explore?.brief?.claim, claim, job.error);
+    for (const wrong of [
+      inference.replace('2026年', '2027年'),
+      inference.replace('2026年', '二〇二七年'),
+      inference.replace('第二季度', '第三季度'),
+      inference.replace('付款', '付款3180.50万元'),
+      inference.replace('付款', '付款2026元'),
+      inference.replace('付款', '付款三万元'),
+      inference.replace('付款', '付款环比上升'),
+      inference.replace('付款', '付款且利润增长'),
+    ]) {
+      const rejected = await review(bill + other, { ...data, pro: [fact(wrong)] }, { roles });
+      assert.equal(rejected.status, 'failed', wrong);
+      assert.equal(rejected.explore?.brief, undefined);
+    }
+    for (const wrong of [claim.replace('2026', '2027'), claim.replace('付款', '付款900元')]) {
+      const rejected = await review(bill + other, { ...data, claim: wrong }, { roles });
+      assert.equal(rejected.status, 'failed', wrong);
+    }
+    const conditional = await review('预计' + bill, data, { roles });
+    assert.equal(conditional.status, 'failed');
+  }
+});
+
+test('one gap may be a string and must pass the same bounds and claim checks as an array element', async () => {
+  const quote = '客户按原价续费并实际支付服务费。';
+  const gap = '同产品上期与本期实付金额及退款明细的可核对原件。';
+  for (const roles of [false, true]) {
+    const run = (gaps: unknown) => review(quote, Object.assign(answer(), { gaps }), { roles });
+    const job = await run(gap);
+    assert.equal(job.explore?.brief?.gaps[0], gap, job.error);
+    for (const bad of [null, {}, 2, '', ' ', '缺'.repeat(301), '实收增加 10 元。', [gap, {}]]) {
+      assert.equal((await run(bad)).status, 'failed', JSON.stringify(bad));
+    }
   }
 });
 

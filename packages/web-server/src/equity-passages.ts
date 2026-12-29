@@ -134,7 +134,11 @@ export function checkedAnalysis(raw: unknown, job: EquityJob, passages: Passage[
   const missingPair = '两期对照缺少双方已读原文引用，未采用本次对照分析。';
   for (const claim of claims) {
     const ids: unknown[] = Array.isArray(claim?.sourceRefs) ? claim.sourceRefs : [];
-    const text = typeof claim?.text === 'string' ? claim.text.trim() : '';
+    // A segment-table introduction is not a locator for a consolidated
+    // figure. Audit the remaining explicit claim and its original references.
+    const text = typeof claim?.text === 'string' ? claim.text.trim().replace(
+      /^(?:同一|这|该)[张份]?分部(?:经营|营业|运营)?(?:利润|损益)?表(?:中|内|显示|列示)?[，,]\s*(?=(?:公司|集团)?合并)/, '',
+    ) : '';
     const inline = text.match(/q_[A-Za-z0-9_-]+/g) ?? [];
     if (
       ids.some((id) => typeof id !== 'string' || !allowed.has(id) || (known.has(id) && !read.has(id))) ||

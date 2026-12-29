@@ -84,6 +84,64 @@ test('a failed draft can be repaired once using only already read evidence and a
   assert.equal(result.task.status, 'completed');
 });
 
+test('an omitted gaps array can be repaired locally without regenerating grounded claims', async t => {
+  const outputDirectory = await mkdtemp(join(tmpdir(), 'ls-claims-'));
+  t.after(() => rm(outputDirectory, { recursive: true, force: true }));
+  const result = await runResearch({
+    input: '查明已付数量及仍缺的材料',
+    outputDirectory,
+    texts: [{ title: '发货通知', text: '已寄出 84 箱，尚缺付款凭证。' }],
+    request: async r => {
+      const reply = await textModel(r);
+      if (!reply.content) return reply;
+      const { evidenceIds } = JSON.parse(reply.content);
+      return { content: JSON.stringify({ claims: [{ text: '寄出84箱，仍缺：付款凭证。', evidenceIds }] }) };
+    },
+  });
+  assert.equal(result.answer, '寄出84箱，仍缺：付款凭证。');
+  assert.equal(result.task.budget.models, 2);
+  assert.equal(result.task.status, 'partial');
+  assert.match(result.warnings.join(''), /付款凭证/);
+  const parse = (data: unknown) => readReport(JSON.stringify(data), new Set(result.citedEvidenceIds), result.evidence);
+  assert.deepEqual(parse({ claims: result.claims?.map(c => ({ ...c, text: '寄出84箱。' })) })?.warnings, []);
+  assert.equal(parse({ claims: result.claims, gaps: 'bad' }), undefined);
+  assert.equal(parse({ claims: [] }), undefined);
+});
+
+test('a continuing term cites both the original provision and its already corroborated amendment', async t => {
+  const outputDirectory = await mkdtemp(join(tmpdir(), 'ls-continuity-'));
+  t.after(() => rm(outputDirectory, { recursive: true, force: true }));
+  const result = await runResearch({
+    input: '哪条约定改动了？数据备份周期仍有效吗？',
+    outputDirectory,
+    texts: [
+      { title: '服务约定', text: '原协议约定服务配额16个，数据备份周期30天。' },
+      { title: '服务约定', text: '补充协议仅将服务配额改为12个，其余条款继续有效。' },
+      { title: '报价', text: '拟改成60天，但未采纳。' },
+    ],
+    request: async r => {
+      const reply = await textModel(r);
+      if (!reply.content) return reply;
+      const [original, amendment, quote] = JSON.parse(reply.content).evidenceIds;
+      return { content: JSON.stringify({ claims: [
+        { text: '原协议约定备份周期为30天。', evidenceIds: [original] },
+        { text: '备份周期30天，未发生改动。', evidenceIds: [original] },
+        { text: '服务配额从16个改为12个，其余条款继续有效。', evidenceIds: [original, amendment] },
+        { text: '60天的报价未采纳。', evidenceIds: [quote] },
+      ], gaps: [] }) };
+    },
+  });
+  assert.equal(result.task.status, 'completed');
+  const [a, b, c] = result.evidence.map(e => e.id);
+  assert.deepEqual(result.claims?.map(c => c.evidenceIds), [[a], [a, b], [a, b], [c]]);
+  const changed = readReport(JSON.stringify({ claims: [
+    { text: '服务配额仍为16个。', evidenceIds: [a] },
+    { text: '补充协议修改配额。', evidenceIds: [a, b] },
+  ], gaps: [] }), new Set(result.citedEvidenceIds), result.evidence);
+  assert.deepEqual(changed?.report.claims?.[0]?.evidenceIds, [a]);
+  assert.match(changed?.warnings.join('') ?? '', /条款|变更/);
+});
+
 test('a follow-up cannot silently omit a document that changes the order terms', async (t) => {
   const outputDirectory = await mkdtemp(join(tmpdir(), 'ls-amended-'));
   t.after(() => rm(outputDirectory, { recursive: true, force: true }));
@@ -123,6 +181,22 @@ test('short text references resolve only to records in the current tool result',
   assert.equal(aliases.get(code), evidence[0]!.id);
   assert.equal(aliases.size, 1);
   assert.equal(JSON.parse(input[0]!.content).records[0].id, evidence[0]!.id);
+});
+
+test('inline citation IDs are removed only for references checked on this claim', () => {
+  const a = 'e_12345678_read';
+  const b = 'e_87654321_read';
+  const aliasA = 'e_r12345678_1';
+  const aliasB = 'e_r87654321_2';
+  const parse = (text: string, evidenceIds: string[]) => readReport(JSON.stringify({
+    claims: [{ text, evidenceIds }], gaps: [],
+  }), new Set([a, b]), [{ id: a }, { id: b }] as any, new Map([[aliasA, a], [aliasB, b]]));
+  const parsed = parse(`初定12个月（${aliasA}），现为9个月 [${a}, ${aliasB}]（已确认）。`, [aliasA, aliasB]);
+  assert.equal(parsed?.report.answer, '初定12个月，现为9个月（已确认）。');
+  assert.deepEqual(parsed?.report.citedEvidenceIds, [a, b]);
+  assert.equal(parse(`文本中的订单标签（e_widget）不变。`, [a])?.report.answer, '文本中的订单标签（e_widget）不变。');
+  assert.equal(parse(`（${aliasA}）`, [aliasA]), undefined);
+  assert.deepEqual(parse(`引用（${aliasB}）。`, [a])?.report.citedEvidenceIds, [a]);
 });
 
 test('the order prompt distinguishes the subscriber from the payer and cancellation from expiry', async () => {

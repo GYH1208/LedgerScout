@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { equityApi } from './equity-api.js';
+import { buildTrend } from './equity-trend.mjs';
 import './equity-comparison.css';
 
 const LABELS = {
@@ -69,10 +70,13 @@ function Valuation({ symbol, data, onEstimate }) {
   </section>;
 }
 
-function Value({ field, cell }) {
-  if (cell.value == null) return <><b>—</b><small className="eq-warning-text">{cell.reason}</small></>;
+const metricValue = (field, value) => field === 'netMargin' ? number(value) + '%' : scaled(value);
+
+function Value({ field, cell, showUnit = false }) {
+  if (!Number.isFinite(cell.value) || !cell.basis) return <><b>—</b>
+    <small className="eq-warning-text">{cell.reason || '缺少可核验数据'}</small></>;
   const margin = field === 'netMargin';
-  return <><b>{margin ? number(cell.value) + '%' : scaled(cell.value)}</b>
+  return <><b>{metricValue(field, cell.value)}{showUnit && !margin && ' 亿美元'}</b>
     {['yoy', 'qoq'].map(key => {
       const change = cell[key];
       if (!change) return null;
@@ -84,16 +88,159 @@ function Value({ field, cell }) {
   </>;
 }
 
-function Financials({ result, companies, openCompany }) {
-  const [field, setField] = useState('revenue');
+function TrendPlot({ trend, field, onSelect, radioRef }) {
+  const { points, zero, selected } = trend;
+  const name = useId(), scroller = useRef(null);
+  const margin = field === 'netMargin';
+  useLayoutEffect(() => {
+    // Fit complete periods: a clipped leading minus sign reverses the meaning
+    // of the first visible label. Keep the selected radio on screen on resize.
+    const box = scroller.current;
+    function fit() {
+      if (!box.clientWidth) return;
+      const labels = Array.from(box.querySelectorAll('.eq-trend-value'), node => node.scrollWidth);
+      const count = Math.max(1, Math.floor(box.clientWidth / Math.max(70, ...labels.map(n => n + 22))));
+      box.style.setProperty('--visible', count);
+      box.dataset.scrollable = String(points.length > count);
+      const radio = radioRef.current;
+      const left = radio.getBoundingClientRect().left - box.getBoundingClientRect().left;
+      if (left < -1 || left + radio.offsetWidth > box.clientWidth + 1)
+        box.scrollLeft += left - Math.floor(count / 2) * box.clientWidth / count;
+    }
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [selected.end, field, points.length, radioRef]);
+  return <>
+    <div className="eq-trend-scroll" ref={scroller}>
+      <div className="eq-trend-plot" role="radiogroup" aria-label={LABELS[field] + '趋势，按报告截止日选择'}
+        style={{ '--count': points.length, '--zero': zero + '%' }}>
+        {points.map(({ start, end, cell, y, connect, gap, otherBasis }, i) => {
+          const active = selected.end === end;
+          const text = y == null ? (otherBasis ? '口径不同' : '缺值') : metricValue(field, cell.value);
+          const description = y == null ? (otherBasis ? '口径不同，选择以切换' : cell.reason || '缺少可核验数据')
+            : text + (margin ? '' : ' 亿美元');
+          return <label key={end} className="eq-trend-period" data-active={active} data-negative={cell.value < 0}>
+            <input type="radio" name={name} value={end} checked={active} ref={active ? radioRef : null}
+              aria-label={start + ' 至 ' + end + '，' + LABELS[field] + ' ' + description + (gap ? '，与前一期不连续' : '')}
+              onChange={() => onSelect(end)} />
+            <span className="eq-trend-track" aria-hidden="true" style={{ '--y': y + '%' }}>
+              {gap && <span className="eq-trend-gap">间断</span>}
+              {connect && <svg className="eq-trend-line">
+                <line x1="0" x2="100%" y1={points[i - 1].y + '%'} y2={y + '%'} />
+              </svg>}
+              {y != null && (margin ? <span className="eq-trend-dot" /> : <span
+                className={cell.value === 0 ? 'eq-trend-flat' : 'eq-trend-bar'}
+                style={{ top: Math.min(zero, y) + '%', height: Math.abs(y - zero) + '%' }} />)}
+              <span className={y == null ? 'eq-trend-blank' : 'eq-trend-value'}>{text}</span>
+            </span>
+            <time dateTime={end} aria-hidden="true">{end.slice(0, 4)}<br />{end.slice(5)}</time>
+          </label>;
+        })}
+      </div>
+    </div>
+    <p className="eq-trend-hint">左右滑动或用方向键查看其他报告期</p>
+  </>;
+}
+
+function DisclosureSources({ cell, filings }) {
+  return <>
+    <p>SEC 科目 · {cell.basis.split('/').join('、')}</p>
+    {cell.sources.map(source => {
+      const accession = source.split('|')[1];
+      const filing = accession && filings?.find(item => item.accession === accession);
+      return <p key={source}><span className="eq-mono">{source}</span>
+        {/^https:\/\/(?:www\.)?sec\.gov\//i.test(filing?.url) && <a href={filing.url} target="_blank" rel="noreferrer">
+          {filing.form} · {filing.filed} · SEC 原文 ↗</a>}
+      </p>;
+    })}
+    {cell.yoy?.baseEnd && <p>同比基期截至 {cell.yoy.baseEnd}</p>}
+    {cell.qoq?.baseEnd && <p>环比基期截至 {cell.qoq.baseEnd}</p>}
+  </>;
+}
+
+function PeriodHistory({ symbol, history, frequency, field, setField, filings }) {
+  const [selectedEnd, setSelectedEnd] = useState(), [expanded, setExpanded] = useState();
+  const rowRef = useRef(null), radioRef = useRef(null), id = useId();
+  const trend = buildTrend(history, field, frequency, selectedEnd);
+  const { selected, points, basisEnd } = trend;
+  const hasSources = selected.cell.sources.length > 0;
+  const period = frequency === 'quarterly' ? '单季' : '年度';
+  const unit = field === 'netMargin' ? '净利率变化用百分点' : '金额单位为亿美元';
+  function select(end) {
+    setSelectedEnd(end);
+    setExpanded(undefined);
+  }
+  function locate() {
+    if (hasSources) setExpanded(selected.end);
+    const row = rowRef.current;
+    (row.querySelector('button') ?? row).focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+  return <section className="eq-period-history" aria-label={symbol + ' 报告期变化'}>
+    <div className="eq-inline"><h2>{symbol} · 报告期变化</h2>
+      <select aria-label="历史指标" value={field} onChange={e => { setField(e.target.value); setExpanded(undefined); }}>
+        {Object.entries(LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
+    </div>
+    <div className="eq-trend">
+      <div className="eq-trend-caption">
+        <b>{period}{LABELS[field]} · {field === 'netMargin' ? '%' : '亿美元'}</b>
+        <span>按截止日排列，点选查看详情</span>
+      </div>
+      <TrendPlot trend={trend} field={field} onSelect={select} radioRef={radioRef} />
+      {points.some(p => p.otherBasis) && <p className="eq-trend-note">
+        仅绘制与 {basisEnd} 同口径的数值。点选“口径不同”可切换。</p>}
+      <div className="eq-trend-detail">
+        <div aria-live="polite" aria-atomic="true">
+          <p>{selected.start} 至 {selected.end} · {LABELS[field]}</p>
+          <Value field={field} cell={selected.cell} showUnit />
+        </div>
+        <button type="button" className="eq-button" onClick={locate}>{hasSources ? '查看该期来源' : '定位到表格'} ↓</button>
+      </div>
+    </div>
+    <div className="eq-table-wrap"><table>
+      <caption>快照内最近 {history.length} 个{period} · {unit}</caption>
+      <thead><tr><th scope="col">报告期间</th><th scope="col">{LABELS[field]}及变化</th><th scope="col">披露依据</th></tr></thead>
+      <tbody>{history.map(row => {
+        const cell = row.metrics[field], active = selected.end === row.end;
+        const open = expanded === row.end, sourceId = id + row.end;
+        return <Fragment key={row.end}>
+          <tr ref={active ? rowRef : null} tabIndex={-1} aria-current={active ? 'true' : undefined}>
+            <td>{row.start}<br />至 {row.end}{active && <small>已选</small>}</td>
+            <td><Value field={field} cell={cell} /></td>
+            <td>{cell.sources.length ? <button type="button" className="eq-link" aria-expanded={open}
+              aria-controls={sourceId} aria-label={(open ? '收起' : '查看') + row.end + ' 来源'}
+              onClick={() => { setSelectedEnd(row.end); setExpanded(open ? undefined : row.end); }}>
+              {open ? '收起来源' : '查看来源'}
+            </button> : '—'}</td>
+          </tr>
+          {cell.sources.length > 0 && <tr id={sourceId} hidden={!open}>
+            <td colSpan={3} className="eq-period-sources">
+              <DisclosureSources cell={cell} filings={filings} />
+              <button type="button" className="eq-link" onClick={() => {
+                radioRef.current.focus({ preventScroll: true });
+                radioRef.current.scrollIntoView({ block: 'center', inline: 'nearest' });
+              }}>返回趋势图 ↑</button>
+            </td>
+          </tr>}
+        </Fragment>;
+      })}</tbody>
+    </table></div>
+  </section>;
+}
+
+function Financials({ result, companies, openCompany, field, setField }) {
   const { columns, history, frequency } = result;
   const main = columns[0], quarterly = frequency === 'quarterly';
+  const snapshot = column => companies.find(c => c.security.symbol === column.symbol && c.fetchedAt === column.fetchedAt);
   return <>
     <div className="eq-table-wrap">
       <table>
         <caption>{result.historical ? '历史快照' : '快照对比'} · 最近{quarterly ? '单季' : '年度'} · 金额单位为亿美元</caption>
         <thead><tr><th scope="col">SEC 财务披露</th>{columns.map(column => {
-          const company = companies.find(c => c.security.symbol === column.symbol && c.fetchedAt === column.fetchedAt);
+          const company = snapshot(column);
           return <th scope="col" key={column.symbol}>{company
             ? <button className="eq-link" onClick={() => openCompany(company)}>{column.symbol} ↗</button>
             : column.symbol}<small>{column.industry}</small></th>;
@@ -116,26 +263,8 @@ function Financials({ result, companies, openCompany }) {
       {[...new Set(Object.values(column.metrics ?? {}).flatMap(cell => cell.sources))].map(source =>
         <p key={source} className="eq-mono">{source}</p>)}
     </div>)}</details>
-    {history.length > 0 && <section className="eq-period-history">
-      <div className="eq-inline"><h2>{main.symbol} · 报告期变化</h2>
-        <select aria-label="历史指标" value={field} onChange={e => setField(e.target.value)}>
-          {Object.entries(LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-        </select>
-      </div>
-      <div className="eq-table-wrap"><table>
-        <caption>快照内最近 {history.length} 个{quarterly ? '单季' : '年度'} · {field === 'netMargin' ? '净利率变化用百分点' : '金额单位为亿美元'}</caption>
-        <thead><tr><th scope="col">报告期间</th><th scope="col">{LABELS[field]}及变化</th><th scope="col">披露依据</th></tr></thead>
-        <tbody>{history.map(row => <tr key={row.end}>
-          <td>{row.start}<br />至 {row.end}</td>
-          <td><Value field={field} cell={row.metrics[field]} /></td>
-          <td>{row.metrics[field].sources.length ? <details>
-            <summary>查看来源</summary>{row.metrics[field].sources.map(source => <p className="eq-mono" key={source}>{source}</p>)}
-            {row.metrics[field].yoy?.baseEnd && <p>同比基期截至 {row.metrics[field].yoy.baseEnd}</p>}
-            {row.metrics[field].qoq?.baseEnd && <p>环比基期截至 {row.metrics[field].qoq.baseEnd}</p>}
-          </details> : '—'}</td>
-        </tr>)}</tbody>
-      </table></div>
-    </section>}
+    {history.length > 0 && <PeriodHistory symbol={main.symbol} history={history} frequency={frequency}
+      field={field} setField={setField} filings={snapshot(main)?.filings} />}
   </>;
 }
 
@@ -148,6 +277,7 @@ export default function EquityComparison({ pool, companies, openCompany, openPoo
   };
   const [symbol, setSymbol] = useState(first), [peers, setPeers] = useState(() => sameSector(first));
   const [frequency, setFrequency] = useState('quarterly'), [assumption, setAssumption] = useState(null);
+  const [field, setField] = useState('revenue');
   const [response, setResponse] = useState(null), [revision, setRevision] = useState(0);
   const versions = companies.map(c => [c.fetchedAt, c.prices?.fetchedAt]);
   const key = JSON.stringify([symbol, peers, frequency, assumption, revision, versions]);
@@ -190,7 +320,7 @@ export default function EquityComparison({ pool, companies, openCompany, openPoo
           {!result.valuation && <p className="eq-warning">{symbol} · {result.columns[0].reason}。估值暂不可用。</p>}
           {result.valuation && <Valuation key={symbol} symbol={symbol} data={result.valuation} onEstimate={setAssumption} />}
           <h2>公司财务对比</h2>
-          <Financials result={result} companies={companies} openCompany={openCompany} />
+          <Financials result={result} companies={companies} openCompany={openCompany} field={field} setField={setField} />
           <p className="eq-muted">本机计算于 {time(result.now)} · 获取时间均为北京时间，报告期间以 SEC 披露为准。</p>
         </>}
     </>}

@@ -27,6 +27,7 @@ const question = '一个人可以同时指挥好几个 AI';
 const interruptedQuestion = '刚保存的拆解能恢复吗？';
 const singleQuestion = '这家测试服务商能持续获得额外付费吗？';
 const quarterQuestion = '核对甲团队的季度实际付款';
+const costQuestion = '分拣业务本季新增实收能覆盖对应支出吗？';
 const claim = '同一团队下季还会为额外测试分钟付费。';
 const fixture = (id) => observationCases.find((c) => c.id === id);
 const paid = fixture('testing-paid'),
@@ -75,7 +76,15 @@ async function model(request) {
     await once(request.signal, 'abort');
     throw Error('CANCELLED');
   }
-  if (role === 'single' && question === quarterQuestion) {
+  if (role === 'single' && question === costQuestion) {
+    const reply = JSON.parse((await offlineObservationModel(request)).content);
+    reply.decision = 'investigate';
+    reply.pro = [1, 2].map(sentence => ({
+      attribution: 'customer', inference: '核对同批客户的结算与成本。', refs: [{ passageId: 'p_1', sentence }],
+    }));
+    return { content: JSON.stringify(reply) };
+  }
+  if (role === 'single' && question.startsWith(quarterQuestion)) {
     return { content: JSON.stringify({
       decision: 'investigate', focus: '先查下一次结算', alternative: '也可能是临时需求',
       rationale: '待查合同原件', gaps: [], contra: [],
@@ -502,14 +511,16 @@ async function checkSingleRun() {
   await button('拒绝建议').click();
   await page.getByText(/已拒绝建议/).waitFor();
   const nextCheck = new Date(Date.now() + 120 * 86400000).toISOString().slice(0, 10);
-  await button('已检查，维持原判').click();
-  const form = page.getByRole('form', { name: '维持原判' });
+  const result = page.locator('.ob-check-result');
+  assert.equal(await result.innerText(), 'v1 尚未登记检查');
+  await button('登记检查').click();
+  const form = page.getByRole('form', { name: '登记检查' });
   await form.getByLabel('下次检查日期').fill(nextCheck);
   await form.locator('summary').click();
   const gap = original[0].gaps[0];
   await form.getByRole('checkbox', { name: gap }).check();
   await button('确认登记').click();
-  await page.locator('.ob-checks summary').waitFor();
+  await result.filter({ hasText: /最近检查.*维持 v1 原判/ }).waitFor();
   assert.deepEqual(writes.at(-1), {
     path: path + '/checks',
     body: { expectedVersion: 1, nextCheck, resolvedGaps: [gap] },
@@ -520,8 +531,13 @@ async function checkSingleRun() {
   assert.ok((await historyRow(singleQuestion).innerText()).includes(nextCheck));
   assert.deepEqual((await detail()).versions, original);
   assert.equal((await detail()).checks.length, 1);
-  await page.locator('.ob-checks summary').click();
+  await page.locator('.ob-checks > summary').click();
   await page.locator('.ob-checks').getByText(gap, { exact: true }).waitFor();
+  assert.deepEqual(await page.locator('.ob-timeline > li:not(.ob-research-event) strong').allTextContents(), [
+    '保存观察', '确认判断 v1', '维持 v1 原判', '下次检查',
+  ]);
+  assert.equal(await page.locator('.ob-scheduled time').getAttribute('datetime'), nextCheck);
+  assert.match(await result.innerText(), /维持 v1 原判/);
   await capture('check-desktop');
   assert.deepEqual(models.slice(start), ['single', 'single', 'single']);
 }
@@ -597,15 +613,44 @@ async function compareReceipts() {
   await historyRow(paid.question).click();
   await heading(second).waitFor();
   const versions = page.locator('.ob-versions');
-  await versions.locator('summary').click();
-  assert.deepEqual(await versions.locator('.ob-prose').allTextContents(), [first, second]);
-  await versions.scrollIntoViewIfNeeded();
-  await capture('versions-desktop');
+  await versions.locator(':scope > summary').click();
+  const pair = versions.locator('[data-field="view"]');
+  const changesOnly = versions.getByRole('checkbox', { name: '只看变化' });
+  assert.equal(await changesOnly.isChecked(), true);
+  assert.deepEqual(await pair.locator('.ob-prose').allTextContents(), [first, second]);
+  assert.equal(await versions.locator('[data-changed=false]').count(), 0);
+  const top = () => pair.locator('dd').evaluateAll((cells) => cells.map((c) => c.getBoundingClientRect().top));
+  const [a, b] = await top();
+  assert.equal(a, b);
+  await changesOnly.uncheck();
+  assert.equal(await versions.locator('[data-field="horizonMonths"][data-changed=false]').count(), 1);
+  await changesOnly.check();
+  const picker = versions.getByRole('combobox', { name: '对照版本 B' });
+  await picker.selectOption('0');
+  await versions.getByText('已选择同一版本').waitFor();
+  await picker.selectOption('1');
+  async function captureVersions(size) {
+    await versions.evaluate((el) => {
+      const main = el.closest('.eq-main');
+      main.scrollBy({
+        top: el.getBoundingClientRect().top - main.getBoundingClientRect().top - 10,
+        behavior: 'instant',
+      });
+    });
+    await capture('versions-' + size);
+  }
+  await captureVersions('desktop');
+  await versions.getByText(/^v1 原文 · /).click();
   await evidence(
     versions.locator('.ob-citation').filter({ hasText: paid.requiredQuote }),
     paid.requiredQuote,
   );
   await page.setViewportSize(mobile);
+  const [firstTop, secondTop] = await top();
+  assert.ok(firstTop < secondTop);
+  assert.deepEqual(await pair.locator('.ob-version-id').allTextContents(), ['v1', 'v2']);
+  await captureVersions('mobile');
+  await versions.getByText(/^v2 原文 · /).click();
   await evidence(
     versions.locator('.ob-citation').filter({ hasText: restated.requiredQuote }),
     restated.requiredQuote,
@@ -722,6 +767,65 @@ async function checkBusinessRecovery() {
   assert.equal('notes' in writes.at(-1).body, false);
 }
 
+async function checkAmountCharts() {
+  const first = '甲团队本合同席位不变，一季度实际付款80元。';
+  const current = '甲团队本合同席位不变，二季度实际付款100元。';
+  const start = models.length;
+  await button('新建观察').click();
+  await label('我的观察').fill(quarterQuestion + '变化');
+  await verify([{ title: '一季度账单', text: first }], { deep: false });
+  await confirm('对照同一合同的季度实付', 1);
+  await verify([{ title: '二季度账单', text: current }], { deep: false, baseline: first });
+  const bars = page.locator('.ob-payments');
+  await bars.waitFor();
+  assert.match(await bars.innerText(), /\+20 元.*\+25%/s);
+  await evidence(bars.getByRole('button').first(), first);
+  await evidence(bars.getByRole('button').last(), current);
+  await bars.scrollIntoViewIfNeeded();
+  await capture('quarterly-payments');
+  await page.setViewportSize(mobile);
+  await bars.scrollIntoViewIfNeeded();
+  await capture('quarterly-mobile');
+  await page.setViewportSize(desktop);
+
+  const money = '本季分拣新增实收 84 万元，对应新增推理费用 53 万元、新增人工复核费用 38 万元。';
+  const scope = '以上三项覆盖同一批客户，账款均已结清且没有退款。';
+  await button('新建观察').click();
+  await label('我的观察').fill(costQuestion);
+  await verify([{ title: '同一批客户结算单', text: money + scope }], { deep: false });
+  const panel = page.locator('.ob-costs');
+  await panel.waitFor();
+  await evidence(button('计算原文 1'), money);
+  await evidence(button('计算原文 2'), scope);
+  const saved = writes.length;
+  const headline = panel.locator('figcaption');
+  assert.match(await headline.innerText(), /原始记录.*缺口 7 万元/);
+  await panel.locator('summary').click();
+  await panel.scrollIntoViewIfNeeded();
+  await capture('costs-desktop');
+  const slider = panel.getByRole('slider');
+  await slider.press('ArrowLeft');
+  assert.match(await headline.innerText(), /假设试算.*缺口 6 万元/);
+  await panel.getByRole('button', { name: /调至收支平衡/ }).click();
+  assert.match(await headline.innerText(), /刚好覆盖/);
+  assert.equal(await slider.inputValue(), '31');
+  assert.match(await page.locator('.ob-calculation').innerText(), /−7 万元/);
+  await page.setViewportSize({ width: 320, height: 740 });
+  await panel.scrollIntoViewIfNeeded();
+  await capture('costs-mobile');
+  await panel.getByRole('button', { name: '恢复原值' }).click();
+  assert.equal(await slider.inputValue(), '38');
+  await panel.getByRole('combobox').selectOption('0');
+  assert.equal(await slider.inputValue(), '53');
+  await slider.press('Home');
+  assert.match(await headline.innerText(), /结余 46 万元/);
+  await panel.locator('summary').click();
+  await headline.getByText(/原始记录.*缺口 7 万元/).waitFor();
+  assert.equal(writes.length, saved);
+  assert.deepEqual(models.slice(start), ['single', 'single', 'single']);
+  await page.setViewportSize(desktop);
+}
+
 async function checkConflictingBills() {
   const first = '甲团队本合同席位不变，一季度实际付款80元。';
   const current = '甲团队本合同席位不变，二季度实际付款100元。';
@@ -737,11 +841,22 @@ async function checkConflictingBills() {
   const panel = page.locator('.ob-comparison');
   await panel.waitFor();
   assert.match(await panel.innerText(), /不同|冲突/);
+  assert.equal(await panel.locator('.ob-payments').count(), 0);
+  assert.match(await page.locator('.ob-brief').innerText(), /结算记录有冲突/);
+  assert.doesNotMatch(await page.locator('.ob-brief').innerText(), /本轮未找到直接反证/);
+  await evidence(button('冲突原文 1'), conflict);
   const quotes = panel.locator('.ob-citation');
   assert.equal(await quotes.count(), 3);
   for (const text of [first, current, conflict]) await evidence(quotes.filter({ hasText: text }), text);
   await panel.scrollIntoViewIfNeeded();
   await capture('conflicting-bills');
+  const matrix = page.locator('.ob-relations');
+  await matrix.locator('summary').click();
+  await evidence(matrix.getByRole('row').filter({ hasText: '冲突记录' }).getByRole('button'), conflict);
+  await page.setViewportSize(mobile);
+  await matrix.scrollIntoViewIfNeeded();
+  await capture('relations-mobile');
+  await page.setViewportSize(desktop);
 }
 
 async function checkCommonEvidence() {
@@ -753,6 +868,11 @@ async function checkCommonEvidence() {
   assert.equal(await button('支持原文 1').count(), 0);
   assert.equal(await button('反方原文 1').count(), 0);
   await evidence(button('共同依据原文 1'), quote);
+  const relation = page.locator('.ob-relations');
+  await relation.locator('summary').click();
+  assert.equal(await relation.locator('tbody tr').count(), 1);
+  assert.deepEqual(await relation.locator('td').allTextContents(), ['引用', '引用', '共同依据']);
+  await evidence(relation.getByRole('button'), quote);
   await page.getByText('三方分析与原文', { exact: true }).click();
   await page.getByText(/为共同依据.*不同解读/).waitFor();
   assert.equal(await page.locator('.ob-role .ob-citation').filter({ hasText: quote }).count(), 2);
@@ -767,6 +887,36 @@ async function checkCommonEvidence() {
   const note = jobs[0].explore.brief.reviewNote;
   assert.ok(note);
   assert.equal(await page.locator('.ob-review-note').innerText(), '本机复核 ' + note);
+}
+
+async function checkObservationFilters() {
+  const start = models.length, saved = writes.length;
+  const history = page.getByRole('navigation', { name: '观察历史' });
+  const filters = page.getByRole('group', { name: '筛选观察历史' });
+  async function select(name) {
+    const choice = filters.getByRole('button', { name, exact: true });
+    await choice.click();
+    assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+  }
+  await select('有冲突');
+  await historyRow(quarterQuestion).waitFor();
+  assert.equal(await history.locator('.ob-history-item').count(), 1);
+  await select('到期');
+  await history.getByText('暂时没有到期的观察。').waitFor();
+  await select('待核对');
+  await historyRow(costQuestion).waitFor();
+  await page.setViewportSize(mobile);
+  await button('展开观察历史').click();
+  await select('有冲突');
+  await historyRow(quarterQuestion).waitFor();
+  assert.equal(await historyRow(costQuestion).count(), 0);
+  await capture('history-filter-mobile');
+  await select('全部');
+  await historyRow(costQuestion).waitFor();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize(desktop);
+  assert.equal(writes.length, saved);
+  assert.equal(models.length, start);
 }
 
 async function otherEntrances() {
@@ -803,8 +953,10 @@ try {
   await checkPrefill();
   await checkFrameRecovery();
   await checkBusinessRecovery();
+  await checkAmountCharts();
   await checkCommonEvidence();
   await checkConflictingBills();
+  await checkObservationFilters();
   await otherEntrances();
   assert.deepEqual(wiki, ['query', 'article']);
   assert.deepEqual(errors, []);
@@ -822,7 +974,10 @@ try {
         'interrupted brief and failed frame recovery, draft isolation, unavailable company cache',
         'failed business stage identified and resumed without re-running industry or pasting again',
         'one common citation with both original readings, local review note for unchanged renewal price',
+        'quarterly payment chart, local cost trial and linked originals at desktop and mobile widths',
+        'one row per unique quote across the two sides and a separate clickable settlement conflict',
         'conflicting bills keep both current quotes and the previous baseline independently readable',
+        'due, pending and conflict filters across desktop and mobile without edits or new requests to suppliers',
         'reject, revise, compare versions and reopen historical evidence',
         'cached company prefill without starting research or editing the pool',
         'market, scan, general research and Ethereum entry points',

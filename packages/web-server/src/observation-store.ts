@@ -133,11 +133,66 @@ export class ObservationStore {
         version: Number(row.version ?? 0),
       };
   }
-  list(before = Number.MAX_SAFE_INTEGER) {
+  list(before = Number.MAX_SAFE_INTEGER, filter: 'all' | 'due' | 'pending' | 'conflict' = 'all') {
     if (!Number.isSafeInteger(before) || before < 1) throw Error('Invalid observation cursor');
+    const today = beijingDate();
+    const dueRecords = `
+      SELECT v.observation_id AS id, v.rowid AS version_id, json_extract(coalesce(c.body,v.body),'$.nextCheck') AS due_date
+      FROM observation_versions v
+      LEFT JOIN observation_checks c ON c.id=(
+        SELECT max(id) FROM observation_checks WHERE observation_id=v.observation_id AND version=v.version
+      )
+      WHERE v.version=(SELECT max(version) FROM observation_versions WHERE observation_id=v.observation_id)
+        AND due_date<=?`;
+
+    // Keep the potentially large job bodies in SQLite. Only the matching IDs
+    // reach the page, whose versions and checks are verified by effectiveVersion.
+    const finished = `
+      FROM observation_jobs link JOIN discovery_jobs j ON j.id=link.job_id
+      WHERE link.observation_id=o.id AND j.resumed_by IS NULL
+        AND json_extract(j.body,'$.status') IN ('completed','partial')
+        AND json_extract(j.body,'$.explore.stage')='done'`;
+    const thisVersion = `json_extract(j.body,'$.input.explore.expectedVersion')=coalesce(v.version,0)`;
+    // Use the latest finished run for the current version, including the one
+    // that established it. Rejecting a draft leaves its comparison on record.
+    const review = `(
+      SELECT CASE
+        WHEN json_type(j.body,'$.explore.comparison.conflict')='object'
+          OR json_extract(j.body,'$.explore.comparison.conflictPeriod') IN ('previous','current') THEN 'conflict'
+        WHEN json_extract(j.body,'$.explore.comparison.direction') IN ('insufficient','not-comparable')
+          OR json_extract(j.body,'$.explore.outcome')='insufficient' THEN 'pending'
+        ELSE 'settled' END
+      ${finished}
+        AND (${thisVersion} OR j.id=json_extract(v.body,'$.jobId'))
+      ORDER BY link.rowid DESC LIMIT 1
+    )`;
+    const pending = `
+      EXISTS (
+        SELECT value FROM json_each(v.body,'$.gaps')
+        EXCEPT
+        SELECT resolved.value FROM observation_checks c, json_each(c.body,'$.resolvedGaps') resolved
+        WHERE c.observation_id=o.id AND c.version=v.version
+      ) OR EXISTS (
+        SELECT 1 ${finished} AND ${thisVersion}
+          AND json_extract(j.body,'$.explore.outcome')='draft'
+          AND json_type(j.body,'$.explore.brief')='object'
+          AND NOT EXISTS (SELECT 1 FROM observation_decisions d WHERE d.job_id=j.id)
+      ) OR ${review} IN ('conflict','pending')`;
+    const current = `
+      LEFT JOIN observation_versions v ON v.rowid=(
+        SELECT rowid FROM observation_versions WHERE observation_id=o.id ORDER BY version DESC LIMIT 1
+      )`;
+    const scope = {
+      all: '',
+      due: `AND o.id IN (SELECT id FROM (${dueRecords}))`,
+      pending: `AND (${pending})`,
+      conflict: `AND ${review}='conflict'`,
+    }[filter];
     const rows = this.db
-      .prepare('SELECT rowid,id FROM observations WHERE rowid<? ORDER BY rowid DESC LIMIT 21')
-      .all(before);
+      .prepare(`SELECT o.rowid, o.id FROM observations o
+        ${filter === 'pending' || filter === 'conflict' ? current : ''}
+        WHERE o.rowid<? ${scope} ORDER BY o.rowid DESC LIMIT 21`)
+      .all(before, ...(filter === 'due' ? [today] : []));
     const summary = (row: Row) => {
       const item = this.get(String(row.id))!;
       const latestJobId = this.db
@@ -146,18 +201,10 @@ export class ObservationStore {
       return { ...item, latestJobId, latest: this.effectiveVersion(item.id, item.version) };
     };
     const due =
-      before === Number.MAX_SAFE_INTEGER
+      filter === 'all' && before === Number.MAX_SAFE_INTEGER
         ? this.db
-            .prepare(
-              `SELECT v.observation_id AS id, json_extract(coalesce(c.body,v.body),'$.nextCheck') AS due_date
-               FROM observation_versions v
-               LEFT JOIN observation_checks c ON c.id=(
-                 SELECT max(id) FROM observation_checks WHERE observation_id=v.observation_id AND version=v.version
-               )
-               WHERE v.version=(SELECT max(version) FROM observation_versions WHERE observation_id=v.observation_id)
-               AND due_date<=? ORDER BY due_date,v.rowid DESC LIMIT 20`
-            )
-            .all(beijingDate())
+            .prepare(`${dueRecords} ORDER BY due_date,version_id DESC LIMIT 20`)
+            .all(today)
             .map(summary)
         : [];
     return {

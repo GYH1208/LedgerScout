@@ -67,6 +67,63 @@ test('a second requested statement row adds coverage even when the same amount e
   assert.doesNotMatch(answer.analysis, /555/);
 });
 
+test('an improved correction keeps both verified net income figures across a semicolon', async () => {
+  const first = ['本年净利润为50百万美元，上年同期为30百万美元。', '营收为999百万美元。'];
+  const revenue = '营收从160百万美元升至200百万美元，增加40百万美元。';
+  const options = { question: '营业收入同比增加多少？另列本年净利润。', text: statement };
+  const answer = await retry(first, [revenue, '本年净利润为5000万美元；上年同期为3000万美元。'], options);
+  assert.match(answer.analysis, /增加40百万美元/);
+  assert.match(answer.analysis, /5000万美元；上年同期为3000万美元/);
+  const wrong = await retry(first, [revenue, '本年净利润为5000万美元；上年同期为160百万美元。'], options);
+  assert.match(wrong.analysis, /上年同期为30百万美元/);
+  assert.doesNotMatch(wrong.analysis, /上年同期为160百万美元/);
+});
+
+test('a question asking for segment and consolidated operating income protects both scopes', async () => {
+  const options = {
+    question: 'North 分部与公司合并的单季营业利润分别多少，同比如何变动？',
+    text: [
+      'CONSOLIDATED STATEMENTS OF OPERATIONS', '(in millions)', 'Three Months Ended', 'September 30,',
+      '2026', '2025', 'Operating income', '50', '30', 'Operating income:', 'North', '18', '21',
+    ].join('\n'),
+  };
+  const total = '合并营业利润为50百万美元，上年同期为30百万美元。';
+  const segment = 'North 分部营业利润为18百万美元，上年同期为21百万美元。';
+  for (const [fact, incomplete] of [[total, segment], [segment, total]] as const) {
+    const answer = await retry([fact, '营业利润为555百万美元。'], [incomplete], options);
+    assert.ok(answer.analysis.includes(fact));
+  }
+});
+
+test('a product revenue question does not apply the product scope to company net income', async () => {
+  const options = {
+    question: '本季 Orbit 订阅收入和公司合并净利润各为多少？',
+    text: [
+      'CONSOLIDATED STATEMENTS OF OPERATIONS', '(in millions)', 'Three Months Ended', 'September 30,',
+      '2026', '2025', 'Revenues:', 'Orbit subscriptions', '19', '17', 'Total revenues', '60', '55',
+      'Net income', '25', '23',
+    ].join('\n'),
+  };
+  const total = '公司合并净利润为25百万美元。';
+  const product = 'Orbit订阅收入为19百万美元。';
+  const answer = await retry([total, '收入为555百万美元。'], [product], options);
+  assert.ok(answer.analysis.includes(total) && answer.analysis.includes(product));
+});
+
+test('a redundant percentage cannot block a requested monetary comparison unless explicitly requested', async () => {
+  const profit = '净利润从30百万美元升至50百万美元，同比增加20百万美元';
+  const initial = [profit + '（约66.7%）。', '营收为999百万美元。'];
+  const correction = [profit + '。', '营收从160百万美元升至200百万美元，同比增加40百万美元。'];
+  const question = '本年净利润和营收分别是多少，同比各增减多少？';
+  const answer = await retry(initial, correction, { question, text: statement });
+  assert.match(answer.analysis, /同比增加20百万美元/);
+  assert.match(answer.analysis, /同比增加40百万美元/);
+  const explicit = await retry(initial, correction, { question: question + '另列净利润增长率。', text: statement });
+  assert.match(explicit.analysis, /66\.7%/);
+  const missing = await retry(initial, [correction[1]!], { question, text: statement });
+  assert.match(missing.analysis, /同比增加20百万美元/);
+});
+
 test('only values for a requested period can break the tie', async () => {
   const current = '第三季度营收为200百万美元。';
   const wrong = '第三季度营收为777百万美元。';
@@ -101,7 +158,7 @@ test('repeating the same rate at another precision and substituting a citation e
 });
 
 test('a comparison cannot displace the requested reason or a verified endpoint', async () => {
-  for (const reason of [explanation, '公司称变化主要来自服务组合调整。']) {
+  for (const reason of [explanation, '公司称变化主要来自服务组合调整。', '服务毛利率上升的主因是服务组合变化。']) {
     const missingReason = await retry([reason, unsupported], [comparison, unsupported]);
     assert.equal(missingReason.analysis, reason + ' [q_filing]');
   }

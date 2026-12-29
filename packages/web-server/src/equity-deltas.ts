@@ -42,6 +42,7 @@ const periodHint =
   /(?:20\d\d\s*年\s*)?(?:第?[一二三四1-4]季(?:度)?|Q[1-4]|(?:[本当]|(?:最新|上)[一个]?)季|\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)|20\d\d\s*年/i;
 const periodLabels = (text: string) => text.match(new RegExp(periodHint.source, 'gi')) ?? [];
 const durationHint = /(?:前[六九69]月|[三六九369]\s*个\s*月)(?:累计)?|前三季|上半年/;
+const cumulativeDifference = /[九9]\s*个月累计[值数]?(?:较|比)[六6]\s*个月累计[值数]?(?:增加|减少)/;
 const isPoints = (q: Quantity) => q.unit === 'points' || q.unit === 'basisPoints';
 
 export function rounded(value: number, display: string) {
@@ -63,9 +64,10 @@ function quantities(part: Part) {
       if (!part.metric || /^(?:年|月|日|季|个|家|倍|次|[- ]?[a-z])/i.test(after)) continue;
       const label = before.match(metricNames)?.at(-1);
       if (
-        !/(?:为|是|达|至|到|约|从|由|同期|季度?|亏损|盈利|[三六九369]\s*个\s*月|20\d\d年|的|正|负|[→，,：:])\s*$/.test(
+        !/(?:为|是|达|至|到|约|从|由|同期|季度?|亏损|盈利|[三六九369]\s*个\s*月|20\d\d\s*年|的|正|负|[→，,：:])\s*$/.test(
           before,
         ) &&
+        !/(?:前值|后值)\s*(?:[（(][^）)]{1,50}[）)])?\s*$/.test(before) &&
         !change.test(before) &&
         !(label && before.trim().endsWith(label))
       )
@@ -112,7 +114,7 @@ function trendStatement(fragment: string) {
   // The costs and utilization driving a margin can move in the opposite
   // direction. Their verbs do not describe the margin itself.
   fragment = fragment.replace(
-    /(?:成本|费用|利用率)(?:的|同比|环比)?(?:上升|下降|增加|减少|提高|降低|改善|上涨|下跌)/g,
+    /(?:成本|(?<!经营|营业|运营|所得税)费用|利用率|订阅量|\bcosts?|\bsubscription volume)\s*(?:[（(][a-z -]+[）)])?\s*(?:的|同比|环比)?(?:上升|下降|增加|减少|提高|降低|改善|上涨|下跌)/gi,
     '',
   );
   if (!gap.test(fragment)) return fragment;
@@ -136,9 +138,21 @@ const businessList = new RegExp(
 
 /** Expand coordinated subjects before the ordinary one-row validation. */
 function* clauses(sentence: string) {
-  for (const clause of sentence.split(
+  if (/毛利额/.test(sentence) && /毛利率/.test(sentence)) {
+    // "金额增加但占比下降" restates the two distinct rows just named.
+    sentence = sentence.replace(
+      /([：:但而])\s*(金额|占比)(?=增加|减少|上升|下降)/g,
+      (_, lead, label) => lead + (label === '金额' ? '毛利额' : '毛利率'),
+    );
+  }
+  const names = new Set(sentence.match(metricNames));
+  for (let clause of sentence.split(
     /(?<=，)|(?<=,)(?!\d{3}(?!\d))|(?<=[：:])(?=\s*(?:products|services|产品|服务|表中)\s*(?:毛利|gross))/i,
   )) {
+    // In a contrast with a single named line item, a segment can precede
+    // its shared predicate. Check its trend on the segment row as well.
+    if (names.size === 1 && !metricOf(clause) && clause.search(trend) >= 0)
+      clause = clause.replace(/(分部|业务|板块|部门)\s*(?=同比|环比)/, '$1' + [...names][0]);
     const list = businessList.exec(clause) ?? metricList.exec(clause);
     if (list) {
       const before = clause.slice(0, list.index);
@@ -167,16 +181,18 @@ function* fragments(sentence: string) {
     let start = 0;
     const labels = [...clause.matchAll(metricNames)];
     // "即亏损 420（收入 25,150）" starts with a restatement of the previous row.
-    for (const m of labels.slice(/^\s*即\s*(?:亏损|盈利)\s*\d/.test(clause) ? 0 : 1)) {
-      if (!/\d/.test(clause.slice(start, m.index))) continue;
+    const continuation = /^\s*(?:即\s*(?:亏损|盈利)|(?:上年|去年)同期为)\s*\d/.test(clause);
+    for (const m of labels.slice(continuation ? 0 : 1)) {
+      const prior = clause.slice(start, m.index);
+      if (!/\d|[：:]\s*$/.test(prior) && prior.search(trend) < 0) continue;
       // A translated label in parentheses or quotes still names the same row.
-      if (
-        metricOf(m[0]) === metricOf(clause.slice(start, m.index)) &&
-        /[（(「“]\s*$/.test(clause.slice(0, m.index))
-      )
-        continue;
-      yield clause.slice(start, m.index);
-      start = m.index;
+      if (metricOf(m[0]) === metricOf(prior) && /[（(「“]\s*$/.test(clause.slice(0, m.index))) continue;
+      // In a list or a parenthesized breakdown the next business name is
+      // part of the next subject, even though it precedes that metric.
+      const item = prior.search(/(?:、|[（(]\s*其中)[^，,、（）()\d]*$/);
+      const boundary = item >= 0 ? start + item : m.index;
+      yield clause.slice(start, boundary);
+      start = boundary;
     }
     // Keep "即扭亏成立" with the assertion before it, not the past loss amount.
     const rest = clause.slice(start);
@@ -187,17 +203,46 @@ function* fragments(sentence: string) {
 }
 
 export const filingDates =
-  /filed\s+(20\d\d-\d\d-\d\d)|(?:(20\d\d-\d\d-\d\d)|(20\d\d)\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日)\s*(?:提交|报送)/gi;
+  /filed\s+(20\d\d-\d\d-\d\d)|(?:(20\d\d-\d\d-\d\d)|(20\d\d)\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日)\s*(?:提交|报送|申报)/gi;
+
+const jointHeading = new RegExp(metricList.source + '(?=为[：:][^。；;]+[；;]\\s*\\2)', 'gi');
+
+/** Bind explicit continuations before splitting a sentence into subjects. */
+function linkContinuations(text: string) {
+  return (
+    text
+      .replace(/[−－]\s*(?=\d)/g, '-')
+      .replace(/＋\s*(?=\d)/g, '+')
+      .replace(/q_[\w-]+|\b10-[KQ]\b/gi, '')
+      .replace(filingDates, '')
+      // The quoted English subscription row can stand alone before its values.
+      .replace(/(?:其他|其它)\s*订阅/g, 'Other subscriptions ')
+      .replace(/(?:订阅|\bsubscriptions?\b)(?=\s*(?:[本当]季|(?:上年|去年)同期|为|是|[$+\d-]))/gi, '$& 收入')
+      // Keep an explicit continuation with its operands so that repeated
+      // calculations must independently match the same pair, direction and unit.
+      .replace(
+        /[；;](?=\s*(?:(?:上年|去年)同期|该(?:约)?(?:增|降)(?:幅|加|长)?约?)\s*(?:为|是)?\s*[$（(+\d-])/g,
+        '，',
+      )
+      .replace(/[；;](?=\s*(?:同比|环比)\s*[从由]\s*[$（(+\d-])/g, '，')
+      .replace(/[，,]\s*(?=(?:上升|下降|增加|减少)\s*[）)])/g, ' ')
+      // In a two-row heading the first list belongs to the first item when
+      // the second list restates its label. Each list still needs its own unit.
+      .replace(jointHeading, '$1')
+      .replace(/约增(?=\s*\d)/g, '约增加')
+      .replace(/约降(?=\s*\d)/g, '约下降')
+      .replace(
+        /[；;](\s*(?:表头|原表)?(?:标注|所列)?单位[为是：:]?\s*dollars in (?:millions|thousands|billions)\s*[，,]\s*即\s*)(?=[+-]\d)/gi,
+        '，$1变动',
+      )
+  );
+}
 
 /** Canonicalize dates and unit annotations only for the numeric audit. Keep
  * filing metadata out of the accounting period, and keep a parenthesized
  * negative amount distinct from a unit or year printed after a value. */
 function normalizeLabels(text: string) {
-  return text
-    .replace(/[−－]\s*(?=\d)/g, '-')
-    .replace(/＋\s*(?=\d)/g, '+')
-    .replace(/q_[\w-]+|\b10-[KQ]\b/gi, '')
-    .replace(filingDates, '')
+  return linkContinuations(text)
     .replace(
       /(three|six|nine|twelve) months? ended ([a-z]+) (\d{1,2}),?\s+(20\d\d)/gi,
       (full, duration, month, day, year) => {
@@ -229,7 +274,8 @@ function* parts(text: string): Generator<Part> {
   for (const sentence of normalizeLabels(text).split(/[。；;!！?？\n]/)) {
     const declared =
       /(?:以|单位[为是：:]?)\s*(万亿|十亿|百万|千万|亿|万|千)?(?:美[元金]|(?=[）)。，；]))/.exec(sentence);
-    const scale = declared ? amountScale(declared[1] ?? '') : undefined;
+    const unit = /单位[为是：:]?\s*dollars in (millions|thousands|billions)\b/i.exec(sentence)?.[1];
+    const scale = declared || unit ? amountScale(unit ?? declared?.[1] ?? '') : undefined;
     let part: Part = { text: '', scale };
     for (let fragment of fragments(sentence)) {
       // Named subrows can inherit a preceding heading ("毛利额…，Products 为…").
@@ -251,8 +297,10 @@ function* parts(text: string): Generator<Part> {
         const period = periodHint.test(fragment) ? '' : periodLabels(prefix).join(' ');
         const duration =
           durationHint.test(fragment) || /单季/.test(fragment) ? '' : (durationHint.exec(prefix)?.[0] ?? '');
+        // A coordinated list of YTD differences shares both durations.
+        const bridge = fragment.startsWith('、') && cumulativeDifference.test(prefix);
         part = {
-          text: period + duration,
+          text: bridge ? prefix : period + duration,
           scale,
           metric: metric ?? part.metric,
           relation: relation ?? part.relation,
@@ -270,16 +318,41 @@ function scopedCells(cells: Cell[], { text, metric }: Part, question = true) {
   const matching = cells.filter((c) => c.metric === metric);
   const subrow = /(?:分项|列示|其中)\s*[「“]?(products|services|产品|服务)/i.exec(text)?.[1];
   const prefix = (subrow ?? text.slice(0, text.search(metricNames))).toLowerCase();
-  const requested = question ? text.toLowerCase() : prefix;
-  const scopes = new Set(cells.filter((c) => c.scope && requested.includes(c.scope)).map((c) => c.scope));
+  // Translate only the row descriptor, retaining the complete business name.
+  // A substring of another name cannot identify a scope.
+  const requested = (question ? text.toLowerCase() : prefix).replace(/\s*订阅/g, ' subscriptions');
+  const scopes = new Set<string>();
+  for (const { scope } of cells) {
+    if (!scope || scopes.has(scope)) continue;
+    const index = requested.indexOf(scope);
+    if (
+      index < 0 ||
+      /[\w-]/.test(requested[index - 1] ?? '') ||
+      /[\w-]/.test(requested[index + scope.length] ?? '')
+    )
+      continue;
+    scopes.add(scope);
+  }
   if (/服务|services/.test(requested)) scopes.add('services');
   if (/产品|products/.test(requested)) scopes.add('products');
+  const consolidated = /公司整体|全公司|合并|集团整体|consolidated|\btotal\s*$/i;
+  if (question) {
+    let start = 0;
+    for (const name of text.matchAll(metricNames)) {
+      if (metricOf(name[0]) === metric && consolidated.test(text.slice(start, name.index))) scopes.add('');
+      start = name.index + name[0].length;
+    }
+  }
   if (scopes.size) return !question && scopes.size > 1 ? [] : matching.filter((c) => scopes.has(c.scope));
-  if (/公司整体|全公司|合并|集团整体|consolidated/.test(prefix)) return matching.filter((c) => !c.scope);
   // A named but unavailable business cannot fall back to a consolidated
   // total, or to the one unrelated business returned by a narrow search.
   const subject = prefix.replace(new RegExp(periodHint.source, 'gi'), '').replace(/(?:fy\s*)?20\d\d\s*$/, '');
-  if (/(?:[a-z]{2,}|分部|业务|板块|部门)\s*的?\s*$/.test(subject)) return [];
+  if (
+    /(?:[a-z]{2,}|订阅|分部|业务|板块|部门)\s*的?\s*$/.test(subject) &&
+    !/\b(?:total|consolidated)\s*$/.test(subject)
+  )
+    return [];
+  if (consolidated.test(prefix)) return matching.filter((c) => !c.scope);
   if (matching.some((c) => !c.scope)) return matching.filter((c) => !c.scope);
   return new Set(matching.map((c) => c.scope)).size === 1 ? matching : [];
 }
@@ -402,8 +475,8 @@ function supportsEndpoints(
   // "This quarter X, compared with last quarter Y, changed to X" repeats
   // the result. Validate the repeat against the same cell as the first X.
   if (currentFirst && /变为|转为|至|到/.test(endpoints[2]?.before ?? '')) order.push(current);
-  // "Current X vs prior Y, i.e. from Y to X" repeats both values.
-  if (currentFirst && /从|由/.test(endpoints[2]?.before ?? '') && /至|到/.test(endpoints[3]?.before ?? ''))
+  // "From Y to X" repeats both values in time order, regardless of the table order.
+  if (/从|由/.test(endpoints[2]?.before ?? '') && /至|到/.test(endpoints[3]?.before ?? ''))
     order.push(base, current);
   return endpoints.every((q, i) => {
     const row = order[i];
@@ -442,6 +515,26 @@ export function* financialParts(text: string, cells: Cell[]) {
     const values = quantities(part);
     const followUp = !part.metric && values.length && values.every(isPoints);
     const rows = followUp ? previousRates : scopedCells(cells, part, false);
+    // For an undated "respectively" pair, require one unambiguous row in
+    // printed order. Do not assume that the newer year is always first.
+    if (
+      values.length === 2 &&
+      /分别为/.test(values[0]!.before) &&
+      /^\s*[和与及、]\s*$/.test(values[1]!.before)
+    ) {
+      const columns = rows.filter((row) => inPeriod(row, part.text));
+      const [first, second] = columns;
+      if (
+        columns.length === 2 &&
+        first?.year &&
+        second?.year &&
+        first.passage === second.passage &&
+        first.line === second.line
+      ) {
+        values[0]!.before += first.year + '年';
+        values[1]!.before += second.year + '年';
+      }
+    }
     if (values.length && !followUp) previousRates = rows.filter((c) => c.unit === 'percent');
     yield { part, values, rows };
   }
@@ -585,6 +678,19 @@ export function unsupportedNumbers(
     if (!rows.length && compare && part.metric === 'margin' && contradictsRate(part.text, values, quoted))
       return '披露的毛利率变化方向或起止数值与解释不符。';
     if (compare && rows.length) {
+      // "Nine months less six months added X" must reconcile to the
+      // reported quarter, never to a YoY or QoQ pair with the same delta.
+      if (values.length === 1 && !part.relation && cumulativeDifference.test(values[0]!.before)) {
+        const q = values[0]!;
+        const result =
+          /减少/.test(q.before) && /^\d/.test(q.display) ? { ...q, display: '-' + q.display } : q;
+        if (
+          !periodHint.test(q.before) &&
+          correctDirection(part.text, Number(result.display)) &&
+          reconcilesQuarter(rows, rows, result, rows)
+        )
+          continue;
+      }
       if (
         values.length === 2 &&
         /^减去/.test(part.text) &&

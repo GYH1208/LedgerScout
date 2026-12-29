@@ -32,10 +32,10 @@ function sign(text: string) {
   return positive === negative ? 0 : positive ? 1 : -1;
 }
 
-export function alignPaymentSignal(brief: Brief) {
+export function alignPaymentSignal(brief: Brief, quotes: string[] = []) {
   const { claim, signal } = brief;
   if (!claim) return;
-  if (changedPaymentTarget(claim, [signal.subject, signal.supports, signal.weakens])) {
+  if (changedPaymentTarget(claim, [signal.subject, signal.supports, signal.weakens], quotes)) {
     brief.signalWarning = '检查对象与判断不一致。请核对付款方、收款方和费用项目。';
     return;
   }

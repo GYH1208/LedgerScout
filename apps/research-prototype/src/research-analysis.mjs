@@ -12,21 +12,68 @@ const labels = {
   find_contradictions: '矛盾核对',
 };
 export const operationLabel = (e) => labels[e.calculation?.name] ?? '分析结果';
-export function assessmentLabels(task) {
-  const a = task.assessment,
-    p = task.progress;
-  if (!a || !p) return [];
-  return [
-    a.resolved ? '问题已解决' : '问题待核对',
-    a.sufficient ? '引用依据齐全' : '依据待补充',
-    '原文 ' + p.read + '/' + p.total,
-    ...a.checks,
-  ];
-}
-export function citedSources(run, e) {
-  const inputs = e.calculation?.inputs;
-  if (!inputs) return run.sources.filter((s) => s.id === e.sourceId);
-  return inputs.flatMap((ref) => run.sources.filter((s) => s.id === ref.id && s.hash === ref.hash));
+// The UI and all export formats use the same evidence order. A whole-answer
+// citation never supplies a missing claim link, even if every fragment was read.
+export function researchCitations(run) {
+  const { progress, assessment } = run.task;
+  const sources = new Map(run.sources.map((s) => [s.id, s]));
+  const requested = new Set(run.citedEvidenceIds);
+  const byId = new Map();
+  const names = new Map();
+  for (const evidence of run.evidence) {
+    if (!requested.has(evidence.id) || byId.has(evidence.id)) continue;
+    const source = sources.get(evidence.sourceId);
+    if (!source || (evidence.sourceHash && source.hash !== evidence.sourceHash)) continue;
+    const inputs = evidence.calculation?.inputs;
+    const origins = inputs ? inputs.map(({ id, hash }) => {
+      const input = sources.get(id);
+      return input?.hash === hash ? input : undefined;
+    }) : [source];
+    if (origins[0] !== source || origins.some((s) => !s)) continue;
+    for (const origin of origins) {
+      if (!names.has(origin.title)) names.set(origin.title, new Set());
+      names.get(origin.title).add(origin.id);
+    }
+    byId.set(evidence.id, {
+      number: byId.size + 1,
+      evidence,
+      source,
+      origins,
+      // A multi-input analysis is one citation, not independent evidence from each input.
+      sourceKey: JSON.stringify(origins.map((s) => s.id).sort()),
+      uses: 0,
+    });
+  }
+  const cited = [...byId.values()];
+  for (const ref of cited) {
+    ref.title = ref.origins.map(({ title, id }) => {
+      const ids = names.get(title);
+      return ids.size > 1 ? `${title}（同名第 ${[...ids].indexOf(id) + 1} 份）` : title;
+    }).join('、');
+  }
+  const claims = (run.claims ?? []).map(({ text, evidenceIds }) => {
+    const refs = [...new Set(evidenceIds)].map((id) => byId.get(id)).filter(Boolean);
+    for (const ref of refs) ref.uses++;
+    return { text, refs };
+  });
+  const linked = claims.filter((claim) => claim.refs.length > 0).length;
+  const labels = [];
+  if (progress) {
+    labels.push(progress.total ? `已读 ${progress.read}/${progress.total} 个原文片段` : '暂无原文片段');
+    if (progress.computed) labels.push(`${progress.computed} 项分析结果`);
+  }
+  if (!cited.length) labels.push('无有效引用');
+  else if (!linked) labels.push('整篇引用');
+  else {
+    const scope = linked === claims.length ? '逐条引用' : '部分引用';
+    labels.push(`${scope}（${linked}/${claims.length} 条结论）`);
+  }
+  if (assessment?.sufficient === false && cited.length) labels.push('依据待补充');
+  if (assessment?.checks?.length) labels.push('字段核对 · ' + assessment.checks.join('、'));
+  const note = !cited.length ? '' : linked
+    ? '编号标明引用位置，结论仍需核对。'
+    : '引用仅对应整篇回答，未逐条关联结论。';
+  return { cited, claims, linked, labels, note };
 }
 export function analysisRows(e) {
   if (!e.calculation) return [];

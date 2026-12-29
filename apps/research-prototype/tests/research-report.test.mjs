@@ -21,12 +21,40 @@ const run = {
 test('multi-source reports retain review outcomes, coverage and all provenance',async()=>{
  const sample=structuredClone(run);
  sample.task.assessment={resolved:true,sufficient:true,checks:['冲突'],scope:'targeted'};
- sample.task.progress={read:0,total:4};
+ sample.task.progress={read:0,total:4,computed:1};
  sample.sources.push({...sample.sources[0],title:'复核记录',id:'s2',hash:'hash456'});
  sample.evidence[1].calculation={name:'find_contradictions',inputs:[{id:'s1',hash:'hash123'},{id:'s2',hash:'hash456'}]};
  const content=await makeReport(sample,'html').blob.text();
- for(const term of ['问题已解决','原文 0/4','冲突','复核记录','hash456','矛盾核对'])assert.ok(content.includes(term),term);
- assert.ok(!content.includes('PRIVATE'));
+ for(const term of ['已读 0/4 个原文片段','1 项分析结果','部分引用（1/2 条结论）','字段核对','冲突','复核记录','hash456','矛盾核对'])assert.ok(content.includes(term),term);
+ assert.doesNotMatch(content, /PRIVATE|问题已解决|引用依据齐全/);
+});
+test('reports keep reading, attribution and outstanding checks distinct in every format', async () => {
+  const task = {
+    ...run.task,
+    progress: { read: 2, total: 2 },
+    assessment: { resolved: true, sufficient: true, checks: [] },
+  };
+  for (const format of ['md', 'html', 'docx']) {
+    async function report(changes) {
+      const { blob } = makeReport({ ...run, task, ...changes }, format);
+      const text = format === 'docx'
+        ? strFromU8(unzipSync(new Uint8Array(await blob.arrayBuffer()))['word/document.xml'])
+        : await blob.text();
+      assert.match(text, /已读 2\/2 个原文片段/);
+      assert.doesNotMatch(text, /引用依据齐全|问题已解决/);
+      return text;
+    }
+    assert.match(await report({}), /部分引用（1\/2 条结论）/);
+    const legacy = await report({ claims: undefined });
+    assert.match(legacy, /整篇引用[\s\S]*引用仅对应整篇回答/);
+    assert.doesNotMatch(legacy, /逐条引用|部分引用/);
+    const complete = await report({ claims: [run.claims[0]], answer: run.claims[0].text });
+    assert.match(complete, /逐条引用（1\/1 条结论）/);
+    assert.match(complete, /结论仍需核对/);
+    const empty = await report({ citedEvidenceIds: [], claims: undefined });
+    assert.match(empty, /无有效引用/);
+    assert.doesNotMatch(empty, /引用已定位|整篇引用|报价\.xlsx/);
+  }
 });
 test('exports preserve partial status, linked findings, provenance and omissions without active markup', async () => {
   for (const format of ['md', 'html', 'docx']) {

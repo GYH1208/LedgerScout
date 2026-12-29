@@ -1,14 +1,17 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { needsSignalEdit } from './discovery-api.js';
+import { comparisonNotice } from './observation-amounts.mjs';
 import { CalendarBlank, PencilSimple } from '@phosphor-icons/react';
 import {
   CHANGES,
   Gaps,
+  jobReferences,
   JobReferences,
   observationTime,
   SIGNAL_FIELDS,
   SignalDetails,
 } from './ObservationBrief.jsx';
+import './observation-review.css';
 
 function beijingDay(daysFromToday = 0) {
   return new Date(Date.now() + (daysFromToday * 24 + 8) * 3600000).toISOString().slice(0, 10);
@@ -39,8 +42,9 @@ function CheckEditor({ version, gaps, busy, check, cancel }) {
     if (result) cancel();
   }
   return (
-    <form className="ob-check" aria-label="维持原判" onSubmit={save}>
-      <p className="ob-muted">只在本机登记检查结果，保留 v{version} 原判断与引文，不调用模型。</p>
+    <form className="ob-check" aria-label="登记检查" onSubmit={save}>
+      <p>本次检查维持 v{version} 原判。</p>
+      <p className="ob-muted">只在本机登记，不新增版本，也不调用模型。</p>
       <label className="ob-date">
         下次检查日期
         <input
@@ -75,59 +79,218 @@ function CheckEditor({ version, gaps, busy, check, cancel }) {
   );
 }
 
-function BoundVersion({ version, jobs, onOpen }) {
+const VERSION_FIELDS = {
+  view: '我的判断',
+  ...SIGNAL_FIELDS,
+  rationale: '当时的理由',
+  alternative: '替代解释',
+  gaps: '当时的缺口',
+  horizonMonths: '观察周期',
+  nextCheck: '原定检查日',
+};
+
+// Compare exactly what was confirmed. Later check-ins only affect the current schedule and open gaps.
+function snapshot(version, jobs) {
   const job = jobs.find((j) => j.id === version.jobId);
   const brief = job?.explore?.brief;
+  return {
+    version: version.version,
+    job,
+    values: {
+      view: version.view,
+      ...version.signal,
+      rationale: brief?.rationale,
+      alternative: brief?.alternative,
+      gaps: version.gaps,
+      horizonMonths: version.horizonMonths + ' 个月',
+      nextCheck: version.nextCheck,
+    },
+    suggested: { view: brief?.claim ?? brief?.focus, ...brief?.signal },
+  };
+}
+
+function VersionValue({ field, record }) {
+  const value = record.values[field];
+  const suggestion = record.suggested[field];
   return (
-    <>
-      <p className="ob-muted">
-        v{version.version} · {observationTime(version.confirmedAt)} 确认
-      </p>
-      <p className="ob-prose">{version.view}</p>
-      <SignalDetails signal={version.signal} />
-      <p className="ob-muted">
-        观察 {version.horizonMonths} 个月 · {version.nextCheck} 检查
-      </p>
-      {brief && (
-        <>
-          <h4>当时的理由</h4>
-          <p>{brief.rationale}</p>
-          <h4>当时的替代解释</h4>
-          <p>{brief.alternative}</p>
-        </>
-      )}
-      <JobReferences job={job} onOpen={onOpen} />
-      {version.gaps.length > 0 && (
-        <>
-          <h4>未解缺口</h4>
-          <Gaps items={version.gaps} />
-        </>
-      )}
-    </>
+    <dd>
+      <span className="ob-version-id">v{record.version}</span>
+      <div>
+        {Array.isArray(value) ? (
+          value.length ? <Gaps items={value} /> : <span className="ob-muted">未列出缺口</span>
+        ) : (
+          <p className="ob-prose">{value ?? '未记录'}</p>
+        )}
+        {suggestion && value !== suggestion.trim() && <small>确认时改写</small>}
+      </div>
+    </dd>
   );
 }
 
-function VersionPicker({ versions, jobs, onOpen, index, label }) {
-  const [selected, setSelected] = useState(index);
+function VersionSources({ record: { version, job }, onOpen }) {
+  const count = jobReferences(job).length;
+  const change = CHANGES[job?.explore?.change];
+  const label = 'v' + version + ' 原文';
   return (
-    <section>
-      <select value={selected} aria-label={label} onChange={(e) => setSelected(Number(e.target.value))}>
-        {versions.map((v, i) => (
-          <option key={v.version} value={i}>
-            v{v.version} · {observationTime(v.confirmedAt)}
-          </option>
+    <div>
+      {count ? (
+        <details>
+          <summary>{label} · {count} 条引文</summary>
+          <JobReferences
+            job={job}
+            origin={'v' + version}
+            onOpen={(id, ref) => onOpen(id, { ...ref, origin: label })}
+          />
+        </details>
+      ) : (
+        <p className="ob-muted">{label} · {job ? '暂无可核对的引文' : '未找到研究记录'}</p>
+      )}
+      {change && job.expectedVersion > 0 && (
+        <p className="ob-muted">与 v{job.expectedVersion} 的材料对照 · {change}</p>
+      )}
+    </div>
+  );
+}
+
+function VersionComparison({ versions, jobs, onOpen }) {
+  const [selected, setSelected] = useState([versions.length - 2, versions.length - 1]);
+  const [changesOnly, setChangesOnly] = useState(true);
+  const pair = selected.map((i) => snapshot(versions[i], jobs));
+  const sameVersion = selected[0] === selected[1];
+  const changes = Object.keys(VERSION_FIELDS).filter((field) => {
+    const [a, b] = pair.map((record) => record.values[field]);
+    if (field === 'gaps') return a.length !== b.length || a.some((gap) => !b.includes(gap));
+    return a !== b;
+  });
+  return (
+    <details className="ob-versions">
+      <summary>对照历史版本 · {versions.length} 版</summary>
+      <div className="ob-version-options ob-row">
+        <p role="status">
+          {sameVersion ? '已选择同一版本' : changes.length ? changes.length + ' 项有变化' : '已记录的字段没有变化'}
+        </p>
+        <label>
+          <input type="checkbox" checked={changesOnly} disabled={sameVersion} onChange={(e) => setChangesOnly(e.target.checked)} />
+          只看变化
+        </label>
+      </div>
+      <div className="ob-version-grid ob-version-pickers">
+        <span>确认时间</span>
+        {selected.map((index, side) => (
+          <select
+            key={side}
+            value={index}
+            aria-label={side ? '对照版本 B' : '对照版本 A'}
+            onChange={(e) => setSelected(selected.map((n, i) => i === side ? Number(e.target.value) : n))}
+          >
+            {versions.map((v, i) => (
+              <option key={v.version} value={i}>v{v.version} · {observationTime(v.confirmedAt)}</option>
+            ))}
+          </select>
         ))}
-      </select>
-      <BoundVersion version={versions[selected]} jobs={jobs} onOpen={onOpen} />
-    </section>
+      </div>
+      {!sameVersion && (
+        <dl className="ob-version-fields">
+          {Object.entries(VERSION_FIELDS).map(([field, label]) => {
+            const changed = changes.includes(field);
+            if (changesOnly && !changed) return null;
+            return (
+              <div key={field} className="ob-version-grid" data-field={field} data-changed={changed}>
+                <dt>{label}<small>{changed ? '有变化' : '未变化'}</small></dt>
+                {pair.map((record) => <VersionValue key={record.version} field={field} record={record} />)}
+              </div>
+            );
+          })}
+        </dl>
+      )}
+      <div className="ob-version-grid ob-version-sources">
+        <span>依据原文</span>
+        {(sameVersion ? pair.slice(0, 1) : pair).map((record) => (
+          <VersionSources key={record.version} record={record} onOpen={onOpen} />
+        ))}
+      </div>
+      <p className="ob-muted">日期与缺口按确认时的记录对照。引文编号只在各自版本内有效。</p>
+    </details>
   );
 }
 
-export function ObservationReview({ versions, jobs, checks = [], busy, check, onOpen }) {
+function researchEvent(job, round) {
+  if (job.mode !== 'verify' || !job.createdAt || !['completed', 'partial'].includes(job.status)) return;
+  const { comparison, roles, brief, stage } = job.explore;
+  if (stage !== 'done') return;
+  const conflict = comparison?.conflictPeriod || comparison?.conflict;
+  const weakened = comparison?.direction === 'weakens';
+  const challenge = Object.values(roles ?? {}).some((role) =>
+    role.findings.some((finding) => brief?.contra?.includes(finding.id) && finding.refs.length)
+  );
+  if (!conflict && !weakened && !challenge) return;
+  const action = job.expectedVersion ? `复核 v${job.expectedVersion}` : '验证';
+  return {
+    job,
+    version: job.expectedVersion,
+    title: `第 ${round} 轮${action}`,
+    time: job.createdAt,
+    view: conflict
+      ? comparisonNotice(comparison)
+      : weakened
+      ? '新证据削弱原判断。' + comparison.reason
+      : '反方解释 · ' + brief.alternative,
+  };
+}
+
+function ReviewTimeline({ createdAt, jobs, versions, checks, nextCheck, due, onOpen }) {
+  // Jobs store their start time only. Keep it distinct from a confirmation or an actual check.
+  const events = [
+    ...(createdAt ? [{ version: 0, time: createdAt, title: '保存观察' }] : []),
+    ...versions.map((v) => ({ version: v.version, time: v.confirmedAt, title: '确认判断 v' + v.version, view: v.view })),
+    ...checks.map((c) => ({ version: c.version, time: c.checkedAt, title: '维持 v' + c.version + ' 原判', check: c })),
+    ...jobs.map((job, i) => researchEvent(job, jobs.length - i)).filter(Boolean),
+  ].sort((a, b) => Date.parse(a.time) - Date.parse(b.time) || a.version - b.version);
+  return (
+    <details className="ob-checks">
+      <summary>判断与检查时间线 · {versions.length} 版 · {checks.length} 次检查</summary>
+      <ol className="ob-timeline">
+        {events.map(({ title, time, view, check, job }, index) => (
+          <li key={job?.id ?? index} className={job ? 'ob-research-event' : undefined}>
+            <div className="ob-row">
+              <strong>{title}</strong>
+              <time dateTime={time}>{job && '发起于 '}{observationTime(time)}</time>
+            </div>
+            {view && <p className="ob-prose">{view}</p>}
+            {job && jobReferences(job).length > 0 && (
+              <details>
+                <summary>查看本轮引文</summary>
+                <JobReferences job={job} onOpen={(id, ref) => onOpen(id, { ...ref, origin: title })} />
+              </details>
+            )}
+            {check && (
+              <>
+                {check.resolvedGaps.length > 0 && (
+                  <>
+                    <p>已标记解决 {check.resolvedGaps.length} 项缺口</p>
+                    <Gaps items={check.resolvedGaps} />
+                  </>
+                )}
+                {check.nextCheck !== nextCheck && <p className="ob-muted">当时约定 {check.nextCheck} 再检查</p>}
+              </>
+            )}
+          </li>
+        ))}
+        <li className="ob-row ob-scheduled">
+          <strong>{due ? '已到检查日' : '下次检查'}</strong>
+          <time dateTime={nextCheck}>{nextCheck}（北京）</time>
+        </li>
+      </ol>
+    </details>
+  );
+}
+
+export function ObservationReview({ createdAt, versions, jobs, checks = [], busy, check, onOpen }) {
   const [checking, setChecking] = useState(false);
   const latest = versions.at(-1);
   if (!latest) return null;
-  const nextCheck = checks.findLast((c) => c.version === latest.version)?.nextCheck ?? latest.nextCheck;
+  const recent = checks.findLast((c) => c.version === latest.version);
+  const nextCheck = recent?.nextCheck ?? latest.nextCheck;
   const gaps = openGaps(latest, checks);
   const due = nextCheck <= beijingDay();
   const recorded = jobs.find((j) => j.id === latest.jobId);
@@ -144,9 +307,14 @@ export function ObservationReview({ versions, jobs, checks = [], busy, check, on
           {due ? '已到检查日' : '下次检查'} · {nextCheck}（北京）
         </div>
         <button className="eq-link" disabled={busy} aria-expanded={checking} onClick={() => setChecking(!checking)}>
-          已检查，维持原判
+          登记检查
         </button>
       </div>
+      <p className="ob-check-result">
+        {recent
+          ? `最近检查 · ${observationTime(recent.checkedAt)} · 维持 v${recent.version} 原判`
+          : `v${latest.version} 尚未登记检查`}
+      </p>
       <p>
         {latest.signal.subject} · {latest.signal.period}
       </p>
@@ -164,46 +332,23 @@ export function ObservationReview({ versions, jobs, checks = [], busy, check, on
         <SignalDetails signal={latest.signal} />
         <h4>当时依据</h4>
         <p>{recorded?.explore?.brief?.rationale}</p>
-        <JobReferences job={recorded} onOpen={onOpen} />
+        <JobReferences
+          job={recorded}
+          origin={'v' + latest.version}
+          onOpen={(id, ref) => onOpen(id, { ...ref, origin: `v${latest.version} 原文` })}
+        />
         <Gaps items={gaps} />
       </details>
-      {checks.length > 0 && (
-        <details className="ob-checks">
-          <summary>检查记录 · {checks.length} 次</summary>
-          {checks.map((item, index) => (
-            <section key={index}>
-              <p>{observationTime(item.checkedAt)} · 维持 v{item.version} · 下次检查 {item.nextCheck}</p>
-              {item.resolvedGaps.length > 0 && (
-                <>
-                  <p className="ob-muted">本次已解决</p>
-                  <Gaps items={item.resolvedGaps} />
-                </>
-              )}
-            </section>
-          ))}
-        </details>
-      )}
-      {versions.length > 1 && (
-        <details className="ob-versions">
-          <summary>对照历史版本 · {versions.length} 版</summary>
-          <div className="ob-columns">
-            <VersionPicker
-              versions={versions}
-              jobs={jobs}
-              onOpen={onOpen}
-              index={versions.length - 2}
-              label="左侧版本"
-            />
-            <VersionPicker
-              versions={versions}
-              jobs={jobs}
-              onOpen={onOpen}
-              index={versions.length - 1}
-              label="右侧版本"
-            />
-          </div>
-        </details>
-      )}
+      <ReviewTimeline
+        createdAt={createdAt}
+        jobs={jobs}
+        versions={versions}
+        checks={checks}
+        nextCheck={nextCheck}
+        due={due}
+        onOpen={onOpen}
+      />
+      {versions.length > 1 && <VersionComparison versions={versions} jobs={jobs} onOpen={onOpen} />}
     </section>
   );
 }
@@ -222,13 +367,17 @@ export function DraftComparison({ previous, jobs, checks = [], job, onOpen }) {
           <p className="ob-muted">
             {previous.signal.subject} · {previous.signal.basis} · {previous.signal.period}
           </p>
-          <JobReferences job={previousJob} onOpen={onOpen} />
+          <JobReferences
+            job={previousJob}
+            origin={'v' + previous.version}
+            onOpen={(id, ref) => onOpen(id, { ...ref, origin: `v${previous.version} 原文` })}
+          />
         </section>
         <section>
           <h3>本轮建议</h3>
           <p>{brief.claim ?? brief.focus}</p>
           <p className="ob-muted">{brief.rationale}</p>
-          <JobReferences job={job} onOpen={onOpen} />
+          <JobReferences job={job} origin="本轮" onOpen={(id, ref) => onOpen(id, { ...ref, origin: '本轮原文' })} />
         </section>
       </div>
       <h4>仍需解决的问题</h4>

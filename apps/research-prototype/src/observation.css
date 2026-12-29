@@ -23,6 +23,14 @@
 .ob-mode .ob-history-title {flex-shrink:0;padding-top:16px;border-top:1px solid #dedfe4;margin-bottom:9px;font-size:13px;color:#60626b;}
 .ob-history-title button {display:grid;place-items:center;width:32px;height:32px;border-radius:8px;}
 .ob-history-title button:hover {background:#e6e8ef;}
+.ob-history-filter {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:0 -7px 12px;padding:3px;gap:1px;border-radius:11px;background:#eaeaef;}
+.ob-history-filter button {padding:4px 0;border-radius:8px;color:#53555e;font-size:12px;min-height:31px;white-space:nowrap;}
+.ob-history-filter button:hover {color:var(--ob-blue);}
+.ob-history-filter button[aria-pressed=true] {background:white;box-shadow:0 1px 4px #1d345d18;color:#005fbf;font-weight:600;}
+@media (pointer:coarse),(max-width:760px) {
+  .ob-history-filter button,.ob-history-title button {min-height:44px;}
+  .ob-history-title button {min-width:44px;}
+}
 .ob-history-slot nav {padding-inline:4px;}
 .ob-history-slot nav .ob-muted,.ob-history-slot nav .ob-label {display:block;margin:8px;}
 .ob-history-item {text-align:left;display:block;width:100%;margin:0 0 5px;border-radius:11px;padding:12px 9px;line-height:1.6;}
@@ -108,6 +116,53 @@
 .ob-comparison .ob-columns {grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));}
 .ob-comparison .ob-columns h3 {font-size:13px;color:#445363;margin:10px 0 3px;}
 .ob-comparison .ob-citation {margin:0;}
+.ob-comparison[data-conflict=true] h2,.ob-brief .ob-hold {color:#86500b;}
+.ob-brief .ob-hold {display:block;margin:4px 0;}
+.ob-comparison[data-conflict=true] .ob-columns section:not(:first-child) .ob-citation {border-color:#cf9343;background:#fcf7ee;color:#624413;}
+.ob-comparison .ob-number {font-size:13px;white-space:nowrap;}
+.ob-numbers {margin:13px 0 6px;padding:13px 17px;border-radius:14px;background:#f5f8fc;font-size:14px;font-variant-numeric:tabular-nums;line-height:1.55;}
+.ob-numbers figcaption {display:flex;align-items:baseline;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;margin-bottom:8px;}
+.ob-numbers figcaption b {font-size:16px;letter-spacing:-.01em;}
+.ob-numbers figcaption span {font-size:13px;color:#435972;}
+.ob-payments,.ob-steps {display:grid;grid-template-columns:minmax(0,8em) minmax(66px,1fr) fit-content(33%);column-gap:14px;}
+.ob-payments {grid-template-columns:minmax(0,8em) minmax(52px,1fr) fit-content(36%) 16px;column-gap:10px;}
+.ob-payments figcaption,.ob-payments button,.ob-step {grid-column:1/-1;}
+.ob-payments button,.ob-step {display:grid;grid-template-columns:subgrid;align-items:center;min-height:36px;}
+.ob-payments button {min-height:44px;text-align:left;font-size:14px;padding:0;border-radius:8px;color:#263f5e;}
+.ob-payments button:hover {background:#e6effb;}
+.ob-payments button svg {color:var(--ob-blue);}
+.ob-payments button b,.ob-step b {font-weight:550;text-align:right;}
+.ob-track {display:block;background:#e5ebf3;height:13px;border-radius:4px;}
+.ob-track i,.ob-interval i {display:block;height:100%;border-radius:4px;background:#2183db;}
+.ob-payments button:first-of-type i {background:#849fbd;}
+.ob-interval {position:relative;align-self:stretch;display:flex;align-items:center;}
+.ob-interval::before {content:"";position:absolute;left:var(--zero);top:0;bottom:0;width:1px;background:#9babbf;}
+.ob-interval i {position:absolute;height:15px;}
+.ob-step[data-negative=true] i {background:#cc893e;}
+.ob-step:last-child {border-top:1px solid #dbe3ed;font-weight:600;margin-top:3px;}
+.ob-step:last-child[data-negative=true] i {background:#c15e43;}
+.ob-step:last-child[data-negative=true] b {color:#a34128;}
+.ob-costs details {border-top:1px solid #dbe3ed;margin-top:2px;}
+.ob-costs summary {padding-bottom:0;}
+.ob-costs .ob-row {margin-top:7px;}
+.ob-costs select {max-width:100%;}
+.ob-mode .ob-costs input[type=range] {display:block;accent-color:var(--ob-blue);width:100%;padding:0;min-height:36px;cursor:pointer;}
+.ob-costs details p {font-size:13px;color:#435972;}
+.ob-workspace .ob-relations table {table-layout:fixed;margin-top:10px;}
+.ob-workspace .ob-relations :is(th,td) {font-size:13px;color:#3a4a60;padding:6px 4px;text-align:center;vertical-align:middle;white-space:normal;}
+.ob-workspace .ob-relations th:first-child {text-align:left;}
+.ob-relations th:nth-child(2),.ob-relations th:nth-child(3) {width:43px;}
+.ob-relations th:nth-child(4) {width:72px;}
+.ob-relations tbody button {color:#165f9f;min-height:44px;text-align:left;overflow-wrap:anywhere;font-size:13px;line-height:1.65;}
+.ob-relations tbody button:hover {text-decoration:underline;}
+@container (max-width:480px) {
+  .ob-numbers {padding:11px 12px;font-size:13px;}
+  .ob-payments,.ob-steps {column-gap:7px;grid-template-columns:minmax(0,5em) minmax(48px,1fr) fit-content(32%);}
+  .ob-payments {grid-template-columns:minmax(0,5em) minmax(36px,1fr) fit-content(34%) 16px;}
+  .ob-payments button {font-size:13px;}
+  .ob-step {padding-block:3px;}
+  .ob-mode .ob-costs :is(select,.eq-link,input[type=range]) {min-height:44px;}
+}
 .ob-disclosure {border-top:1px solid var(--ob-line);}
 .ob-disclosure>summary {font-size:14px;font-weight:500;padding:15px 0;color:#3a4a60;}
 .ob-disclosure[open] {padding-bottom:17px;}
@@ -132,7 +187,6 @@
 .ob-check .ob-actions {margin:12px 0 0;}
 .ob-check .ob-consent {align-items:flex-start;}
 .ob-check .ob-consent input {flex:none;margin:4px 0;width:16px;height:16px;}
-.ob-checks section {font-size:14px;padding:10px 0;border-top:1px solid #e6ebf2;}
 .ob-columns,.ob-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px;}
 .ob-columns section {min-width:0;padding:0 4px;}
 .ob-columns select {width:100%;}
@@ -213,7 +267,7 @@
   .ob-scan .ds-coverage {grid-template-columns:repeat(2,minmax(0,1fr));}
   .ob-mode .eq-notice {position:static;}
   .ob-mode .eq-link,.ob-mode .eq-button,.ob-mode .eq-primary {min-height:42px;}
-  .ob-mode .ob-ref {min-width:40px;min-height:40px;}
+  .ob-mode .ob-ref {min-width:44px;min-height:44px;}
 }
 @media(max-width:560px){
   .eq-tabs,.ob-mode .eq-tabs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 12px;overflow:visible;}

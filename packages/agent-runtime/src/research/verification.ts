@@ -12,6 +12,7 @@ import {
 import { validMetricPeriod } from './statistics.js';
 import { reportFields } from './report.js';
 import { Amount, column } from './amount.js';
+import { checkDifferences, checkVerdicts, comparisonRows, reportsValue, type FieldOutcome } from './comparison-claims.js';
 
 export const origins = (row: Evidence) => row.calculation?.inputs?.map((s) => s.id) ?? [row.sourceId];
 export function numericTokens(text: string) {
@@ -100,26 +101,23 @@ export function includeRequestedValues(result: ResearchResult) {
   )
     return;
   const added = new Set<string>();
+  const reported = result.claims.slice();
   for (const row of result.evidence) {
-    if (
-      !result.citedEvidenceIds.includes(row.id) ||
-      !row.calculation ||
-      !['find_contradictions', 'cross_check_evidence', 'compare_documents'].includes(row.calculation.name)
-    )
-      continue;
-    const { rows } = JSON.parse(row.text);
+    if (!result.citedEvidenceIds.includes(row.id)) continue;
+    const rows = requestedOutcomes(comparisonRows(row), result.task.goal);
     for (const item of rows) {
-      if (!item.field || !item.value || !item.title || result.answer.includes(item.value)) continue;
-      const text = item.title + ' · ' + item.field + ' ' + item.value;
-      if (added.has(text)) continue;
+      if (!item.field || !item.value || !item.title || reportsValue(reported, row, rows, item)) continue;
+      const key = JSON.stringify([item.id, item.field, item.value]);
+      if (added.has(key)) continue;
+      const ambiguous = rows.some(r => r.source !== item.source && r.title === item.title);
+      const label = ambiguous ? item.title + '（分析来源' + '一二三四五六七'[Number(item.source) - 1] + '）' : item.title;
+      const text = label + ' · ' + item.field + ' ' + item.value;
       result.claims.push({ text, evidenceIds: [row.id] });
-      added.add(text);
+      added.add(key);
     }
   }
   if (added.size) Object.assign(result, reportFields(result.claims));
 }
-
-type FieldOutcome = { field?: string; source?: string; value?: string; verdict?: string };
 
 // A model may try shorter spellings alongside an exact quoted field. Keep
 // the complete tool result, but do not require a hit for an unasked alias.
@@ -129,10 +127,69 @@ function requestedOutcomes(rows: FieldOutcome[], goal: string) {
     .filter(r => r.field === name && r.source && r.value && r.verdict && r.verdict !== '证据不足')
     .map(r => r.source)).size >= 2);
   return rows.filter(row => {
-    if (row.verdict !== '证据不足' || row.source || row.value || !row.field) return true;
+    if (!row.field) return true;
     const alias = row.field;
-    return !verified.some(name => name !== alias && name.includes(alias) && !goal.replaceAll(name, '').includes(alias));
+    return !verified.some(name => name !== alias && name.includes(alias) && !goal.replaceAll(name, '').includes(alias) &&
+      ((!row.source && !row.value && row.verdict === '证据不足') ||
+        rows.some(r => r.field === name && r.id === row.id && r.value === row.value && r.verdict === row.verdict)));
   });
+}
+
+// The user may suggest a document for follow-up without providing it. If
+// the answer already establishes all field verdicts independently, keep
+// those findings and ground the advice in the joint comparison itself.
+export function clarifyRequestedRecord(result: ResearchResult) {
+  const { task, claims, evidence } = result;
+  if (!claims || !/哪(?:一|几)?(?:个|项|些|条|笔)/.test(task.goal)) return;
+  const record = /(?:调取|查看|找|查阅|对照|通过|凭|用)([\p{L}]{2,14}?)(?:核实|核对|复核|查证|核验)/u.exec(task.goal)?.[1];
+  if (!record) return;
+  const advice = claims.filter(c => c.text.includes(record));
+  let facts = claims.filter(c => !advice.includes(c));
+  if (!advice.length || !facts.length) return;
+  // A caveat in a later sentence does not qualify an earlier assertion.
+  const mentions = advice.flatMap(c => c.text.split(/[。；;\n]/)).filter(s => s.includes(record));
+  if (mentions.every(s => /未说明|未提供|尚不明确|若|如果|是否/.test(s))) return;
+  const refs = evidence.filter(e => result.citedEvidenceIds.includes(e.id));
+  // “未提供某凭证” is not a description of that document's contents.
+  const absent = new RegExp('(?:未提供|未附上?|未见|未收到|缺少|没有|尚缺)\\s*' + record, 'g');
+  if (refs.some(e => e.text.replace(absent, '').includes(record) ||
+    result.sources.some(s => s.id === e.sourceId && s.title.includes(record)))) return;
+  const receipts = refs.filter(e => comparisonRows(e).length);
+  if (receipts.length !== 1) return;
+  const receipt = receipts[0]!;
+  const rows = requestedOutcomes(comparisonRows(receipt), task.goal);
+  const disputed = new Set(rows.filter(r => r.verdict === '冲突').map(r => r.field));
+  if (!disputed.size || rows.some(r => r.verdict === '证据不足')) return;
+  // A follow-up can cite the two raw passages instead of the joint receipt.
+  // Only combine statements grounded in this exact comparison, and preserve
+  // every cited raw ID alongside the derived finding.
+  const related = new Set([receipt.id, ...rows.flatMap(r => r.id ? [r.id] : [])]);
+  if (disputed.size === 1) {
+    const target = rows.filter(r => r.verdict === '冲突');
+    const field = target[0]!.field!;
+    const main = facts.find(c => c.text.includes(field) && /冲突|不一致|分歧|矛盾/.test(c.text) &&
+      target.every(r => reportsValue([c], receipt, rows, r)));
+    if (main) {
+      const amounts = new Set(numericTokens(main.text));
+      // Keep a separate factual sentence or a new value (including a
+      // computed difference) even if the same claim repeats the follow-up.
+      facts = facts.filter(c => c === main || !c.text.includes(field) ||
+        /[。；;\n].*\S/.test(c.text) ||
+        !/(?:待|需要?)(?:进一步)?(?:核实|核对|核验|查证|复核)/.test(c.text) ||
+        numericTokens(c.text).some(n => !amounts.has(n)));
+    }
+  }
+  if (checkVerdicts(receipt, rows, facts).length) return;
+  const merged = claims.filter(c => !facts.includes(c));
+  const numbers = new Set(numericTokens(reportFields(facts).answer));
+  if (merged.some(c => c.evidenceIds.some(id => !related.has(id)) ||
+    numericTokens(c.text).some(n => !numbers.has(n)))) return;
+  facts.push({
+    text: '“' + [...disputed].join('”、“') + '”存在分歧，需要进一步核实。仅凭原值无法判定哪一方正确，所引材料未说明“' + record + '”能否核实该分歧。',
+    evidenceIds: [...new Set([receipt.id, ...merged.flatMap(c => c.evidenceIds)])],
+  });
+  result.claims = facts;
+  Object.assign(result, reportFields(facts));
 }
 
 export function verifyClaims(result: ResearchResult, read: Set<string>) {
@@ -229,7 +286,8 @@ export function verifyClaims(result: ResearchResult, read: Set<string>) {
     const op = e.calculation?.name;
     if (!op || op === 'inspect_table') continue;
     const { rows, nextOffset } = JSON.parse(e.text);
-    const outcomes: FieldOutcome[] = op === 'find_contradictions' ? requestedOutcomes(rows, task.goal) : rows;
+    const outcomes: FieldOutcome[] = op === 'find_contradictions' || op === 'cross_check_evidence'
+      ? requestedOutcomes(rows, task.goal) : rows;
     if (!outcomes.length || outcomes.some(r => r.verdict === '证据不足'))
       gaps.add('未找到足够的字段或对应记录。');
     if (
@@ -242,23 +300,9 @@ export function verifyClaims(result: ResearchResult, read: Set<string>) {
       gaps.add('缺少可计算的数值。');
     if (operation(op) && isDocumentTool(op)) {
       for (const row of outcomes) if (row.verdict) checked.add(row.verdict);
+      if (wants.includes('cross_check_evidence') || wants.includes('find_contradictions'))
+        for (const gap of checkVerdicts(e, outcomes, claims)) gaps.add(gap);
     }
-  }
-  for (const verdict of checked) {
-    if (!['cross_check_evidence', 'find_contradictions'].some((t) => wants.some((w) => w === t))) continue;
-    const indicators: Record<string, RegExp> = {
-      冲突: /冲突|不一致|矛盾|不符|相悖/,
-      更正: /更正|修订|纠正|勘误/,
-      口径不同: /口径|不可比|不同期间|单位不同/,
-      一致: /一致|相同|相符/,
-    };
-    if (
-      indicators[verdict] &&
-      (!indicators[verdict].test(result.answer) ||
-        (verdict === '一致' && /不一致/.test(result.answer)) ||
-        (verdict === '冲突' && /无冲突|未发现冲突|没有冲突/.test(result.answer)))
-    )
-      gaps.add('报告与原始字段的核验结果不符，需核对' + verdict + '。');
   }
   for (const claim of claims) {
     const { linked, metric } = claim;
@@ -302,7 +346,7 @@ export function verifyClaims(result: ResearchResult, read: Set<string>) {
         return numbers;
       }),
     );
-    const numbers = metric?.numbers ?? numericTokens(claim.text.replace(
+    const numbers = metric?.numbers ?? numericTokens(checkDifferences(claim.text, linked, gaps).replace(
       /(?<!\d)(?:\d{4}-\d{2}-\d{2}(?!\d)|(?:\d{4}年)?\d{1,2}月\d{1,2}日)/g,
       date => titleDates.has(date) ? ' ' : date,
     ));

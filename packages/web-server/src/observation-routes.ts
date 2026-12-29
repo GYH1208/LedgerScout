@@ -11,8 +11,9 @@ import {
 import type { DiscoveryStore } from './discovery-store.js';
 import type { EquityStore } from './equity-store.js';
 import { newDiscoveryJob } from './discovery-runtime.js';
-import { assertBaseline } from './observation-comparison.js';
-import { checkStoredRefs, locateQuote } from './observation-evidence.js';
+import { assertBaseline, compareEvidence, localPaymentCheck } from './observation-comparison.js';
+import { contribution, withholdCalculation } from './observation-economics.js';
+import { checkRefs, checkStoredRefs, locateQuote } from './observation-evidence.js';
 import { searchKey, type SearchOptions } from './research-search.js';
 
 type Options = {
@@ -35,6 +36,17 @@ function locatedRef(ref: Ref, passages: Passage[]) {
   return { ...ref, offset: index };
 }
 
+// Older snapshots predate charts. Reproduce a result only from the exact
+// stored citations, without changing the snapshot or widening evidence access.
+function verifiedChart<T>(derive: () => T) {
+  try {
+    return derive();
+  } catch (error) {
+    // A legacy excerpt may be readable but fail today's stricter quote checks.
+    if (!(error instanceof Error && ['INVALID_REFERENCE', 'INVALID_BASELINE'].includes(error.message))) throw error;
+  }
+}
+
 export function projection(job: DiscoveryJob, store: DiscoveryStore) {
   const { input, explore, ...rest } = job;
   if (!explore || !input.explore) return rest;
@@ -53,18 +65,50 @@ export function projection(job: DiscoveryJob, store: DiscoveryStore) {
     ])
   );
   const { mode, expectedVersion, observationId, priorJobId, strategy = 'roles' } = input.explore;
+  const findings = Object.values(roles).flatMap(r => r.findings);
   if (result.context) result.context = result.context.map(locate);
   if (result.brief?.calculation) {
-    const { calculation } = result.brief;
-    result.brief = { ...result.brief, calculation: { ...calculation, refs: calculation.refs.map(locate) } };
+    const { calculation, pro } = result.brief;
+    const support = findings.filter(f => pro.includes(f.id)).flatMap(f => f.refs);
+    const checked = verifiedChart(() => contribution(job, checkRefs(calculation.refs, passages), support));
+    const verified = checked?.calculation;
+    result.brief = { ...result.brief };
+    if (verified?.expression === calculation.expression && isDeepStrictEqual(verified.refs, calculation.refs))
+      result.brief.calculation = { ...verified, refs: verified.refs.map(locate) };
+    else withholdCalculation(result.brief, checked?.reason ?? '原算式或引文无法复核，请核对原始账单。');
   }
   if (result.comparison) {
     const { previous, current, conflict } = result.comparison;
     const prior = previous && priorJobId ? store.job(priorJobId) : undefined;
     if (previous && prior?.input.explore?.observationId !== observationId)
       throw Error('Invalid observation history');
+    const original = result.comparison;
+    const checked = verifiedChart(() => {
+      if (!previous || !current || conflict || original.conflictPeriod || !prior ||
+          !['supports', 'weakens', 'flat'].includes(original.direction)) return;
+      const version = store.observations.version(observationId, expectedVersion);
+      if (!version || version.jobId !== prior.id) return;
+      assertBaseline(input.explore!, prior);
+      checkRefs([current], passages);
+      if (!explore.brief) return explore.localCheck ? localPaymentCheck(job, version, prior) : undefined;
+      return compareEvidence(job, version, explore.brief, findings, prior);
+    });
+    const matched = checked?.amounts && checked.direction === original.direction &&
+      isDeepStrictEqual(checked.previous, previous) && isDeepStrictEqual(checked.current, current);
+    // Recheck saved as well as legacy amounts. New vetoes may hide a stale
+    // direction, but never grant access to an uncited historical passage.
+    if (['supports', 'weakens', 'flat'].includes(original.direction) && !matched) {
+      const reason = checked?.conflictPeriod ? checked.reason : '原比较无法复核，请核对最终结算单。';
+      result.comparison = { direction: 'insufficient', reason,
+        ...(checked?.conflictPeriod ? { conflictPeriod: checked.conflictPeriod } : {}) };
+      if (result.brief) result.brief = { ...result.brief, decision: 'defer', focus: '暂缓判断，先核实最终结算单',
+        claim: '两期结算记录仍需核实，暂不判断实付增减。', rationale: reason,
+        reviewNote: '本机复核未通过，已暂停展示原比较结果。' };
+    }
+    const { amounts: _cachedAmounts, ...comparison } = result.comparison;
     result.comparison = {
-      ...result.comparison,
+      ...comparison,
+      ...(matched ? { amounts: checked.amounts } : {}),
       ...(previous ? { previous: locatedRef(previous, prior?.explore?.passages ?? []) } : {}),
       ...(current ? { current: locate(current) } : {}),
       ...(conflict ? { conflict: locate(conflict) } : {}),
@@ -172,8 +216,12 @@ export function observationRoutes(o: Options) {
     if (path === '/observations') {
       if (method === 'GET') {
         const cursor = params.get('before');
-        if (cursor !== null && !/^[1-9]\d{0,15}$/.test(cursor)) return fail(400, '无效观察分页');
-        return { status: 200, value: safe(db.list(cursor === null ? undefined : Number(cursor))) };
+        const filter = params.get('filter') ?? 'all';
+        if (cursor !== null && (!/^[1-9]\d{0,15}$/.test(cursor) || !Number.isSafeInteger(Number(cursor))))
+          return fail(400, '无效观察分页');
+        if (filter !== 'all' && filter !== 'due' && filter !== 'pending' && filter !== 'conflict')
+          return fail(400, '无效观察筛选');
+        return { status: 200, value: safe(db.list(cursor === null ? undefined : Number(cursor), filter)) };
       }
       if (method === 'POST') {
         fields(body, ['question']);

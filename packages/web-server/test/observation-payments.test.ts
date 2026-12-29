@@ -3,6 +3,8 @@ import test from 'node:test';
 import { newDiscoveryJob } from '../src/discovery-runtime.js';
 import { premiseIssue } from '../src/observation-grounding.js';
 import { runObservation } from '../src/observation-runtime.js';
+import { projection } from '../src/observation-routes.js';
+import type { DiscoveryStore } from '../src/discovery-store.js';
 
 const fact = (inference: string, ...sentences: number[]) => ({
   attribution: 'customer',
@@ -32,10 +34,26 @@ function proposal(payer = '甲团队') {
   };
 }
 
+test('a named non-payment may use a synonymous verb but not reverse payer, status, period or fee', () => {
+  const quote = '甲团队本季尚未向乙公司支付安装费。';
+  assert.equal(premiseIssue('甲团队本季未实付安装费。', [quote]), undefined);
+  for (const phrase of [
+    '乙公司本季未实付安装费。', '甲团队本季已实付安装费。', '甲团队上季未实付安装费。', '甲团队本季未实付服务费。',
+  ]) assert.ok(premiseIssue(phrase, [quote]), phrase);
+  assert.ok(premiseIssue('甲团队本季未实付安装费。', ['甲团队本季已支付安装费。', '乙团队未付款。']));
+});
+
+test('absence of a refund must describe the service fee and not merely a missing voucher', () => {
+  const check = (line: string) => premiseIssue('服务费未退款。', [line]);
+  assert.equal(check('服务费已到账且截至月末无退款。'), undefined);
+  for (const line of ['服务费无退款凭据。', '服务费已经退款。', '设备押金无退款。', '服务费未退款部分待核。'])
+    assert.ok(check(line), line);
+});
+
 for (const strategy of ['single', 'roles'] as const) {
   // The model is the only stub. Run collection, quote resolution, validation
   // and all local rewrites before asserting on what the reader can confirm.
-  async function review(text: string, data = proposal()) {
+  async function review(text: string, data = proposal(), other?: string) {
     const job = newDiscoveryJob('explore', {
       members: [],
       companies: [],
@@ -46,7 +64,7 @@ for (const strategy of ['single', 'roles'] as const) {
         strategy,
         observationId: 'obs_payments',
         expectedVersion: 0,
-        notes: [{ title: '本期结算原件', text }],
+        notes: [{ title: '本期结算原件', text }, ...(other ? [{ title: '财务记录', text: other }] : [])],
       },
     });
     const forbidden = async () => {
@@ -60,7 +78,11 @@ for (const strategy of ['single', 'roles'] as const) {
       signal: new AbortController().signal,
       reader: { search: forbidden, read: forbidden },
       request: async ({ messages }) => {
-        const { role } = JSON.parse(messages[1]!.content);
+        const { role, passages } = JSON.parse(messages[1]!.content);
+        if (other && passages) {
+          const id = passages.find((p: { sourceId: string }) => p.sourceId === 'note_1').id;
+          for (const f of [...data.pro, ...data.contra]) for (const ref of f.refs) ref.passageId = id;
+        }
         const result =
           role === 'single'
             ? data
@@ -79,7 +101,7 @@ for (const strategy of ['single', 'roles'] as const) {
       },
     });
     assert.equal(job.explore?.outcome, 'draft', job.error ?? text);
-    return { brief: job.explore!.brief!, finding: job.explore!.roles.business!.findings[0]! };
+    return { job, brief: job.explore!.brief!, finding: job.explore!.roles.business!.findings[0]! };
   }
 
   test(strategy + ' no refund is consistent with a positive payment hypothesis', async () => {
@@ -262,6 +284,10 @@ for (const strategy of ['single', 'roles'] as const) {
       data.rationale = '需要核对实收与支出。';
       const { brief } = await review(amounts + scope, data);
       assert.equal(brief.calculation?.expression, '84 万元 − 53 万元 − 38 万元 = −7 万元');
+      assert.deepEqual(brief.calculation.breakdown, {
+        period: '本季', unit: '万元', received: '84', balance: '-7',
+        expenses: [{ name: '推理费用', amount: '53' }, { name: '人工复核费用', amount: '38' }],
+      });
       assert.deepEqual(
         brief.calculation.refs.map((r) => r.quote),
         [amounts, scope]
@@ -275,6 +301,7 @@ for (const strategy of ['single', 'roles'] as const) {
       }
       for (const income of ['91', '100']) {
         const covered = await review(amounts.replace('84', income) + scope, data);
+        assert.equal(covered.brief.calculation?.breakdown?.balance, income === '91' ? '0' : '9');
         assert.match(covered.brief.signal.supports, /为零或为正/);
         assert.match(covered.brief.signal.weakens, /为负/);
       }
@@ -288,11 +315,118 @@ for (const strategy of ['single', 'roles'] as const) {
         amounts.replace('38 万元', '38 美元') + scope,
         amounts.replace('53 万元', '53 元') + scope,
         amounts.replace('本季', '预计本季') + scope,
+        amounts.replace('本季', '本季度与本月') + scope,
+        amounts.replace('推理费用', '上周推理费用') + scope,
         amounts.replace('人工复核费用', '推理费用') + scope,
       ])
         assert.equal((await review(text, data)).brief.calculation, undefined, text);
     }
   );
+
+  test(strategy + ' historical cost charts require an exact match to the saved equation and evidence', async () => {
+    const text = '本季分拣新增实收 84 万元，对应新增推理费用 53 万元、新增人工复核费用 38 万元。以上三项覆盖同一批客户。';
+    const data = proposal();
+    data.pro = [fact('核对同一批客户的费用。', 1, 2)];
+    const { job, brief } = await review(text, data);
+    const saved = brief.calculation!;
+    const expected = saved.breakdown;
+    assert.ok(expected);
+    delete saved.breakdown;
+    function projected() {
+      const result = projection(job, {} as DiscoveryStore);
+      return 'explore' in result && result.explore.brief?.calculation?.breakdown;
+    }
+    assert.deepEqual(projected(), expected);
+    assert.equal(saved.breakdown, undefined);
+    saved.expression = '不同的历史算式';
+    assert.equal(projected(), undefined);
+  });
+
+  const amounts = '本季质检服务新增实收50万元，对应新增推理费用34万元、新增带宽费用19万元。';
+  const scope = '以上三项对应同一批客户。';
+  const invalidation = '本季质检服务原始结算单已作废，原表的50万元包含未到账的应收款。';
+  function costData() {
+    const data = proposal();
+    data.pro = [fact('核对本季同一批客户的新增回款。', 1, 2)];
+    data.claim = '我预计本季质检收入可以覆盖新增费用。';
+    data.rationale = '本季有新增实收。';
+    return data;
+  }
+
+  test(strategy + ' only adjacent signed scope can confirm settlement of all listed amounts', async () => {
+    const proof = '以上三项属于同一批客户，均已结清且未退款。';
+    const inference = '本季质检服务新增实收与对应支出属于同一批客户且已结清未退款，支持覆盖判断。';
+    const data = costData();
+    data.pro = [fact(inference, 1, 2)];
+    const { finding } = await review(amounts + proof, data);
+    assert.equal(finding.inference, inference);
+    data.pro = [fact(inference, 1, 3)];
+    const other = await review(amounts + '另一组独立业务有三笔收支。' + proof, data);
+    assert.notEqual(other.finding.inference, inference);
+    data.pro = [fact(inference, 1, 2)];
+    const mismatch = await review(amounts + proof.replace('三项', '两项'), data);
+    assert.notEqual(mismatch.finding.inference, inference);
+  });
+
+  test(strategy + ' cost charts omit catch-up payments and unsettled current costs', async () => {
+    for (const [line, detail] of [
+      [amounts.replace('带宽', '前期补缴带宽'), ''],
+      [amounts.replace('带宽', '往期补交带宽'), ''],
+      [amounts, '该项带宽费用归属上一结算期，本季带宽费用尚未结算。'],
+      [amounts, '本季带宽费用仍在核对，金额尚未确认。'],
+    ] as const) {
+      const { brief } = await review(line + scope + detail, costData());
+      assert.equal(brief.calculation, undefined, line + detail);
+      assert.equal(brief.decision, 'defer');
+      assert.match(brief.rationale, /归属|跨期|结算|同期/);
+      assert.doesNotMatch(brief.claim!, /可以覆盖|不足以覆盖/);
+    }
+  });
+
+  test(strategy + ' a voided bill cannot be counted across sources or solely from the challenge', async () => {
+    for (const separate of [true, false]) {
+      const { brief } = await review(amounts + scope + (separate ? '' : invalidation), costData(),
+        separate ? invalidation : undefined);
+      assert.equal(brief.calculation, undefined);
+      assert.equal(brief.decision, 'defer');
+      assert.match(brief.rationale, /作废|失效|撤销|到账/);
+    }
+    const challenge = { ...costData(), decision: 'defer', pro: [], contra: [fact('原单待核。', 1, 2)] };
+    assert.equal((await review(amounts + scope, challenge)).brief.calculation, undefined);
+  });
+
+  test(strategy + ' independent project corrections do not invalidate a settled bill', async () => {
+    for (const detail of [
+      '去年的独立业务旧书校正服务原始结算单已作废，银行正在核对。',
+      '另一项目结算记录已撤销，与本项目无关。',
+      '本季质检服务的结算单未作废，款项无退款。',
+    ]) {
+      const { brief } = await review(amounts + scope, costData(), detail);
+      assert.equal(brief.calculation?.breakdown?.balance, '-3', detail);
+    }
+    for (const detail of [
+      '独立业务质检服务原始结算单已经作废。',
+      '另一项目结算记录已撤销。本季质检服务结算单也已作废。',
+      '账单记录已作废，财务正在对照去年的独立业务。',
+    ]) {
+      const { brief } = await review(amounts + scope, costData(), detail);
+      assert.equal(brief.calculation, undefined, detail);
+    }
+  });
+
+  test(strategy + ' negative refund wording permits a settled bill but neither revoked nor stale data', async () => {
+    const text = amounts + '以上三项属于同一批客户，均已结清且未退款。';
+    const { job, brief } = await review(text, costData(), '独立项目下季计划采购设备，尚未下单。');
+    assert.equal(brief.calculation?.breakdown?.balance, '-3');
+    const old = structuredClone(job.explore);
+    job.input.explore!.notes[1]!.text = '内部附注，' + invalidation;
+    const shown = (projection(job, {} as DiscoveryStore) as typeof job).explore!;
+    assert.equal(shown.brief?.calculation, undefined);
+    assert.equal(shown.brief?.decision, 'defer');
+    assert.doesNotMatch(JSON.stringify(shown), /内部附注|不足以覆盖/);
+    assert.deepEqual(job.explore, old);
+    assert.equal((await review(text.replace('未退款', '未退款部分待核'), costData())).brief.calculation, undefined);
+  });
 
   test(strategy + ' quarter and contract modifiers are not payer names', async () => {
     const text = '丙团队本合同席位不变，2025年第四季度实际付款1.2万元。';

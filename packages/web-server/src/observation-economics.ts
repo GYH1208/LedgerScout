@@ -1,25 +1,134 @@
 import { Decimal } from 'decimal.js';
 import { alignPaymentSignal, scopeSignal } from './observation-signal.js';
 import type { DiscoveryJob } from '../../equity-data/src/discovery-types.js';
-import type { Brief, Ref } from '../../equity-data/src/observation-types.js';
+import type { Brief, Passage, Ref } from '../../equity-data/src/observation-types.js';
 import { checkRefs, materialSentences } from './observation-evidence.js';
 import { charge, parties } from './observation-parties.js';
 
 // Accept only a single actual receipt followed by its listed costs and an
-// explicit common scope. The arithmetic has no access to unselected documents.
+// explicit common scope. Other originals may veto, never supply, amounts.
 const money = String.raw`(\d{1,12}(?:\.\d{1,4})?)\s*(亿元|万元|元)`;
 const receipt = new RegExp('新增实收(?:为)?\\s*' + money + '$');
 const cost = new RegExp('^新增([\\p{Script=Han}]{1,10}?(?:费用|成本|支出))(?:为)?\\s*' + money + '$', 'u');
 const excluded =
   /预计|估算|假设|如果|可能|计划|未签|预测|约为|大约|至少|至多|补贴|取消|冲销|冲回|退回|退费|退还|退款|已退|更正|作废|不含|不包括|不一致|不同|未核实|未确认|(?:不|难以)可?比|口径变更|每|人均|户均|日均|月均|单价|单位|分摊|[\/／%％]|美元|欧元/;
 const scopePattern =
-  /^(?:新增实收无退款[，,])?(?:以上|上述)?([二两三四五])项(?:均|全部)?(?:覆盖|对应|来自|属于)(?:同一批|同批|相同一批)客户(?:[，,](?:账款|款项)?均?已结清(?:且|[，,])(?:没有|无|未发生)退款)?[。.]?$/;
-function contribution(job: DiscoveryJob, refs: Ref[]) {
+  /^(?:新增实收无退款[，,])?(?:以上|上述)?([二两三四五])项(?:均|全部)?(?:覆盖|对应|来自|属于)(?:同一批|同批|相同一批)客户(?:[，,](?:账款|款项)?均?已结清(?:且|[，,])(?:没有|无|未发生|未)退款)?[。.]?$/;
+const noRefund = /(?:没有|无|未发生|未)退款(?=[，,。.;；\s]|$)/g;
+const otherPeriod = /(?:前|往|以前|上|下|跨|历史)(?:一|个|一个)?(?:结算|服务|账)?(?:期|季|周|月|年)|去年|补缴|补交|补付|补记|追缴|跨期/;
+const voided = /(?:作废|撤销|冲销|撤回|失效|冲回|已取消|更正|退回|退款|退费|退还)/;
+const unsettled = /(?:尚?未|仍未|没有)(?:实际)?(?:入账|到账|结算|结清|确认|核实)|待(?:核实|确认|结算)|仍在核对/;
+
+const periodIssue = '费用归属期不一致或当期费用尚未结算，暂不能判断同期实收能否覆盖支出。';
+const invalidBill = '结算记录可能已作废、撤销或调整，需先核对有效结算单与实际到账凭据。';
+const serviceName = /^(?:本季度?|本月|本期|当期|本年|本周)([^，,、。]{1,32})新增实收/;
+
+// A correction on a separate project must not cancel the bill under review.
+// Require an explicit project label and check that the service is different.
+function independentBill(line: string, service?: string) {
+  if (service && line.includes(service)) return false;
+  if (/^(?:另一个|另一|其他|独立)(?:项目|业务|合同)/.test(line) && /无关|无重叠|不涉及|单独结算/.test(line))
+    return true;
+  const other = /^(?:去年|上季度?|上月|上期)的?独立(?:业务|项目)([\p{Script=Han}]{2,24}?)(?:原始)?(?:结算单|账单)/u.exec(line);
+  return !!(service && other && !service.includes(other[1]!) && !/本季|本期|本月|该笔|此笔|同时|以及/.test(line));
+}
+
+function billIssue(raw: string, service?: string) {
+  const line = raw.replace(/\s/g, '').replace(noRefund, '')
+    .replace(/(?:未|没有|无)(?:被|发生)?(?:作废|撤销|冲销|更正)(?=[，,。.;；]|$)/g, '');
+  if (independentBill(line, service)) return;
+  if (voided.test(line) && /结算|账单|原单|原表|实收|回款|款项|费用|收入|支出|收款|该笔|此笔/.test(line))
+    return invalidBill;
+  if (
+    /费用|成本|支出|补缴|补交|归属|计入/.test(line) &&
+    (unsettled.test(line) || /归属|归入|计入|属于|对应|发生在/.test(line) && otherPeriod.test(line))
+  ) return periodIssue;
+  if (/实收|回款|账款|实到|到账|收款|应收/.test(line) && unsettled.test(line))
+    return '实际到账金额尚未核实，暂缓计算收支差额。';
+}
+
+function costIssue(job: DiscoveryJob, quote: string) {
+  if (otherPeriod.test(quote)) return periodIssue;
+  const service = serviceName.exec(quote.replace(/\s/g, ''))?.[1];
+  const materials = new Set(job.explore!.passages.map(p => p.text));
+  for (const { text } of [...(job.input.explore?.notes ?? []), ...(job.explore?.collection?.pages ?? [])])
+    materials.add(text);
+  for (const text of materials) {
+    for (const raw of materialSentences(text)) {
+      const reason = billIssue(raw, service);
+      if (reason) return reason;
+    }
+  }
+}
+
+export function withholdCalculation(brief: Brief, reason: string) {
+  delete brief.calculation;
+  brief.decision = 'defer';
+  brief.focus = '暂缓判断，先核对同期结算单';
+  brief.claim = '实收与支出尚待核实，暂不判断能否覆盖。';
+  brief.rationale = reason;
+  brief.alternative = '收付日期可能与服务发生期不同，需要对照有效账单的费用归属。';
+  brief.reviewNote = '本机未采用待核对的金额。';
+  brief.signal = {
+    subject: '同批客户本期的实收与所列支出',
+    basis: '有效到账凭据和同一服务期的费用明细',
+    period: '取得最终结算单时',
+    supports: '核实后，本期实收减去所列支出的差额为零或正数。',
+    weakens: '核实后，本期实收减去所列支出的差额为负数。',
+    ifMissing: '保留待核状态，不按旧单或其他期间的金额核算。',
+  };
+  delete brief.signalWarning;
+  brief.gaps = [...new Set(['需补同批客户的到账凭据与同期费用明细。', ...brief.gaps])];
+}
+
+// Without findings, only display context from the selected notes. The
+// originals used to veto a calculation cannot provide new citations.
+export function pendingCostContext(job: DiscoveryJob) {
+  const notes = job.explore!.passages.filter(p => p.kind === 'note');
+  const refs = notes.flatMap(p => materialSentences(p.text).map(quote => ({ passageId: p.id, quote })));
+  const amounts = refs.filter(r => /新增实收.+对应新增/.test(r.quote) && /\d/.test(r.quote));
+  if (amounts.length !== 1) return;
+  const amount = amounts[0]!;
+  const service = serviceName.exec(amount.quote.replace(/\s/g, ''))?.[1];
+  for (const ref of refs) {
+    if (ref === amount) continue;
+    const reason = billIssue(ref.quote, service);
+    if (reason === periodIssue) {
+      if (ref.passageId !== amount.passageId || !otherPeriod.test(amount.quote)) continue;
+    } else if (reason !== invalidBill || !service || !ref.quote.includes(service)) continue;
+    try {
+      return { refs: checkRefs([amount, ref], notes), reason };
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'INVALID_REFERENCE')) throw error;
+    }
+  }
+}
+
+// Link a settlement statement to the items it explicitly enumerates. This
+// is for checking a finding's wording only. The citations stay separate.
+export function settlementQuotes(refs: Ref[], passages: Passage[]) {
+  const quotes = refs.map(r => r.quote);
+  if (refs.length !== 2 || refs[0]!.passageId !== refs[1]!.passageId) return quotes;
+  const listed = quotes.find(q => /新增实收.+对应新增/.test(q));
+  if (!listed || excluded.test(listed) || otherPeriod.test(listed)) return quotes;
+  const doc = passages.find(p => p.id === refs[0]!.passageId);
+  if (!doc) return quotes;
+  const lines = materialSentences(doc.text);
+  const index = lines.indexOf(listed);
+  const scope = index >= 0 && lines[index + 1];
+  if (!scope || !quotes.includes(scope) || !scope.includes('已结清')) return quotes;
+  const count = scopePattern.exec(scope.replace(/\s/g, ''))?.[1];
+  if (!count || listed.match(/\d\s*(?:亿元|万元|元)/g)?.length !== '零一二三四五'.indexOf(count.replace('两', '二')))
+    return quotes;
+  return [listed.replace(/[。.]$/, '') + '；' + scope];
+}
+
+export function contribution(job: DiscoveryJob, refs: Ref[], support: Ref[]) {
   const income = refs.filter((r) => r.quote.includes('新增实收') && /\d/.test(r.quote));
   if (income.length !== 1) return;
   const target = income[0]!,
     doc = job.explore!.passages.find((p) => p.id === target.passageId);
-  if (!doc || excluded.test(doc.text.replace(/(?:没有|无|未发生)退款(?=[，,。.;；\s]|$)/g, ''))) return;
+  if (!doc) return;
   const lines = materialSentences(doc.text);
   const index = lines.indexOf(target.quote);
   if (index < 0) return;
@@ -28,30 +137,41 @@ function contribution(job: DiscoveryJob, refs: Ref[]) {
   const count = scopePattern.exec(scope.replace(/\s/g, ''))?.[1];
   if (!count) return;
   const [paid, expenses, ...extra] = target.quote.replace(/[。.]$/, '').split(/[，,]对应/);
-  if (!paid || !expenses || extra.length || !/(?:本季|本月|本期|当期|本年|本周)/.test(paid)) return;
+  if (!paid || !expenses || extra.length) return;
+  const periods = paid.match(/本季度?|本月|本期|当期|本年|本周/g);
+  if (periods?.length !== 1) return;
   const amount = receipt.exec(paid);
+  if (amount) {
+    const reason = costIssue(job, target.quote);
+    if (reason) return { reason };
+  }
+  if (excluded.test(doc.text.replace(noRefund, ''))) return;
+  // A challenge can point to a superseded bill. At least the original amount
+  // or its immediately following scope sentence must also be cited in support.
+  if (!support.some(r => r.passageId === target.passageId && (r.quote === target.quote || r.quote === scope)))
+    return;
   if (!amount || /上季|下季|上月|下月|上期|下期|去年|明年|将|并非|不是|未|不|否认|尚|拟|或|若/.test(paid))
     return;
   if (/新增实收|\d\s*(?:亿元|万元|元)/.test(paid.slice(0, amount.index))) return;
   const unit = amount[2]!,
-    names = new Set<string>(),
-    values = [amount[1]!];
+    received = amount[1]!,
+    items: { name: string; amount: string }[] = [];
   for (const item of expenses.split(/[、，,]/)) {
     const part = cost.exec(item);
     if (
       !part ||
       part[3] !== unit ||
-      names.has(part[1]!) ||
-      /季|月|年|同期|上期|下期|预计|估计|总计|合计/.test(part[1]!)
+      items.some((item) => item.name === part[1]) ||
+      /季|月|年|[本上下当同](?:期|周)|次日|预计|估计|总计|合计/.test(part[1]!)
     )
       return;
-    names.add(part[1]!);
-    values.push(part[2]!);
+    items.push({ name: part[1]!, amount: part[2]! });
   }
-  if (values.length !== '零一二三四五'.indexOf(count.replace('两', '二'))) return;
+  if (items.length + 1 !== '零一二三四五'.indexOf(count.replace('两', '二'))) return;
   const scopeRef = { passageId: target.passageId, quote: scope };
   checkRefs([scopeRef], [doc]);
-  const net = values.slice(1).reduce((v, n) => v.minus(n), new Decimal(values[0]!));
+  const net = items.reduce((v, item) => v.minus(item.amount), new Decimal(received));
+  const values = [received, ...items.map((item) => item.amount)];
   return {
     net,
     calculation: {
@@ -59,6 +179,7 @@ function contribution(job: DiscoveryJob, refs: Ref[]) {
       expression:
         values.map((v) => v + ' ' + unit).join(' − ') + ' = ' + net.toFixed().replace(/^-/, '−') + ' ' + unit,
       refs: [target, scopeRef],
+      breakdown: { period: periods[0]!, unit, received, expenses: items, balance: net.toFixed() },
     },
   };
 }
@@ -147,13 +268,16 @@ export function applyEconomics(job: DiscoveryJob, brief: Brief, refs: Ref[], sup
       weakens: '更正后的有效账单和支付凭据表明有实际收款。',
       ifMissing: '不把原先款项计为新增实付。',
     };
+    delete brief.signalWarning;
     return;
   }
-  const result = contribution(job, refs);
-  if (result) {
+  const result = contribution(job, refs, support);
+  if (result?.reason) return withholdCalculation(brief, result.reason);
+  if (result?.calculation) {
     brief.calculation = result.calculation;
     if (brief.decision === 'investigate') {
       const shortfall = result.net.lt(0);
+      delete brief.signalWarning;
       brief.reviewNote = '根据引文中的实收、支出和客户范围在本机核算。检查条件只适用于列出的项目。';
       brief.focus = '先查同批客户下期的实收与新增支出';
       brief.claim = shortfall
@@ -315,5 +439,5 @@ export function applyEconomics(job: DiscoveryJob, brief: Brief, refs: Ref[], sup
     if (brief.signal.basis.length < 450) brief.signal.basis += '，另核对同一产品的收入和对应成本明细';
     if (brief.signal.ifMissing.length < 450) brief.signal.ifMissing += '。没有产品级收支，暂不判断盈利。';
   }
-  alignPaymentSignal(brief);
+  alignPaymentSignal(brief, refs.map(r => r.quote));
 }

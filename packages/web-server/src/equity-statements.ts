@@ -20,7 +20,9 @@ export function amountScale(unit: string) {
 const names = {
   other:
     /其他(?:收支|收入|收益|损益)|非(?:经营|营业)(?:损益|收入|利润)|营业外收[支入]|other income|non[- ]operating income|oi&e/i,
-  operating: /(?:经营|营业)(?:利润|亏损)|income from operations|operating (?:income|profit|loss)/i,
+  operating: /(?:经营|营业|运营)(?:利润|亏损)|income from operations|operating (?:income|profit|loss)/i,
+  operatingExpense: /(?:经营|营业|运营)费用|operating expenses?/i,
+  incomeTax: /所得税(?!(?:费用)?率)(?:费用)?|income tax expense/i,
   net: /净利(?:润)?(?!润?率)|净收益|净亏损|net (?:income|earnings|loss)/i,
   revenue: /营收|(?:营业|销售)?收入|销售额|revenues?|net sales/i,
   margin: /毛利率|gross (?:margin|profit) (?:percentage|rate)/i,
@@ -123,13 +125,16 @@ export function statementCells(p: Passage): Cell[] {
     const label = lines[i]!.toLowerCase().replace(/\s*\((?:dollars )?in \w+\):?$/, '');
     if (cell.test(label) || !/^[a-z]/.test(label)) continue;
     const named = rowMetric(label);
-    if (label.endsWith(':') && named) {
+    if (label.endsWith(':')) {
       section = named;
       continue;
     }
+    // A subtotal or a new statement line closes the preceding breakdown.
+    // Subsequent expense rows must not acquire a revenue label.
+    if (named || /^total\b/.test(label)) section = undefined;
     const metric = named ?? section;
     if (!metric) continue;
-    const scope = named || /^total\b/.test(label) ? '' : label;
+    const scope = named ? '' : label;
     for (let column = 0; i + 1 + column < lines.length; column++) {
       const value = cell.exec(lines[i + 1 + column]!);
       if (!value || (dates.length && column >= dates.length)) break;

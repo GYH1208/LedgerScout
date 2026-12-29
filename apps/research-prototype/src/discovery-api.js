@@ -101,7 +101,12 @@ export function createDiscoveryApi(fetcher = (...args) => fetch(...args)) {
   }
   return {
     createObservation: question => request('observations', { question }),
-    observations: (before, signal) => request('observations' + (before == null ? '' : '?' + new URLSearchParams({before})), undefined, signal),
+    observations: (before, signal, filter = 'all') => {
+      const params = new URLSearchParams();
+      if (before != null) params.set('before', before);
+      if (filter !== 'all') params.set('filter', filter);
+      return request('observations' + (params.size ? '?' + params : ''), undefined, signal);
+    },
     observation: (id, signal) => request(observationPath(id), undefined, signal),
     runObservation: (id, body) => request(`${observationPath(id)}/run`, body),
     observationPassage: (id, jobId, passageId, signal) => request(

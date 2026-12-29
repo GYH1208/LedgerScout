@@ -18,7 +18,15 @@ import { DraftComparison, DraftDecision, ObservationReview } from './Observation
 import ObservationMaterials, { blankNote } from './ObservationMaterials.jsx';
 import './observation.css';
 
+const filters = {
+  all: { label: '全部', empty: '记下的观察会出现在这里。' },
+  due: { label: '到期', empty: '暂时没有到期的观察。' },
+  pending: { label: '待核对', empty: '暂时没有待核对的观察。' },
+  conflict: { label: '有冲突', empty: '暂时没有结算记录冲突。' },
+};
+
 function ObservationHistory({ api, refresh, selected, choose, reload, pending }) {
+  const [filter, setFilter] = useState('all');
   const [page, setPage] = useState(null);
   const [error, setError] = useState('');
   const [paging, setPaging] = useState(false);
@@ -30,7 +38,7 @@ function ObservationHistory({ api, refresh, selected, choose, reload, pending })
     setPaging(true);
     setError('');
     try {
-      const next = await api.observations(before, controller.signal);
+      const next = await api.observations(before, controller.signal, filter);
       if (!controller.signal.aborted)
         setPage((prev) =>
           before == null ? next : { ...next, items: [...prev.items, ...next.items], due: prev.due }
@@ -44,7 +52,7 @@ function ObservationHistory({ api, refresh, selected, choose, reload, pending })
   useEffect(() => {
     load();
     return () => request.current?.abort();
-  }, [api, refresh]);
+  }, [api, refresh, filter]);
   const due = page?.due ?? [];
   const rows = page?.items.filter((record) => !due.some((d) => d.id === record.id)) ?? [];
   function item(record) {
@@ -77,7 +85,21 @@ function ObservationHistory({ api, refresh, selected, choose, reload, pending })
           <ArrowClockwise size={16} aria-hidden="true" />
         </button>
       </div>
-      <nav aria-label="观察历史">
+      <div className="ob-history-filter" role="group" aria-label="筛选观察历史">
+        {Object.entries(filters).map(([value, { label }]) => (
+          <button
+            type="button" key={value} aria-pressed={value === filter}
+            onClick={() => {
+              if (filter === value) return;
+              request.current?.abort();
+              setPage(null);
+              setError('');
+              setFilter(value);
+            }}
+          >{label}</button>
+        ))}
+      </div>
+      <nav aria-label="观察历史" aria-busy={paging}>
         {error && (
           <p className="eq-error" role="alert">
             {error}
@@ -91,7 +113,9 @@ function ObservationHistory({ api, refresh, selected, choose, reload, pending })
         )}
         {due.length > 0 && rows.length > 0 && <div className="ob-label">其他观察</div>}
         {rows.map(item)}
-        {page && !rows.length && !due.length && <p className="ob-muted">记下的观察会出现在这里。</p>}
+        {page && !rows.length && !due.length && (
+          <p className="ob-muted" role="status">{filters[filter].empty}</p>
+        )}
         {page?.next != null && (
           <button className="eq-link eq-more-sessions" disabled={paging} onClick={() => load(page.next)}>
             {paging ? '正在读取…' : '更多观察'}
@@ -155,7 +179,7 @@ function runError(job) {
 }
 
 function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan }) {
-  const { brief, change, outcome } = job.explore;
+  const { brief, change, outcome, localCheck } = job.explore;
   const previous = detail.versions.find((v) => v.version === job.expectedVersion);
   const recorded = detail.decisions.find((d) => d.jobId === job.id);
   const canResume = job.resumable && !job.resumedBy;
@@ -201,18 +225,19 @@ function RunResult({ detail, job, busy, decide, onOpen, resume, prefill, onScan 
               : outcome === 'unchanged'
               ? '没有新增证据'
               : outcome === 'insufficient'
-              ? '可用证据不足'
+              ? localCheck ? '本机核对 · 未生成研究判断' : '可用证据不足'
               : `观察研究 · ${JOB_STATUS[job.status]}`}
           </h2>
           {outcome === 'unchanged' && <p>本轮原文与上次确认时相同，保留原判断。</p>}
-          {outcome === 'insufficient' && job.explore.context?.length > 0 && (
+          {localCheck && <p>{localCheck}</p>}
+          {outcome === 'insufficient' && !job.explore.comparison && job.explore.context?.length > 0 && (
             <div className="ob-review-note">
-              <strong>相关披露</strong>
-              <p>这些原文仅供了解背景，尚不能直接验证这条判断。</p>
+              <strong>{localCheck ? '相关原文' : '相关披露'}</strong>
+              {!localCheck && <p>这些原文仅供了解背景，尚不能直接验证这条判断。</p>}
               <JobReferences job={job} onOpen={onOpen} />
             </div>
           )}
-          {outcome === 'insufficient' && <p>请补充带有日期和比较口径的原始披露、合同条款或客户结算记录。</p>}
+          {outcome === 'insufficient' && !localCheck && <p>请补充带有日期和比较口径的原始披露、合同条款或客户结算记录。</p>}
           {(outcome === 'unchanged' || outcome === 'insufficient') && job.counts.modelRequests === 0 && (
             <p>本轮未调用模型。</p>
           )}
@@ -585,6 +610,7 @@ export default function ObservationWorkspace({
           {!compose && (
             <ObservationReview
               key={observationId + original.version}
+              createdAt={original.createdAt}
               versions={current.versions}
               jobs={jobs}
               checks={current.checks}

@@ -132,7 +132,7 @@ function requestedFacts(question: string, cells: Cell[]) {
   return { requested, changes };
 }
 
-const attribution = /由于|主要由|增长由|原因是|来自|归因|驱动|带动|源于|due to|driven by|attribut/i;
+const attribution = /由于|主要由|增长由|原因是|主因|来自|归因|驱动|带动|源于|due to|driven by|attribut/i;
 
 function financialCoverage(question: string, audit: Audit) {
   const cells = audit.passages.flatMap(statementCells);
@@ -156,7 +156,15 @@ function financialCoverage(question: string, audit: Audit) {
       for (const q of figures) {
         const kind = changeKind(q, rows[0]!);
         if (kind) {
-          if (kind === 'growth' && /百分点|基点/.test(question) && !/增速|增长率|增幅|相对/.test(question))
+          // A percentage calculated from the same verified endpoints and
+          // difference is optional unless the question asks for a rate.
+          if (
+            kind === 'growth' &&
+            !/增速|增长率|增幅|降幅|变动率|变化率|相对|百分比|百分之|[%％]|growth rate|percent(?!age point)/i.test(
+              question,
+            ) &&
+            (/百分点|基点/.test(question) || figures.some((v) => changeKind(v, rows[0]!) === 'difference'))
+          )
             continue;
           if (pairs.length === 1 && changes.has(pairKey(pairs[0]!)))
             values.add(pairKey(pairs[0]!) + ':' + kind);

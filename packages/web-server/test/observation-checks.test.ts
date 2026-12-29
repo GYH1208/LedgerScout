@@ -55,6 +55,8 @@ test('local checks reschedule the latest version at Beijing midnight and keep th
   const initial = await s.get(path);
   assert.deepEqual(initial.checks, []);
   assert.equal((await s.get('/observations')).due.length, 0);
+  assert.deepEqual((await s.get('/observations?filter=due')).items, []);
+  assert.equal((await s.get('/observations?filter=pending')).items[0].id, id);
   now += 1000;
   assert.equal((await s.get('/observations')).due[0].id, id);
   const first = { expectedVersion: 1, nextCheck: '2099-01-03', resolvedGaps: [gaps[0]] };
@@ -86,6 +88,7 @@ test('local checks reschedule the latest version at Beijing midnight and keep th
   const two = await s.send(path + '/checks', second, 200);
   const page = await s.get('/observations');
   assert.deepEqual(page.due, []);
+  assert.deepEqual((await s.get('/observations?filter=due')).items, []);
   assert.deepEqual(page.items[1].latest, {
     ...initial.versions[0],
     nextCheck: second.nextCheck,
@@ -97,6 +100,8 @@ test('local checks reschedule the latest version at Beijing midnight and keep th
   assert.deepEqual((await s.get('/observations')).due, []);
   now += 86400000;
   assert.deepEqual((await s.get('/observations')).due[0].latest, page.items[1].latest);
+  assert.deepEqual((await s.get('/observations?filter=due')).items, [page.items[1]]);
+  assert.deepEqual((await s.get('/observations?filter=pending')).items, [page.items[1]]);
   const three = await s.send(path + '/checks', { expectedVersion: 1, nextCheck: '2099-03-01' }, 200);
   assert.deepEqual(three.check.resolvedGaps, []);
   assert.deepEqual((await s.get('/observations')).due, []);
@@ -107,6 +112,8 @@ test('local checks reschedule the latest version at Beijing midnight and keep th
   );
   assert.deepEqual(repeated.version, initial.versions[0]);
   assert.deepEqual(await s.get(path), { ...initial, checks: [one.check, two.check, three.check] });
+  await s.send(path + '/checks', { expectedVersion: 1, nextCheck: '2099-03-02', resolvedGaps: [gaps[2]] }, 200);
+  assert.deepEqual((await s.get('/observations?filter=pending')).items, []);
 });
 
 test('checks filter inherited gaps from both new reviews and drafts created before a check', async (t) => {

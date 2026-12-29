@@ -161,6 +161,23 @@ try {
   const claims = page.locator('.research-result .live-answer-text p');
   assert.equal(await claims.count(), 3);
   assert.equal(await claims.last().getByRole('button').count(), 2);
+  const firstResult = page.locator('.research-result').first();
+  assert.match(await firstResult.locator('.research-assessment').innerText(), /已读 2\/2 个原文片段[\s\S]*逐条引用（3\/3 条结论）/);
+  const matrix = firstResult.getByRole('table', { name: '结论与来源' });
+  assert.deepEqual(await matrix.getByRole('columnheader').allTextContents(), ['结论', '材料1', '材料2']);
+  assert.equal(await matrix.getByRole('rowheader').count(), 3);
+  assert.equal(await matrix.getByText('未关联', { exact: true }).count(), 2);
+  assert.equal(await matrix.getByRole('button').count(), 4);
+  assert.doesNotMatch(await matrix.innerText(), /支持|反驳|反对/);
+  const secondSource = matrix.getByRole('button', { name: '第 3 条结论，引用 [2]，材料2，段落1' });
+  await secondSource.focus();
+  await page.keyboard.press('Enter');
+  await page.locator('.research-evidence-text').waitFor();
+  assert.equal(await page.locator('.research-evidence-text').textContent(), '乙方案20元。');
+  await page.keyboard.press('Escape');
+  await page.locator('.research-evidence-text').waitFor({ state: 'hidden' });
+  await firstResult.locator('.matrix-citation:focus').waitFor();
+  assert.ok(await secondSource.evaluate((el) => document.activeElement === el));
   await claims.nth(1).getByRole('button',{name:/查看引用 2，材料2/}).click();
   await page.locator('.research-evidence-text').waitFor();
   assert.equal(await page.locator('.research-evidence-text').textContent(),'乙方案20元。');
@@ -176,6 +193,7 @@ try {
   await page.locator('.research-evidence-text').waitFor();
   assert.equal(await page.locator('.research-evidence-text').textContent(), '甲方案10元。');
   await page.getByText(/原始网址 .*curid=123/).waitFor();
+  await firstResult.evaluate((el) => el.closest('.turn').scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: join(output, 'research-desktop.png') });
   await page.getByRole('button', { name: '关闭证据' }).click();
   await page.reload();
@@ -186,10 +204,34 @@ try {
   await page.reload();
   await page.getByRole('button', { name: /比较甲乙价格/ }).click();
   await claims.first().getByRole('button',{name:/查看引用 1，材料1/}).waitFor();
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await matrix.evaluate((table) =>
+      table.scrollWidth <= table.parentElement.clientWidth &&
+      [...table.querySelectorAll('th, td')].every((cell) => cell.scrollWidth <= cell.clientWidth + 1)
+    ), 'two-source matrix labels must fit each cell at ' + width + 'px');
+  }
+  await firstResult.locator('.research-assessment').evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  const targets = await firstResult.locator('.matrix-citation, .citation').evaluateAll((buttons) =>
+    buttons.map((button) => [button.offsetWidth, button.offsetHeight]));
+  assert.equal(targets.length, 8);
+  assert.ok(targets.every(([width, height]) => width >= 44 && height >= 44));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.screenshot({ path: join(output, 'research-matrix-mobile.png') });
+  await secondSource.click();
+  await page.locator('.research-evidence-text').waitFor();
+  assert.equal(await page.locator('.research-evidence-text').textContent(), '乙方案20元。');
+  await page.getByRole('button', { name: '关闭真实证据' }).click();
+  await page.setViewportSize({ width: 1440, height: 1024 });
   await page.getByLabel('继续提问').fill('沿用这些材料解释');
   await page.getByRole('button', { name: '继续研究', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.research-result').length === 2);
   await page.setViewportSize({ width: 390, height: 844 });
+  const followUp = page.locator('.research-result').last();
+  assert.match(await followUp.innerText(), /已读 2\/2 个原文片段[\s\S]*整篇引用[\s\S]*未逐条关联结论/);
+  assert.doesNotMatch(await followUp.innerText(), /引用依据齐全|问题已解决|逐条引用/);
+  assert.equal(await followUp.locator('table, .citation').count(), 0);
+  await followUp.evaluate((el) => el.closest('.turn').scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: join(output, 'research-mobile.png') });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await page.getByLabel('继续提问').fill('取消这轮研究');
@@ -233,7 +275,9 @@ try {
   await page.getByRole('button',{name:'添加材料'}).click();
   await page.getByLabel('材料2正文').fill('质保：30个月。');
   await page.getByRole('button',{name:'开始研究',exact:true}).click();
-  assert.match(await page.locator('.research-assessment').innerText(),/问题已解决[\s\S]*原文 0\/2[\s\S]*冲突/);
+  assert.match(await page.locator('.research-assessment').innerText(),/已读 0\/2 个原文片段[\s\S]*1 项分析结果[\s\S]*逐条引用[\s\S]*字段核对 · 冲突/);
+  assert.equal(await matrix.getByRole('columnheader').count(), 2);
+  assert.match(await matrix.innerText(), /材料1、材料2[\s\S]*联合分析/);
   assert.match(await page.locator('.research-result').innerText(),/24个月[\s\S]*30个月/);
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:/查看引用 1，材料1、材料2，矛盾核对/}).first().click();
@@ -256,6 +300,8 @@ try {
         'file uploads',
         'text comparison',
         'per-claim evidence and restored citations',
+        'citation matrix, keyboard return, mobile targets and exact evidence',
+        'whole-answer attribution separate from reading progress',
         'reload',
         'restart',
         'follow-up snapshot',
