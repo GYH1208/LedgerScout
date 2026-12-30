@@ -1,4 +1,4 @@
-import type { MemoryItem, MemoryKind } from './memory-store.js';
+import type { Domain, MemoryItem, MemoryKind } from './memory-store.js';
 
 // Ordered, explicit signals from the user's own question only. Never infer a
 // preference from a one-off request or read assistant answers, files or tools.
@@ -22,6 +22,10 @@ export function suggestions(question: string) {
     if (results.length === 3) break;
   }
   return results;
+}
+
+export function interestSubject(text: string) {
+  return text.match(/^(?:(?:我(?:更|比较|最|长期|一直|持续|通常|不|不再)?|长期|持续|重点)(?:关注|跟踪|关心)|i follow\b)\s*(.+)$/i)?.[1];
 }
 
 const companies: [string, RegExp][] = [
@@ -83,7 +87,8 @@ const preferenceAxes: [RegExp, RegExp][] = [
   [/简洁|简短|精简|简明|\bconcise\b/i, /详尽|详细|详实|\bdetailed\b/i],
   [/先.{0,4}结论|结论先行/, /先.{0,4}(?:证据|依据|过程)/],
 ];
-function positions(item: MemoryItem) {
+type Statement = Pick<MemoryItem, 'kind' | 'text' | 'tags'>;
+function positions(item: Statement) {
   const { text } = item;
   const result: [string, boolean][] = [];
   if (item.kind === 'preference') {
@@ -105,21 +110,67 @@ function positions(item: MemoryItem) {
   return result;
 }
 
-export function positionKeys(item: MemoryItem, opposite = false) {
+export function positionKeys(item: Statement, opposite = false) {
   return positions(item).map(([axis, side]) => 'stance:' + axis + ':' + (opposite !== side));
+}
+
+// Only explicit response instructions override a saved preference. Mentioning
+// an English filing or a table in the source material is not a style request.
+const responseChoices = [
+  /(?:用|以|使用)?(?:中文|汉语|英文|英语)(?:回答|回复|作答|输出|撰写)|\b(?:answer|reply|respond|write) in (?:chinese|english)\b/gi,
+  /(?:简洁|简短|精简|简明|详细|详尽|详实)(?:地)?(?:回答|回复|解释|说明|分析|展开)|\b(?:be|keep it) (?:concise|detailed)\b/gi,
+  /先(?:给出|列出|给|列|说|看|讲)?(?:结论|证据|依据|过程)|结论先行/g,
+  /(?:不要|避免|不再|别用|不用)(?:使用|用)?表格|(?:使用|用|列成|做成)表格|\b(?:avoid|without|no|use|show in) (?:a )?tables?\b/gi,
+];
+
+export function overriddenPreferences(query: string) {
+  const excluded = new Set<string>();
+  for (const pattern of responseChoices) {
+    for (const match of query.matchAll(pattern)) {
+      const prefix = query.slice(Math.max(0, match.index - 16), match.index);
+      const negated = /(?:不|不要|别|避免|不再|无需|请勿|\bdo not|\bdon['’]t|\bnever)\s*$/i.test(prefix);
+      const choice: Statement = { kind: 'preference', text: match[0], tags: [] };
+      for (const key of positionKeys(choice, !negated)) excluded.add(key);
+    }
+  }
+  return excluded;
+}
+
+// The existing note and task carry the context. Do not infer that a general
+// preference belongs to just the workspace in which it was first mentioned.
+const domainCues: [Domain, RegExp][] = [
+  ['research', /通用研究|\bgeneral research\b/i],
+  ['us-equity', /美股|美国股票|\bu\.?s\.? (?:stocks?|equities|equity)\b/i],
+  ['ethereum', /(?<!供应|产业|价值|生产|资金)链上|以太坊研究|\bon[- ]chain (?:research|analysis)\b/i],
+  ['observation', /观察研究|\bobservation research\b/i],
+  ['discovery', /应用发现|主题扫描|\bapp(?:lication)? discovery\b/i],
+];
+
+export function memoryDomains(item: MemoryItem): Domain[] {
+  const text = [item.text, ...item.tags].join(' ').normalize('NFKC');
+  const named = domainCues.filter(([, pattern]) => pattern.test(text)).map(([domain]) => domain);
+  if (!named.length && item.source && /这类研究|这个领域|本领域|\bthis (?:domain|workspace)\b/i.test(text))
+    return [item.source.domain];
+  return named;
+}
+
+function conflictKeys(item: MemoryItem, opposite = false) {
+  const domains = memoryDomains(item);
+  const keys = positionKeys(item, opposite);
+  return domains.length ? domains.flatMap(domain => keys.map(key => domain + ':' + key)) : keys;
 }
 
 export function conflictLookup(items: MemoryItem[]) {
   const index = new Map<string, string[]>();
   for (const item of items) {
     if (item.status !== 'active' || item.expired) continue;
-    for (const key of positionKeys(item)) {
+    for (const key of conflictKeys(item)) {
       if (!index.has(key)) index.set(key, []);
       index.get(key)!.push(item.id);
     }
   }
   return (candidate: MemoryItem) => {
-    const ids = positionKeys(candidate, true).flatMap(key => index.get(key) ?? []);
+    const ids = conflictKeys(candidate, true).flatMap(key => index.get(key) ?? []);
     return [...new Set(ids)].filter(id => id !== candidate.id);
   };
 }

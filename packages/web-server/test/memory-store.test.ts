@@ -459,3 +459,169 @@ test('a secret cannot be persisted in the blocked-source registry', t => {
   }
   assert.deepEqual(store.state().blocked, []);
 });
+
+test('explicit response choices suppress opposing preferences for this turn only, even when pinned', t => {
+  const { store } = memory(t);
+  for (const text of ['用中文回答', '请保持简洁', '以后不要用表格']) {
+    store.apply({ action: 'create', kind: 'preference', text });
+    store.apply({ action: 'pin', ...ref(store.state().items[0]!), pinned: true });
+  }
+  const before = store.state();
+  const recalled = (q: string) => store.recall(q).map(hit => hit.item.text).sort();
+  assert.deepEqual(recalled('请用英文回答，这次详细解释，用表格列出差异'), []);
+  assert.deepEqual(recalled('Please answer in English, use a table.'), ['请保持简洁']);
+  assert.deepEqual(recalled('这次请用英文回答，比较费用'), ['请保持简洁', '以后不要用表格'].sort());
+  assert.equal(recalled('请分析英文年报中的表格，细节在哪？').length, 3);
+  assert.equal(recalled('请比较费用').length, 3);
+  assert.deepEqual(store.state(), before);
+});
+
+test('an overlapping presentation request alone does not recall a financial or company preference', t => {
+  const { store } = memory(t);
+  for (const text of ['我偏好用表格展示 NVDA 的数据中心收入', '我偏好用表格展示现金流']) {
+    store.apply({ action: 'create', kind: 'preference', text });
+  }
+  assert.deepEqual(store.recall('请用表格展示本周转账'), []);
+  assert.equal(store.recall('FCF').length, 1);
+  assert.equal(store.recall('NVDA').length, 1);
+});
+
+test('pinning a company follow-up preserves matches on specific words outside the topic list', t => {
+  const { store } = memory(t);
+  store.apply({ action: 'create', kind: 'todo', text: '跟进台积电的先进封装订单' });
+  const item = store.state().items[0]!;
+  assert.equal(store.recall('先进封装的交付风险')[0]?.item.id, item.id);
+  store.apply({ action: 'pin', ...ref(item), pinned: true });
+  assert.equal(store.recall('先进封装的交付风险')[0]?.item.id, item.id);
+  assert.deepEqual(store.recall('查询转账数量'), []);
+});
+
+test('domain limits follow the text across restarts, edits, pinning and ID lookups without new client fields', t => {
+  const local = memory(t);
+  const { store } = local;
+  store.apply({ action: 'create', kind: 'preference', text: '先看风险' });
+  const general = store.state().items[0]!;
+  store.capture(source, '我关注自由现金流');
+  const suggestion = store.state().items[0]!;
+  store.apply({ action: 'edit', ...ref(suggestion), text: '美股研究时我关注自由现金流' });
+  const edited = store.state().items[0]!;
+  assert.equal(edited.status, 'pending');
+  assert.deepEqual(edited.source, source);
+  store.apply({ action: 'confirm', ...ref(edited) });
+  store.apply({ action: 'pin', ...ref(store.state().items[0]!), pinned: true });
+  const saved = local.reopen();
+  const item = saved.state().items[0]!;
+  assert.ok(!Object.hasOwn(item, 'scope'));
+  assert.equal(saved.recall('FCF', { domain: 'us-equity', limit: 1 })[0]?.item.id, item.id);
+  for (const domain of [undefined, 'discovery', 'research', 'ethereum', 'observation'] as const) {
+    const options = { domain, include: () => assert.fail('checked an out-of-domain source') };
+    assert.deepEqual(saved.recall('FCF', options).map(h => h.item.id), [general.id]);
+    assert.deepEqual(saved.recall('FCF', { ...options, ids: [item.id] }), []);
+  }
+  for (const scope of ['us-equity', null, 'unknown', 0, ['us-equity'], {}]) {
+    assert.throws(() => saved.apply({ action: 'edit', ...ref(item), scope }), /INVALID_MEMORY/);
+  }
+  saved.apply({ action: 'edit', ...ref(item), text: '我关注自由现金流' });
+  assert.equal(saved.recall('FCF', { domain: 'discovery' })[0]?.item.id, item.id);
+});
+
+test('a matching domain preference shadows its opposite only there, with conflicts confined to that scope', t => {
+  const { store } = memory(t);
+  const create = { action: 'create', kind: 'preference' };
+  store.apply({ ...create, text: '偏好中文回答' });
+  const general = store.state().items[0]!;
+  store.apply({ action: 'pin', ...ref(general), pinned: true });
+  store.apply({ ...create, text: '美股用英文回答' });
+  const specific = store.state().items[0]!;
+  assert.equal(specific.status, 'active');
+  assert.throws(() => store.apply({ action: 'supersede', ...ref(specific), replaces: general.id }), /INVALID_MEMORY/);
+  store.apply({ ...create, text: '链上用中文回答' });
+  assert.equal(store.state().items[0]!.status, 'active');
+  store.apply({ ...create, text: '美股改用中文回答' });
+  const pending = store.state().items[0]!;
+  assert.equal(pending.status, 'pending');
+  assert.deepEqual(pending.conflicts, [specific.id]);
+  assert.throws(() => store.apply({ action: 'confirm', ...ref(pending) }), /INVALID_MEMORY/);
+  const recall = (domain: 'research' | 'us-equity') => store.recall('费用', { domain }).map(h => h.item.text);
+  assert.deepEqual(recall('us-equity'), [specific.text]);
+  assert.deepEqual(recall('research'), [general.text]);
+  store.apply({ action: 'supersede', ...ref(pending), replaces: specific.id });
+  assert.ok(!recall('us-equity').includes(specific.text));
+  assert.deepEqual(recall('research'), [general.text]);
+});
+
+test('a blocked or irrelevant scoped override cannot displace an eligible shared preference', t => {
+  const { store } = memory(t);
+  store.apply({ action: 'create', kind: 'preference', text: '请用中文回答' });
+  store.capture(source, '我偏好在通用研究中用英文回答英伟达的问题');
+  store.apply({ action: 'confirm', ...ref(store.state().items[0]!) });
+  const recall = (q: string) => store.recall(q, { domain: 'research' }).map(h => h.item.text);
+  assert.deepEqual(recall('NVDA'), ['我偏好在通用研究中用英文回答英伟达的问题']);
+  assert.deepEqual(recall('AAPL'), ['请用中文回答']);
+  store.apply({ action: 'block', domain: source.domain, id: source.id, blocked: true });
+  assert.deepEqual(recall('NVDA'), ['请用中文回答']);
+});
+
+test('the backend applies domain matching without upgrading the original database', t => {
+  const local = memory(t);
+  local.store.apply({ action: 'create', kind: 'preference', text: '默认先看风险' });
+  const version = () => {
+    const reader = new DatabaseSync(join(local.dir, 'memory.sqlite'), { readOnly: true });
+    try { return reader.prepare('PRAGMA user_version').get()!.user_version; }
+    finally { reader.close(); }
+  };
+  assert.equal(version(), 1);
+  const store = local.reopen();
+  store.apply({ action: 'create', kind: 'todo', text: '链上研究时核查转账' });
+  assert.equal(version(), 1);
+  assert.equal(store.recall('转账', { domain: 'ethereum' })[0]?.item.kind, 'todo');
+  assert.deepEqual(local.reopen().recall('转账', { domain: 'research' }).map(h => h.item.text), ['默认先看风险']);
+});
+
+test('the current task selects scoped preferences without confining general style to its source', t => {
+  const { store } = memory(t);
+  store.capture({ domain: 'observation', id: 'o_1' }, '我偏好这类研究先列反例。我偏好简短回答。');
+  for (const item of store.state().items) store.apply({ action: 'confirm', ...ref(item) });
+  store.apply({ action: 'create', kind: 'preference', text: '应用发现时按行业分组' });
+  const recall = (domain: MemorySource['domain']) => store.recall('本季变化', { domain }).map(h => h.item.text).sort();
+  assert.deepEqual(recall('observation'), ['我偏好这类研究先列反例', '我偏好简短回答'].sort());
+  assert.deepEqual(recall('discovery'), ['应用发现时按行业分组', '我偏好简短回答'].sort());
+  assert.deepEqual(recall('research'), ['我偏好简短回答']);
+});
+
+test('a multi-domain request stays within the named domains and supply-chain wording is not an Ethereum cue', t => {
+  const { store } = memory(t);
+  const shared = '我偏好按供应链上游和下游分开列示';
+  const limited = '美股和链上研究时先给结论';
+  for (const text of [shared, limited]) store.apply({ action: 'create', kind: 'preference', text });
+  const recall = (domain: MemorySource['domain']) => store.recall('费用明细', { domain }).map(h => h.item.text).sort();
+  assert.deepEqual(recall('research'), [shared]);
+  assert.deepEqual(recall('us-equity'), [shared, limited].sort());
+  assert.deepEqual(recall('ethereum'), [shared, limited].sort());
+  store.apply({ action: 'create', kind: 'preference', text: '美股研究先列证据' });
+  const pending = store.state().items[0]!;
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.conflicts.length, 1);
+  assert.throws(() => store.apply({ action: 'confirm', ...ref(pending) }), /INVALID_MEMORY/);
+});
+
+test('a negated style request must not invert the user’s intended override', t => {
+  const { store } = memory(t);
+  for (const text of ['用英文回答', '先给结论', '我喜欢用表格']) {
+    store.apply({ action: 'create', kind: 'preference', text });
+  }
+  const recalled = (q: string) => store.recall(q).map(hit => hit.item.text).sort();
+  assert.deepEqual(recalled('这轮请不要用英文回答，也别先给结论。'), ['我喜欢用表格']);
+  assert.deepEqual(recalled('Do not use tables. Please do not answer in English.'), ['先给结论']);
+  assert.deepEqual(recalled('请用中文回答，不要表格。'), ['先给结论']);
+});
+
+test('an explicit interest outside the dictionary travels only with a matching subject', t => {
+  const { store } = memory(t);
+  store.capture(source, '我关注锂矿。I follow geothermal royalties.');
+  for (const note of store.state().items) store.apply({ action: 'confirm', ...ref(note) });
+  const recalled = (q: string) => store.recall(q).map(hit => hit.item.text);
+  assert.deepEqual(recalled('核查本周的转账'), []);
+  assert.deepEqual(recalled('锂矿供应量变化'), ['我关注锂矿']);
+  assert.deepEqual(recalled('Geothermal royalty contracts'), ['I follow geothermal royalties']);
+});

@@ -3,10 +3,14 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { safeMemoryText } from '@ledgerscout/agent-runtime';
-import { concepts, conflictLookup, positionKeys, suggestions } from './memory-language.js';
-import { lookupKeys, rankMemories } from './memory-recall.js';
+import { concepts, conflictLookup, memoryDomains, positionKeys, suggestions } from './memory-language.js';
+import { lookupKeys, normalizeMemory, rankMemories } from './memory-recall.js';
 
-export type Domain = 'research' | 'ethereum' | 'us-equity' | 'observation' | 'discovery';
+const domains = ['research', 'ethereum', 'us-equity', 'observation', 'discovery'] as const;
+export type Domain = typeof domains[number];
+export function isDomain(value: unknown): value is Domain {
+  return domains.some(domain => domain === value);
+}
 export type MemoryKind = 'preference' | 'judgment' | 'hypothesis' | 'fact' | 'todo';
 type Origin = { domain: Domain; id: string };
 export type MemorySource = Origin & { runId?: string; label?: string };
@@ -31,7 +35,9 @@ export type MemoryAction =
   | ({ action: 'supersede'; replaces: string } & Version)
   | ({ action: 'review'; outcome: Outcome; note: string } & Version);
 export type RecallOptions = Partial<Origin> & {
-  tags?: string[]; limit?: number; ids?: readonly string[]; include?: (source: MemorySource) => boolean;
+  tags?: string[]; limit?: number; maxBytes?: number; ids?: readonly string[];
+  include?: (source: MemorySource) => boolean;
+  includeItem?: (item: MemoryItem) => boolean;
 };
 export type MemoryHit = { item: MemoryItem; reasons: string[]; score: number };
 
@@ -44,7 +50,7 @@ function identity(id: unknown): id is string {
   return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 }
 function origin(value: Origin) {
-  valid(['research', 'ethereum', 'us-equity', 'observation', 'discovery'].includes(value.domain) && identity(value.id));
+  valid(isDomain(value.domain) && identity(value.id));
 }
 function blockedBy(blocked: Origin[], value: Partial<Origin>) {
   return blocked.some(o => o.domain === value.domain && o.id === value.id);
@@ -155,8 +161,14 @@ export class MemoryStore {
       'WHERE id IN (SELECT id FROM terms WHERE term IN (SELECT value FROM json_each(?)))', JSON.stringify(keys),
     ) : [];
   }
+  private available(item: MemoryItem, blocked: Origin[], { domain, include }: RecallOptions) {
+    const domains = memoryDomains(item);
+    return item.status === 'active' && !item.expired && (!domains.length || (domain !== undefined && domains.includes(domain))) &&
+      (!item.source || (!blockedBy(blocked, item.source) && (!include || include(item.source))));
+  }
   private conflicts(item: MemoryItem, except?: string) {
-    return this.matching(positionKeys(item, true)).some(m => !m.expired && m.id !== item.id && m.id !== except);
+    const conflicts = conflictLookup(this.matching(positionKeys(item, true)));
+    return conflicts(item).some(id => id !== except);
   }
   state(): MemoryState {
     const items = this.items();
@@ -241,6 +253,8 @@ export class MemoryStore {
         item.status = 'active';
       } else if (action.action === 'supersede') {
         const old = this.get(action.replaces);
+        const previous = memoryDomains(old), next = memoryDomains(item);
+        valid((!previous.length && !next.length) || previous.some(domain => next.includes(domain)));
         valid(old.status === 'active' && !item.replaces && !this.conflicts(item, old.id));
         this.update({ ...old, status: 'superseded', pinned: false });
         item.status = 'active';
@@ -256,7 +270,12 @@ export class MemoryStore {
     });
   }
 
-  capture(source: MemorySource, question: string, options: Partial<Omit<Content, 'expiresAt'>> = {}) {
+  capture(
+    source: MemorySource,
+    question: string,
+    options: Partial<Omit<Content, 'expiresAt'>> = {},
+    include?: RecallOptions['include'],
+  ) {
     const { enabled, autoCapture, blocked } = this.settings();
     if (!enabled || !autoCapture || blockedBy(blocked, source)) return;
     origin(source);
@@ -272,12 +291,22 @@ export class MemoryStore {
     this.transaction(() => {
       for (const { text, kind } of candidates) {
         if (text.length > 500) continue;
+        const { companies, topics } = concepts(text);
+        const tags = [...new Set([...(options.tags ?? []), ...companies, ...topics])].slice(0, 8);
+        if (kind === 'preference') {
+          // Identical preferences share at least one index key. Check the
+          // full text and tag set before skipping; never merge provenance.
+          const key = lookupKeys(text, [], true)[0]!;
+          const phrase = normalizeMemory(text);
+          if (this.matching([key]).some(item =>
+            item.kind === kind && normalizeMemory(item.text) === phrase &&
+            item.tags.length === tags.length && tags.every(tag => item.tags.includes(tag)) &&
+            this.available(item, blocked, { domain, include }))) continue;
+        }
         // Keep only a fingerprint after deletion so a retry of the same
         // conversation cannot re-create a dismissed suggestion.
         const digest = createHash('sha256').update(JSON.stringify([domain, id, kind, text.normalize('NFKC').toLowerCase()])).digest('hex');
         if (!this.db.prepare('INSERT OR IGNORE INTO captured VALUES(?)').run(digest).changes) continue;
-        const { companies, topics } = concepts(text);
-        const tags = [...new Set([...(options.tags ?? []), ...companies, ...topics])].slice(0, 8);
         this.insert({ text, kind, tags }, provenance);
       }
     });
@@ -293,10 +322,8 @@ export class MemoryStore {
     const candidates = options.ids === undefined
       ? this.matching(lookupKeys(query, options.tags ?? [], true))
       : this.items('WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(options.ids));
-    const eligible = candidates.filter(item =>
-      item.status === 'active' && !item.expired &&
-      (!item.source || (!blockedBy(blocked, item.source) && (!options.include || options.include(item.source)))) &&
-      safeMemoryText(item.text, this.secrets));
+    const eligible = candidates.filter(item => this.available(item, blocked, options) &&
+      safeMemoryText(item.text, this.secrets) && (!options.includeItem || options.includeItem(item)));
     return rankMemories(query, eligible, options, limit);
   }
 }
