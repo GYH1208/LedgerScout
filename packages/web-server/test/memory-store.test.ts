@@ -6,15 +6,19 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MemoryStore, type MemoryItem, type MemorySource } from '../src/memory-store.js';
 
-function location(t: TestContext) {
+function location(t: TestContext, close?: () => void) {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-memory-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    // Windows cannot remove the database while the current SQLite handle is open.
+    close?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 function memory(t: TestContext, secrets: string[] = []) {
-  const dir = location(t);
-  let store = new MemoryStore(dir, secrets);
-  t.after(() => store.close());
+  let store: MemoryStore;
+  const dir = location(t, () => store?.close());
+  store = new MemoryStore(dir, secrets);
   return {
     dir, store,
     reopen() { store.close(); return store = new MemoryStore(dir, secrets); },
