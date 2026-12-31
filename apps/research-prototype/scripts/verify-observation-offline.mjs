@@ -675,7 +675,7 @@ async function checkPrefill() {
     count = models.length;
   await button('预填 TEST 研究问题').click();
   await label('美股研究问题').waitFor();
-  assert.equal(await label('股票代码').inputValue(), 'TEST');
+  assert.equal(await page.locator('.eq-research-target strong').innerText(), 'TEST');
   assert.ok((await label('美股研究问题').inputValue()).includes(original));
   await capture('prefill-desktop');
   await button('回到原观察').click();

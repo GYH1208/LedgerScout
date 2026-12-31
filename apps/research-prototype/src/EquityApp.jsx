@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { CaretLeft, CaretRight, X } from '@phosphor-icons/react';
+import { useNarrow } from './App.jsx';
+import { researchSymbols } from './equity-question.js';
 import { screenFields as FIELDS, metricLabel, periodLabel, metricReason, equityApi, isEquityRunning, parseSymbols, marketReturnPair, refreshProgress } from './equity-api.js';
 import { useEquityHistory } from './useEquityHistory.js';
 import './equity.css';
@@ -52,6 +55,26 @@ export default function EquityApp({ onEthereum, onResearch }) {
     return TABS.some(([key]) => key === requested) ? requested : 'market';
   });
   const discovering = tab === 'discover';
+  const compact = useNarrow(1190);
+  const [desktopOpen, setDesktopOpen] = useState(true);
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const evidenceOpen = !discovering && (compact ? overlayOpen : desktopOpen);
+  const setEvidenceVisible = compact ? setOverlayOpen : setDesktopOpen;
+  const evidenceTrigger = useRef(null);
+  const collapseButton = useRef(null);
+  const focusToggle = useRef(false);
+  function toggleEvidence() {
+    focusToggle.current = true;
+    setNavOpen(false);
+    setEvidenceVisible(!evidenceOpen);
+  }
+  useLayoutEffect(() => {
+    if (focusToggle.current || (compact && evidenceOpen)) {
+      const target = evidenceOpen ? collapseButton : evidenceTrigger;
+      target.current?.focus({ preventScroll: true });
+      focusToggle.current = false;
+    }
+  }, [compact, evidenceOpen]);
   const leaveGuard = useRef(null);
   const observationQuestion = useRef(null);
   const [sidebar, setSidebar] = useState(null), [observationId, setObservationId] = useState(null);
@@ -65,6 +88,14 @@ export default function EquityApp({ onEthereum, onResearch }) {
   const history = useEquityHistory(active, state);
   const { session } = history;
   const busy = pending || isEquityRunning(state), turns = session?.turns ?? [];
+  const matches = state && tab === 'research' && !session && !symbol ? researchSymbols(question, state) : [];
+  const ticker = session?.symbol || symbol || (matches.length === 1 ? matches[0] : '');
+  const company = state?.companies?.find(item => item.security.symbol === ticker);
+  const canRefresh = state?.configured.fmp && state?.configured.sec && !discoveryContext;
+  const text = question.trim();
+  const canSubmit = Boolean(!busy && state?.configured.deepseek && ticker && (text || !session));
+  const canResearch = canSubmit && Boolean(canRefresh || company || session || discoveryContext);
+  const prompt = text && text.toUpperCase() !== ticker ? text : DEFAULT_QUESTION;
   async function refreshState(signal) {
     const data = await equityApi.summary(signal);
     if (!mounted.current || signal?.aborted) return data;
@@ -95,7 +126,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
     document.title = 'LedgerScout · ' + TABS.find(([key]) => key === tab)[1];
     return () => { document.title = originalTitle; };
   }, [tab]);
-  function closePanel() { evidenceVersion.current++; setPanel(null); }
+  function closePanel() { evidenceVersion.current++; setPanel(null); setOverlayOpen(false); }
   function setTab(next) {
     if (next !== tab) {
       if (leaveGuard.current?.() === false) return false;
@@ -124,11 +155,14 @@ export default function EquityApp({ onEthereum, onResearch }) {
   }
   useEffect(() => {
     const closeOnEscape = event => {
-      if (event.key === 'Escape') { evidenceVersion.current++; setPanel(null); setNavOpen(false); }
+      if (event.key !== 'Escape' || event.defaultPrevented || event.target.closest?.('dialog')) return;
+      if (navOpen) setNavOpen(false);
+      else if (discovering) closePanel();
+      else if (evidenceOpen) toggleEvidence();
     };
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
-  }, []);
+  }, [compact, discovering, evidenceOpen, navOpen]);
   async function action(fn, message) {
     if (pending) return;
     setPending(true); setNotice('');
@@ -139,24 +173,52 @@ export default function EquityApp({ onEthereum, onResearch }) {
   function chooseSession(s) { setPrefill(null); setDiscoveryContext(null); setActive(s.id); setSymbol(s.symbol); setQuestion(''); setScreenContext(null); setTab('research'); setNavOpen(false); evidenceVersion.current++; setPanel(null); }
   function newResearch() { setPrefill(null); setDiscoveryContext(null); setActive(null); setSymbol(''); setQuestion(''); setScreenContext(null); setTab('research'); setNavOpen(false); }
   function candidate(match) { setPrefill(null); setDiscoveryContext(null); setActive(null); setSymbol(match.symbol); setQuestion(''); setScreenContext({ filters: structuredClone(screen.filters), ...(match.snapshotId ? { snapshotId: match.snapshotId } : {}) }); setTab('research'); }
+  function clearCompany() {
+    setSymbol('');
+    setPrefill(null);
+    setDiscoveryContext(null);
+    setScreenContext(null);
+  }
+  function editQuestion(event) {
+    const next = event.target.value;
+    if (symbol && !session && !screenContext && !discoveryContext && !prefill) {
+      const mentioned = researchSymbols(next, state);
+      if (!next.trim() || (mentioned.length && !mentioned.includes(symbol))) setSymbol('');
+    }
+    setQuestion(next);
+  }
   async function research(event, withRefresh = false) {
-    event?.preventDefault(); if (busy) return;
-    let ticker;
-    try { const symbols = parseSymbols(symbol, 1); if (!symbols.length) throw new Error('请先输入一个准确的股票代码。'); ticker = symbols[0]; }
-    catch (e) { setNotice(e.message); return; }
-    if (session && ticker !== session.symbol) { setNotice('当前会话的股票固定；请新建研究查询其他股票。'); return; }
+    event?.preventDefault();
+    if (!canResearch || (withRefresh && !canRefresh)) return;
     await action(async () => {
-      const result = await equityApi.research({ symbol: ticker, question: question.trim() || DEFAULT_QUESTION, ...(active ? { sessionId: active } : {}), ...(screenContext ? { screenContext } : {}), ...(discoveryContext ? { discoveryContext } : {}), ...(withRefresh ? { refresh: true } : {}) });
-      if (mounted.current) { setActive(result.sessionId); setPrefill(null); setSymbol(ticker); setQuestion(''); setDiscoveryContext(null); }
+      const result = await equityApi.research({
+        symbol: ticker, question: prompt,
+        ...(active ? { sessionId: active } : {}),
+        ...(screenContext ? { screenContext } : {}),
+        ...(discoveryContext ? { discoveryContext } : {}),
+        ...(withRefresh ? { refresh: true } : {}),
+      });
+      if (mounted.current) {
+        setActive(result.sessionId);
+        setPrefill(null);
+        setSymbol(ticker);
+        setQuestion('');
+        setDiscoveryContext(null);
+      }
     });
   }
   async function openEvidence(jobId, queryId, offset = 0) {
     const version = ++evidenceVersion.current;
+    setEvidenceVisible(true);
     setPanel({ kind: 'query', jobId, queryId, loading: true });
     try { const data = await equityApi.evidence(jobId, queryId, offset); if (mounted.current && version === evidenceVersion.current) setPanel({ kind: 'query', jobId, queryId, ...data }); }
     catch (e) { if (mounted.current && version === evidenceVersion.current) setPanel({ kind: 'query', error: e.message }); }
   }
-  function openCompany(company) { evidenceVersion.current++; setPanel({ kind: 'company', company }); }
+  function openCompany(company) {
+    evidenceVersion.current++;
+    setEvidenceVisible(true);
+    setPanel({ kind: 'company', company });
+  }
   function addFilter() {
     if (value.trim() === '' || !Number.isFinite(Number(value))) { setNotice('筛选条件需要一个有效数字。'); return; }
     setFilters([...filters, { field, op, value: Number(value) }]); setValue(''); setScreen(null);
@@ -174,7 +236,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
   const missingConfig = state && (!state.configured?.fmp || !state.configured?.twelveData || !state.configured?.sec || !state.configured?.deepseek);
   return <div className={`equity-app ${discovering ? 'ob-mode' : ''}`}>
     {navOpen && <button className="ob-nav-backdrop" aria-label="关闭侧栏" onClick={()=>setNavOpen(false)}/>}
-    <aside className={`eq-sidebar ${navOpen ? 'eq-nav-open' : ''}`}>
+    <aside className={`eq-sidebar ${navOpen ? 'eq-nav-open' : ''}`} inert={compact && evidenceOpen}>
       <div className="eq-wordmark">LedgerScout</div>
       <p className="eq-sidebar-caption">美股研究 · 本机工作台</p>
       <div className="eq-domain-nav"><button aria-pressed="true">美股</button><button onClick={() => { if (leaveGuard.current?.() !== false) onEthereum?.(); }}>链上 ↗</button></div>
@@ -194,8 +256,7 @@ export default function EquityApp({ onEthereum, onResearch }) {
         <MemoryEntry getContext={() => {
           if (discovering) return { domain: 'observation', id: observationId, question: observationQuestion.current || '' };
           if (tab !== 'research') return { domain: tab === 'theses' ? 'discovery' : 'us-equity', question: '' };
-          const prompt = question.trim() || (symbol.trim() ? DEFAULT_QUESTION : '');
-          return { domain: 'us-equity', id: active, label: session?.title, question: [symbol.trim(), prompt].filter(Boolean).join(' ') };
+          return { domain: 'us-equity', id: active, label: session?.title, question: ticker ? [ticker, prompt].join(' ') : text };
         }} />
         {typeof state?.capabilities?.thinking === 'boolean' && <>
           <div>DeepSeek · 思考模式{state.capabilities.thinking ? '已开启' : '已关闭'}</div>
@@ -207,7 +268,19 @@ export default function EquityApp({ onEthereum, onResearch }) {
         {discovering ? <>观察与判断保存在本机<br />仅在主动提交时研究</> : <>会话与证据保存在本机<br />浏览历史不更新外部数据</>}
       </div>
     </aside>
-    <div className="eq-workspace"><header className="eq-header"><div><button className="eq-menu eq-button" aria-label={discovering?'展开观察历史':'展开研究会话'} aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button><span>美股研究</span></div><div className="eq-source-status" aria-label="数据源配置状态"><span className={state?.configured?.sec ? 'eq-ready' : ''}>SEC 披露 {state?.configured?.sec ? '已配置' : '未配置'}</span><span className={state?.configured?.fmp ? 'eq-ready' : ''}>FMP 公司资料 {state?.configured?.fmp ? '已配置' : '未配置'}</span><span className={state?.configured?.twelveData ? 'eq-ready' : ''}>Twelve Data 行情 {state?.configured?.twelveData ? '已配置' : '未配置'}</span></div></header>
+    <div className="eq-workspace" inert={compact && evidenceOpen}>
+      <header className="eq-header">
+        <div><button className="eq-menu eq-button" aria-label={discovering?'展开观察历史':'展开研究会话'} aria-expanded={navOpen} onClick={() => setNavOpen(!navOpen)}>☰</button><span>美股研究</span></div>
+        <div className="eq-source-status" aria-label="数据源配置状态">
+          <span className={state?.configured?.sec ? 'eq-ready' : ''}>SEC 披露 {state?.configured?.sec ? '已配置' : '未配置'}</span>
+          <span className={state?.configured?.fmp ? 'eq-ready' : ''}>FMP 公司资料 {state?.configured?.fmp ? '已配置' : '未配置'}</span>
+          <span className={state?.configured?.twelveData ? 'eq-ready' : ''}>Twelve Data 行情 {state?.configured?.twelveData ? '已配置' : '未配置'}</span>
+        </div>
+        {!discovering && !evidenceOpen && <button type="button" className="eq-evidence-expand" ref={evidenceTrigger}
+          aria-label="展开证据与口径" aria-controls="eq-evidence-panel" aria-expanded={false} onClick={toggleEvidence}>
+          <CaretLeft size={16} aria-hidden="true" /><span>证据<span>与口径</span></span>
+        </button>}
+      </header>
       <nav ref={tabs} className="eq-tabs" aria-label="美股研究视图">{TABS.map(([key, label]) => <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => setTab(key)}>{label}</button>)}</nav>
       <main ref={main} className="eq-main">
         {history.error && <div role="alert" className="eq-error eq-banner">{history.error}
@@ -237,7 +310,15 @@ export default function EquityApp({ onEthereum, onResearch }) {
           {screen ? <section><div className="eq-section-heading"><div><h2>筛选结果</h2><p>池内 {screen.total} 只 · 满足 {screen.matches.length} 只 · 缺失 {screen.missing} 只</p></div></div><Conditions filters={screen.filters} /><p className="eq-muted">筛选时间：{dt(screen.asOf)}</p>{screen.matches.map(match => <div className="eq-candidate" key={match.symbol}><button className="eq-company-name" onClick={() => { const company = state.companies.find(c => c.security.symbol === match.symbol); if (company) openCompany(company); }}><b>{match.symbol}</b><span>{match.name}</span></button><div className="eq-candidate-metrics">{[...new Set([...screen.filters.map(f=>f.field), ...(sortBy ? [sortBy] : []), ...Object.keys(match.metrics)])].slice(0, Math.max(6, screen.filters.length + (sortBy ? 1 : 0))).map(key=>[key,match.metrics[key]]).map(([key, m]) => <span key={key}>{metricLabel(key, m?.period)}<b>{metricText(key, m)}</b><small className={m?.value == null ? 'eq-warning-text' : undefined}>{m?.value == null && m?.reason ? metricReason(m.reason) : periodLabel(m?.period)}</small></span>)}</div><button className="eq-button" onClick={() => candidate(match)}>研究这家公司 →</button></div>)}{!screen.matches.length && <Empty>没有股票满足当前条件。请核对数据覆盖或调整条件。</Empty>}{screen.excluded?.length > 0 && <details className="eq-card"><summary>未纳入结果的股票（{screen.excluded.length}）</summary>{screen.excluded.map((item, i) => <p key={i}>{item.symbol} · {metricReason(item.reason)}</p>)}</details>}</section> : <Empty>保存股票池并取得数据后，选择条件运行筛选。</Empty>}
           <section className="eq-card"><h2>已有公司快照</h2>{state.companies?.length ? state.companies.map(company => <button className="eq-snapshot" key={company.security.symbol} onClick={() => openCompany(company)}><b>{company.security.symbol}</b><span>{company.security.name}</span><small>获取于 {dt(company.fetchedAt)}{stale(company.fetchedAt) ? ' · 超过24小时' : ''}</small><span>查看口径 ↗</span></button>) : <p className="eq-muted">尚未取得公司快照。</p>}</section></>}
         {tab === 'research' && active && !session && !history.error && <p className="eq-muted" role="status">正在读取会话…</p>}
-        {state && tab === 'research' && (!active || session) && <><div className="eq-section-heading"><div><p className="eq-eyebrow">COMPANY RESEARCH</p><h1>{session ? `${session.symbol} 研究` : '从一家公司开始'}</h1><p>输入准确股票代码，以披露、财务与可验证行情为依据。</p></div>{session && <button className="eq-button" onClick={newResearch}>新建研究</button>}</div>{screenContext && <section className="eq-context"><b>来自股票池筛选</b><Conditions filters={screenContext.filters} /><p className="eq-muted">筛选快照：{screenContext.snapshotId || '未提供独立引用'}。筛选背景不替代当前问题所需的证据。</p></section>}
+        {state && tab === 'research' && (!active || session) && <>
+          <div className="eq-section-heading">
+            <div>
+              <h1>{session ? `${session.symbol} 研究` : '个股研究'}</h1>
+              <p>{session ? '追问会沿用本会话的公司和已有证据。' : '在问题里写公司名称或股票代码，支持股票池外的公司。'}</p>
+            </div>
+            {session && <button className="eq-button" onClick={newResearch}>新建研究</button>}
+          </div>
+          {screenContext && <section className="eq-context"><b>来自股票池筛选</b><Conditions filters={screenContext.filters} /><p className="eq-muted">筛选快照：{screenContext.snapshotId || '未提供独立引用'}。筛选背景不替代当前问题所需的证据。</p></section>}
           {prefill && <section className="eq-context">
             <b>来自观察 · {prefill.symbol}</b>
             <p>已预填研究问题。开始研究可能更新公司资料、调用模型并产生费用。</p>
@@ -248,10 +329,81 @@ export default function EquityApp({ onEthereum, onResearch }) {
             onClick={history.earlierTurns}>{history.paging === 'turns' ? '正在读取…' : '加载更早的对话'}</button>}
           {!turns.length && !prefill && <Empty>业务、财务趋势与主要风险<br /><span>仅使用已取得证据。同行比较最多选择 3 家已核验的池内公司；缺少合适同行时说明缺口。</span></Empty>}
           {turns.map(turn => <ResearchTurn key={turn.id} turn={turn} busy={busy} openEvidence={openEvidence} resume={turn => action(() => equityApi.resume(turn.sessionId, turn.runId))} />)}
-          <form className="eq-composer" onSubmit={research}><div className="eq-ticker-row"><label htmlFor="eq-symbol">股票代码</label><input id="eq-symbol" value={symbol} onChange={e => { setSymbol(e.target.value.toUpperCase()); setPrefill(null); setDiscoveryContext(null); setScreenContext(null); }} readOnly={Boolean(session)} placeholder="准确代码，如 AAPL" autoComplete="off" /><span>{session ? '本会话股票固定' : '支持池外单只研究'}</span></div><textarea aria-label="美股研究问题" value={question} onChange={e => setQuestion(e.target.value)} placeholder={session ? '继续追问这家公司…' : '输入研究问题；留空则分析业务、财务、估值与风险'} rows={3} /><div className="eq-composer-bottom"><p>默认复用已取得证据；需要新数据时明确选择刷新。</p><div>{state.activeJob?.status === 'loading' && <button type="button" className="eq-button" disabled={pending} onClick={() => action(() => equityApi.cancel(state.activeJob.id), '取消请求已提交，等待结果保存。')}>取消研究</button>}<button type="button" className="eq-button" disabled={busy || Boolean(discoveryContext) || !state.configured.fmp || !state.configured.sec || !state.configured.deepseek || !symbol.trim()} onClick={() => research(null, true)}>刷新并研究</button><button className="eq-primary" type="submit" disabled={busy || !state.configured.deepseek || !symbol.trim() ||
-            (!(state.configured.fmp && state.configured.sec) && !state.companies?.some(c=>c.security.symbol===symbol.trim()) && !session && !discoveryContext)}>{busy ? '处理中…' : session ? '继续追问' : '开始研究 →'}</button></div></div></form></>}
+          <form className="eq-composer" onSubmit={research}>
+            <textarea aria-label="美股研究问题" value={question} maxLength={4000}
+              onChange={editQuestion}
+              placeholder={session ? '继续追问这家公司…' : symbol ? '想了解这家公司的哪些方面？留空可做综合分析。' : '例如，分析一下甲骨文的长期趋势和主要风险'}
+              rows={3} />
+            {!session && <div className="eq-research-target" aria-live="polite">
+              {ticker ? <>
+                <span>研究对象</span>
+                <strong>{ticker}</strong>
+                {company && <span>{company.security.name}</span>}
+                {symbol && <button type="button" aria-label="取消指定公司" title="取消指定公司" onClick={clearCompany}>
+                  <X size={15} aria-hidden="true" />
+                </button>}
+              </> : text && <>
+                <span>{matches.length ? '请选择主要研究对象' : '想研究哪家公司？请在问题里补充公司名或代码。'}</span>
+                {(matches.length ? matches : state.pool?.symbols ?? []).map(item =>
+                  <button type="button" key={item} onClick={() => setSymbol(item)}>{item}</button>)}
+              </>}
+            </div>}
+            <div className="eq-composer-bottom">
+              <p>{ticker && !canRefresh && !company && !session && !discoveryContext
+                ? '首次研究这家公司需要配置 FMP 和 SEC。' : '优先复用已有证据，需要最新数据时选择刷新。'}</p>
+              <div>
+                {state.activeJob?.status === 'loading' && <button type="button" className="eq-button" disabled={pending}
+                  onClick={() => action(() => equityApi.cancel(state.activeJob.id), '取消请求已提交，等待结果保存。')}>取消研究</button>}
+                <button type="button" className="eq-button" disabled={!canSubmit || !canRefresh}
+                  onClick={() => research(null, true)}>刷新并研究</button>
+                <button className="eq-primary" type="submit" disabled={!canResearch}>
+                  {busy ? '处理中…' : session ? '继续追问' : '开始研究 →'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </>}
       </main></div>
-    {discovering ? panel?.kind==='observation' && <ObservationEvidence api={discoveryApi} panel={panel} close={closePanel}/> :
-    <aside className={`eq-evidence ${panel ? 'eq-evidence-open' : ''}`} aria-label="美股研究证据"><header><h2>证据与口径</h2>{panel && <button className="eq-button" aria-label="关闭证据" onClick={() => { evidenceVersion.current++; setPanel(null); }}>×</button>}</header><div className="eq-evidence-body">{!panel && <Empty>选择公司快照或报告中的证据引用，查看来源、日期与财务口径。</Empty>}{panel?.kind === 'company' && <CompanyDetails company={panel.company} />}{panel?.kind === 'query' && <>{panel.loading ? <p role="status">正在读取已保存证据…</p> : panel.error ? <p role="alert" className="eq-error">{panel.error}</p> : <><div className="eq-evidence-kicker">已保存查询证据 · {panel.query?.symbol}</div><dl className="eq-definition"><dt>来源</dt><dd>{panel.query?.source}</dd><dt>获取时间</dt><dd>{dt(panel.query?.fetchedAt)}</dd><dt>引用</dt><dd className="eq-mono">{panel.query?.queryId}</dd></dl><pre className="eq-raw-evidence">{JSON.stringify(panel.data, null, 2)}</pre><p className="eq-muted">本页起始 {panel.offset ?? 0} · 共 {panel.total ?? 0} 条；分页只读取已保存证据。</p>{panel.nextOffset != null && <button className="eq-button" onClick={() => openEvidence(panel.jobId, panel.queryId, panel.nextOffset)}>下一页证据</button>}</>}</>}</div></aside>}
+    {discovering ? panel?.kind === 'observation' && (
+      <ObservationEvidence api={discoveryApi} panel={panel} close={closePanel} />
+    ) : <>
+      {compact && evidenceOpen && <div className="eq-evidence-backdrop" aria-hidden="true" onClick={toggleEvidence} />}
+      <aside id="eq-evidence-panel" className="eq-evidence eq-evidence-drawer" aria-label="美股研究证据"
+        inert={!evidenceOpen} role={compact ? 'dialog' : undefined} aria-modal={compact && evidenceOpen ? true : undefined}>
+        <header>
+          <button type="button" className="eq-evidence-collapse" ref={collapseButton} aria-label="收起证据与口径"
+            title="收起证据与口径" aria-controls="eq-evidence-panel" aria-expanded={evidenceOpen} onClick={toggleEvidence}>
+            <CaretRight size={18} aria-hidden="true" />
+          </button>
+          <h2>证据与口径</h2>
+          {panel && <button type="button" className="eq-button" aria-label="关闭证据" title="关闭当前证据"
+            onClick={() => {
+              closePanel();
+              if (compact) focusToggle.current = true;
+              else collapseButton.current?.focus();
+            }}>×</button>}
+        </header>
+        <div className="eq-evidence-body">
+          {!panel && <Empty>选择公司快照或报告中的证据引用，查看来源、日期与财务口径。</Empty>}
+          {panel?.kind === 'company' && <CompanyDetails company={panel.company} />}
+          {panel?.kind === 'query' && (panel.loading ? (
+            <p role="status">正在读取已保存证据…</p>
+          ) : panel.error ? (
+            <p role="alert" className="eq-error">{panel.error}</p>
+          ) : <>
+            <div className="eq-evidence-kicker">已保存查询证据 · {panel.query?.symbol}</div>
+            <dl className="eq-definition">
+              <dt>来源</dt><dd>{panel.query?.source}</dd>
+              <dt>获取时间</dt><dd>{dt(panel.query?.fetchedAt)}</dd>
+              <dt>引用</dt><dd className="eq-mono">{panel.query?.queryId}</dd>
+            </dl>
+            <pre className="eq-raw-evidence">{JSON.stringify(panel.data, null, 2)}</pre>
+            <p className="eq-muted">本页起始 {panel.offset ?? 0} · 共 {panel.total ?? 0} 条；分页只读取已保存证据。</p>
+            {panel.nextOffset != null && <button className="eq-button"
+              onClick={() => openEvidence(panel.jobId, panel.queryId, panel.nextOffset)}>下一页证据</button>}
+          </>)}
+        </div>
+      </aside>
+    </>}
   </div>;
 }

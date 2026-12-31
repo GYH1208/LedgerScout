@@ -25,16 +25,18 @@ import {
   seedSessions,
 } from "./demo.js";
 const short = (v) => `${v.slice(0, 6)}…${v.slice(-4)}`;
-function useNarrow() {
+function useNarrow(maxWidth = 1000) {
+  const query = `(max-width: ${maxWidth}px)`;
   const [value, setValue] = useState(
-    () => matchMedia("(max-width: 1000px)").matches
+    () => matchMedia(query).matches
   );
   useEffect(() => {
-    const m = matchMedia("(max-width: 1000px)");
+    const m = matchMedia(query);
     const change = () => setValue(m.matches);
+    change();
     m.addEventListener("change", change);
     return () => m.removeEventListener("change", change);
-  }, []);
+  }, [query]);
   return value;
 }
 function Drawer({ title, onClose, children, className = "" }) {

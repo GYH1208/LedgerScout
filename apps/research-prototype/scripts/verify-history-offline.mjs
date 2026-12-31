@@ -27,6 +27,7 @@ try {
   const equities = new EquityStore(dir);
   let original, oldestEquity;
   try {
+    equities.setPool(['AAA']);
     const fetchedAt = new Date().toISOString();
     const snapshot = {
       security:{symbol:'AAA',name:'Offline fixture',cik:'0000000001',exchange:'NASDAQ',currency:'USD',country:'US',kind:'common-stock'},
@@ -118,6 +119,13 @@ try {
   await page.goto('http://127.0.0.1:'+vite.httpServer.address().port+'/?mode=live&domain=us-equity');
   const sessions = page.locator('.eq-session');
   await sessions.first().waitFor();
+  const evidence = page.getByLabel('美股研究证据', { exact: true });
+  const marketTable = page.locator('.eq-main .eq-market-table');
+  await marketTable.waitFor();
+  const originalWidth = (await marketTable.boundingBox()).width;
+  await click('收起证据与口径');
+  await evidence.waitFor({ state: 'hidden' });
+  assert.ok((await marketTable.boundingBox()).width > originalWidth);
   assert.equal(await sessions.count(),30);
   await click('加载更多会话');
   await page.getByText('AAA · 较早的对话 1',{exact:true}).click();
@@ -128,6 +136,10 @@ try {
   assert.equal(await page.locator('.eq-turn').count(),22);
   await page.locator('.eq-turn').first().getByRole('button',{name:/company_snapshot/}).click();
   await page.getByText(original,{exact:true}).waitFor();
+  await click('收起证据与口径');
+  await evidence.waitFor({ state: 'hidden' });
+  await click('展开证据与口径');
+  await evidence.getByText(original,{exact:true}).waitFor();
   await click('关闭证据');
   assert.equal(modelCalls,0);
   await page.getByLabel('美股研究问题').fill('请解释 '+original);
@@ -139,11 +151,40 @@ try {
   assert.equal(modelCalls,1);
   assert.equal(dataCalls,0);
   await page.setViewportSize({width:390,height:844});
+  await click('展开证据与口径');
+  await page.getByRole('dialog', { name: '美股研究证据' }).waitFor();
+  await page.keyboard.press('Escape');
+  await evidence.waitFor({ state: 'hidden' });
   await click('展开研究会话');
   await page.getByText('AAA · 其他会话 30',{exact:true}).click();
   await page.getByText('其他会话 30',{exact:true}).waitFor();
   assert.equal(await page.locator('.eq-turn').count(),1);
   assert.equal(await page.getByText('较早的对话 1',{exact:true}).count(),0);
+  await click('新建研究');
+  const question = page.getByLabel('美股研究问题');
+  const target = page.locator('.eq-research-target');
+  const submit = page.getByRole('button',{name:'开始研究 →'});
+  assert.equal(await page.locator('.eq-composer input').count(),0);
+  await question.fill('分析一下甲骨文的长期趋势');
+  assert.equal(await target.locator('strong').innerText(),'ORCL');
+  await question.fill('对比微软和苹果的收入');
+  assert.ok(await submit.isDisabled());
+  await target.getByRole('button',{name:'MSFT'}).click();
+  assert.equal(await target.locator('strong').innerText(),'MSFT');
+  await click('取消指定公司');
+  assert.equal(await question.inputValue(),'对比微软和苹果的收入');
+  await target.getByRole('button',{name:'MSFT'}).click();
+  await question.fill('甲骨文的营收怎么样？');
+  assert.equal(await target.locator('strong').innerText(),'ORCL');
+  await question.fill('分析一下长期趋势');
+  assert.ok(await submit.isDisabled());
+  await question.fill('分析一下 Offline fixture 的长期趋势');
+  assert.equal(await target.locator('strong').innerText(),'AAA');
+  const researchRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/api/equity/research');
+  await submit.click();
+  assert.deepEqual((await researchRequest).postDataJSON(), {symbol:'AAA',question:'分析一下 Offline fixture 的长期趋势'});
+  await page.getByText('分析一下 Offline fixture 的长期趋势',{exact:true}).waitFor();
+  assert.equal(dataCalls,0);
   assert.deepEqual(errors,[]);
   console.log('PASS equity history: session pages, older turns, evidence, follow-up, mobile selection');
 } finally { await browser?.close(); await vite?.close(); await api?.close(); await rm(dir,{recursive:true,force:true}); }

@@ -75,6 +75,12 @@ try {
     await page.screenshot({ path: join(process.env.LEDGERSCOUT_QA_DIR, 'comparison-' + name + '.png') });
   };
   await selected.waitFor();
+  const financials = page.locator('.eq-comparison > .eq-table-wrap table');
+  assert.ok(await financials.evaluate(table => [...table.rows].every(row => {
+    const left = getComputedStyle(row.cells[0]).paddingLeft;
+    const right = getComputedStyle(row.cells[row.cells.length - 1]).paddingRight;
+    return left === right && parseFloat(right) > 0;
+  })), 'Financial comparison headers and values need equal space at both table edges');
   assert.equal(await radios.count(), 8);
   assert.equal(await radios.first().inputValue(), '2024-03-31');
   assert.equal(await selected.inputValue(), '2026-03-31');

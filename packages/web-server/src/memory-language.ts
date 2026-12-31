@@ -1,3 +1,4 @@
+import { companyAliases as companies, financialAbbreviations as abbreviations } from '../../equity-data/src/company-names.js';
 import type { Domain, MemoryItem, MemoryKind } from './memory-store.js';
 
 // Ordered, explicit signals from the user's own question only. Never infer a
@@ -28,23 +29,6 @@ export function interestSubject(text: string) {
   return text.match(/^(?:(?:我(?:更|比较|最|长期|一直|持续|通常|不|不再)?|长期|持续|重点)(?:关注|跟踪|关心)|i follow\b)\s*(.+)$/i)?.[1];
 }
 
-const companies: [string, RegExp][] = [
-  ['NVDA', /英伟达|英偉達|辉达|\b(?:nvda|nvidia)\b/i],
-  ['TSM', /台积电|台積電|台湾积体电路|\btsm(?:c)?\b/i],
-  ['AAPL', /苹果|\b(?:aapl|apple)\b/i],
-  ['MSFT', /微软|\b(?:msft|microsoft)\b/i],
-  ['TSLA', /特斯拉|\b(?:tsla|tesla)\b/i],
-  ['GOOGL', /谷歌|\b(?:googl?|google|alphabet)\b/i],
-  ['AMZN', /亚马逊|\b(?:amzn|amazon|aws)\b/i],
-  ['META', /脸书|\b(?:meta|facebook)\b/i],
-  ['AMD', /超微半导体|\bamd\b/i],
-  ['INTC', /英特尔|\b(?:intc|intel)\b/i],
-  ['AVGO', /博通|\b(?:avgo|broadcom)\b/i],
-  ['ASML', /阿斯麦|\basml\b/i],
-  ['MU', /美光|\b(?:mu|micron)\b/i],
-  ['ORCL', /甲骨文|\b(?:orcl|oracle)\b/i],
-  ['BABA', /阿里巴巴|\b(?:baba|alibaba)\b/i],
-];
 const topics: [string, RegExp][] = [
   ['半导体', /半导体|芯片|晶圆|\b(?:semiconductors?|chips?)\b/i],
   ['数据中心', /数据中心|算力中心|\bdata\s*cent(?:er|re)s?\b/i],
@@ -67,7 +51,6 @@ const topics: [string, RegExp][] = [
   ['余额', /余额|持币|\bbalances?\b/i],
 ];
 
-const abbreviations = new Set('AI LLM GPU CPU API SEC USD EUR CNY GAAP ADR ETF EPS EBITDA DCF ROE ROA ROIC PE PB PS PCE CPI GDP IPO ESG CEO CFO COO CTO IR US UK EU FY TTM YTD YOY QOQ CAGR KPI SaaS'.toUpperCase().split(' '));
 export function concepts(text: string, tags: string[] = []) {
   const raw = [text, ...tags.map(t => t.length <= 5 ? t.toUpperCase() : t)].join(' ').normalize('NFKC');
   const matched = (list: typeof companies) => list.filter(([, regex]) => regex.test(raw)).map(([name]) => name);

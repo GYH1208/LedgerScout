@@ -2,6 +2,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createEquityApi, parseSymbols, isEquityRunning, marketReturnPair, refreshProgress } from '../src/equity-api.js';
+import { researchSymbols } from '../src/equity-question.js';
+
+test('research accepts a company name or ticker within the question', () => {
+  for (const prompt of ['分析一下甲骨文的长期趋势', 'Oracle 的现金流如何？', '分析甲骨文（ORCL）的 FCF', '看看 orcl']) {
+    assert.deepEqual(researchSymbols(prompt), ['ORCL']);
+  }
+  assert.deepEqual(researchSymbols('苹果的 AI 业务对 EPS 有何影响？'), ['AAPL']);
+  assert.deepEqual(researchSymbols('分析一下 Q3 的 AI、EPS 和自由现金流 q_ABC-2026'), []);
+  assert.deepEqual(researchSymbols('分析 $AI 的业务'), ['AI']);
+  assert.deepEqual(researchSymbols('BRK.B 的估值怎么样？'), ['BRK.B']);
+  assert.deepEqual(researchSymbols('分析一下 PLTR'), ['PLTR']);
+});
+
+test('research matches local names and keeps ambiguous issuers available for selection', () => {
+  const state = {
+    pool: {symbols:['EXM', 'XYZ', 'GOOG']},
+    companies: [
+      {security:{symbol:'EXM', name:'Acme & Sons, Inc.'}},
+      {security:{symbol:'GOOG', name:'Alphabet Inc.'}},
+    ],
+  };
+  assert.deepEqual(researchSymbols('分析一下 ACME & SONS 的毛利率', state), ['EXM']);
+  assert.deepEqual(researchSymbols('看看 xyz 的股价', state), ['XYZ']);
+  assert.deepEqual(new Set(researchSymbols('比较微软和苹果')), new Set(['MSFT','AAPL']));
+  assert.deepEqual(new Set(researchSymbols('分析谷歌', state)), new Set(['GOOG','GOOGL']));
+  assert.deepEqual(researchSymbols('Alphabet (GOOGL) 的财报', state), ['GOOGL']);
+  assert.deepEqual(researchSymbols('GOOG 的估值', state), ['GOOG']);
+});
 
 test('partial refresh shows completed, remaining, and actual supplier failure reasons',()=>{
   const text=refreshProgress({kind:'stocks',status:'partial',completed:['AAPL'],remaining:['MSFT'],errors:[{symbol:'MSFT',code:'PERMISSION_DENIED'}]});

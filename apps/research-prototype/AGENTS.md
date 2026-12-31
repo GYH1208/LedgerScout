@@ -30,3 +30,7 @@ The 2026-12-27 review clarified that payment language describes evidence in rese
 On 2026-12-27 the user approved history filters, an observation timeline and field-by-field version comparison, citation relationships, financial trends, quarterly payment comparisons and cost breakdowns. Keep the observation entry simple. Visualizations use existing local evidence and verified numeric fields. Unresolved amounts stay uncharted. What-if adjustments are local and leave recorded conclusions intact. Show reading progress separately from claim attribution.
 
 On 2026-12-29 the user requested the complete agent memory upgrade. The live sidebars share a local research memory panel for preferences, confirmed ideas, recall previews, topic relationships, a timeline and judgment reviews. Suggestions require explicit confirmation. Keep source controls and memory management available without starting research. Co-occurring tags describe saved notes only. Research evidence and tool permissions remain scoped to the active task.
+
+On 2026-12-31 the user requested a right-collapsible “证据与口径” panel in the US equity workspace. Keep the ETF table inline on the market overview.
+
+On 2026-12-31 the user requested one conversational input for individual stock research. Recognize the company name or ticker in the question, offer a choice for ambiguous mentions, and reuse the current company for follow-ups.
